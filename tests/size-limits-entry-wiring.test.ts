@@ -85,10 +85,9 @@ describe("modules take the registry entry they are supposed to take", () => {
 
     // A fresh write refuses at the emit bound, where the decode bound would have
     // allowed it. The quantity charged is the rendered envelope, not the document
-    // it renders from; rendering this shape hands back the input bytes, which the
-    // check above brackets between the two bounds. If a future change made
-    // rendering grow the output, that bracket would stop holding and the probe
-    // would have to measure the output instead.
+    // it renders from, so the check above — over 60,000 and under 70,000 bytes —
+    // is what puts this document's rendered size on the right side of the bound.
+    // That equivalence is executed below rather than assumed.
     expect(() => serializeNoteDocumentNative(decoded.document, { binding })).toThrowError(
       expect.objectContaining({ reason: "document_too_large" }),
     );
@@ -101,11 +100,26 @@ describe("modules take the registry entry they are supposed to take", () => {
       serializeNoteDocumentNative(decoded.document, { context: decoded.context, binding }),
     ).toThrowError(expect.objectContaining({ reason: "document_too_large" }));
 
-    // The other half of the bracket: a document that fits, serialized with its
-    // own context, comes back as the bytes it was decoded from rather than as a
-    // re-render. That the over-sized document above took the same branch rests on
-    // its fingerprint matching, which it does for any document decoded and then
-    // serialized unchanged.
+    // Rendering this shape hands back the input bytes — the equivalence the probe
+    // above depends on. Executed here at the same shape, one paragraph under the
+    // bound so the write succeeds: if rendering ever started adding bytes, this
+    // fails before the over-sized probe can quietly start measuring the wrong
+    // quantity.
+    const fits = Array.from({ length: 8 }, (_, i) => `<p>${"x".repeat(7_000)}${i}</p>`).join("");
+    const fitsEnvelope = {
+      type: "tiptap" as const,
+      data: `<div data-type="document">${fits}</div>`,
+    };
+    expect(
+      serializeNoteDocumentNative(decodeNoteDocumentNative(fitsEnvelope, binding).document, {
+        binding,
+      }),
+    ).toEqual(fitsEnvelope);
+
+    // The control for the branch itself: a document that fits, serialized with
+    // its own context, comes back as the bytes it was decoded from rather than as
+    // a re-render. `<p>small</p>` has no document wrapper, so a re-render would
+    // come back wrapped and fail the equality.
     const small = decodeNoteDocumentNative({ type: "tiptap", data: "<p>small</p>" }, binding);
     const unchanged = serializeNoteDocumentNative(small.document, {
       context: small.context,
