@@ -126,9 +126,10 @@ import { COMPOSITION_RELAY_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
 // ---------------------------------------------------------------------------
 
 /**
- * The relay bound this module enforces, re-exported so the registry test can
- * assert the composition actually takes it from the registry rather than
- * computing a second one.
+ * The relay bound this module enforces, re-exported for the test that runs
+ * against a registry whose entries all hold different values: with the real
+ * registry several entries share a number, and only that test can tell this
+ * module apart from one reading a look-alike entry.
  */
 export const MAX_RESULT_CONTENT_BYTES = COMPOSITION_RELAY_BYTES;
 

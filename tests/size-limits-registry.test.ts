@@ -18,6 +18,7 @@ import {
   MAX_NOTE_DOCUMENT_REFERENCE_URL_BYTES,
 } from "../src/core/note-document.js";
 import { STAGE4_WRITE_LIMITS } from "../src/core/notesnook-write-contract.js";
+import { MAX_RESULT_CONTENT_BYTES } from "../src/core/notesnook-write-composition.js";
 import {
   MAX_NOTES_QUERY_BYTES,
   MAX_NOTES_GET_MARKDOWN_BYTES,
@@ -26,7 +27,6 @@ import { MAX_EDITOR_MARKDOWN_BYTES } from "../src/operator/notes-editor-runner.j
 import { MAX_NOTES_READ_QUERY_BYTES } from "../src/operator/notes-read-runtime.js";
 import { NOTES_UNDO_CONTENT_MAX_BYTES } from "../src/operator/notes-undo-journal.js";
 import { STAGE5_RPC_LIMITS } from "../src/service/rpc-protocol.js";
-import { MAX_RESULT_CONTENT_BYTES } from "../src/core/notesnook-write-composition.js";
 
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src");
 
@@ -143,6 +143,12 @@ describe("size limit registry", () => {
     expect(STAGE4_WRITE_LIMITS.maxContentBytes).toBe(SIZE_LIMITS.STORED_CONTENT_BYTES);
     expect(STAGE4_WRITE_LIMITS.maxFragmentBytes).toBe(SIZE_LIMITS.FRAGMENT_BYTES);
     expect(MAX_NOTE_DOCUMENT_NATIVE_BYTES).toBe(SIZE_LIMITS.NATIVE_DOCUMENT_BYTES);
+    // The serializer measures the JSON envelope, which is always larger than the
+    // row it carries, so it binds before the adapter's admission check does.
+    // Stated as an ordering so that stops being true loudly if either moves.
+    expect(SIZE_LIMITS.NATIVE_DOCUMENT_BYTES).toBeLessThanOrEqual(
+      SIZE_LIMITS.ADMISSION_ROW_BYTES,
+    );
     expect(MAX_NOTE_DOCUMENT_BLOCK_BYTES).toBe(SIZE_LIMITS.DOCUMENT_BLOCK_BYTES);
     expect(MAX_NOTE_DOCUMENT_INLINE_BYTES).toBe(SIZE_LIMITS.DOCUMENT_INLINE_BYTES);
     expect(MAX_NOTE_DOCUMENT_OPAQUE_SENTINEL_BYTES).toBe(

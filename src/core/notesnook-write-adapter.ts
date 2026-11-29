@@ -90,19 +90,21 @@ import {
  * A row the read path will not accept must never reach storage. The codec's own
  * bound is an allocation guard, not an admission rule, and an injected codec is
  * free to ignore it — so every encoded row is measured here, after encoding and
- * before any mutator, against `ADMISSION_ROW_BYTES`. A row between that rule and
- * the read threshold is exactly the shape issue #331 describes: written, then
- * unreadable once the reader falls behind the writer.
+ * before any mutator, against `ADMISSION_ROW_BYTES`. The shape issue #331
+ * describes is a row that passes the codec's guard but exceeds the read
+ * threshold: written, then refused when someone tries to open it. Measuring
+ * against admission, which the registry keeps at or below the read threshold,
+ * stops that row being written at all.
  *
  * The check is on the produced row, never on the caller's Markdown: escaping and
  * block tagging make the row larger, and by a ratio that depends on the shape of
  * the content, so an input-side check cannot decide this.
  *
- * Both ends matter. The reader rejects an empty `data` outright, and the write
- * path admits no row above `ADMISSION_ROW_BYTES`; since the read threshold is
- * never smaller than that, a write producing either would hand back a note the
- * bridge cannot open — the defect this guard exists to prevent, in whichever
- * direction it is approached.
+ * Both ends matter, for different reasons. An empty row would be rejected by the
+ * reader outright, so it is refused here rather than stored. An oversized row is
+ * one this path must not create: admission is the rule for what may still be
+ * written, and keeping it at or below the read threshold means a row this guard
+ * admits is one the reader can open.
  *
  * The two conditions are different diagnoses, so they carry different codes: an
  * empty row is content we cannot represent, an oversized one is content too

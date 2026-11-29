@@ -208,23 +208,28 @@ export const STORED_CONTENT_BYTES = 262_144;
  * Where a write is bounded somewhere else instead, that bound is never looser
  * than this one, and the refusal carries that layer's own code:
  *
- *   - the native stored envelope is caller-supplied and written verbatim; the
- *     contract refuses one above this value as `invalid_input` before the
- *     adapter sees it, and the adapter's own check catches an empty one;
+ *   - the native stored envelope is caller-supplied: the contract refuses one
+ *     above the inbound `STORED_CONTENT_BYTES` as `invalid_input` before the
+ *     adapter sees it, and the adapter then measures the row it would write
+ *     against `ADMISSION_ROW_BYTES` and refuses an empty one;
  *   - a native document is bounded by `NATIVE_DOCUMENT_BYTES` inside the
  *     serializer, and the row it produces is then measured against
  *     `ADMISSION_ROW_BYTES` like any other; its `document_too_large` reason is
  *     reported as `too_large`, its other refusals as `unsupported_content`;
  *   - conflict keep-both bounds each side by the Stage 4 content cap, which is
- *     this value, and refuses the whole conflict as `unsupported_content` rather
- *     than diagnosing one row. It writes an existing side verbatim and never
- *     passes through admission, so this is the ordering that keeps its rows
- *     readable, not an admission rule.
+ *     the inbound `STORED_CONTENT_BYTES`, and refuses the whole conflict as
+ *     `unsupported_content` rather than diagnosing one row. It writes an
+ *     existing side verbatim and never passes through admission, so the ordering
+ *     that keeps its rows readable — `read >= inbound` — is what this path
+ *     relies on, not an admission rule.
  *
  * An empty row is refused on every channel except compensation, because the
- * reader rejects it and this threshold only describes the upper end. The one
- * write that is neither measured nor refused is compensation, which restores the
- * pre-mutation row verbatim rather than composing anything new.
+ * reader rejects it and this threshold only describes the upper end. Two writes
+ * hand back a row that already exists rather than composing a new one: a
+ * projection or headerless echo writes the stored row back verbatim, and
+ * compensation restores the pre-mutation row. Neither is measured against
+ * admission, because refusing them would strand an existing note rather than
+ * prevent a new oversized one.
  *
  * It is a refusal threshold, not an allowance: a larger row is refused
  * categorically, it is not partially read.
@@ -254,7 +259,9 @@ export const ADMISSION_ROW_BYTES = 262_144;
  *
  * A result's byte count is not one quantity. For a Markdown create or update it
  * is the caller's text, bounded by the inbound `STORED_CONTENT_BYTES`; a native
- * update reports the row the path produced, bounded by `ADMISSION_ROW_BYTES`.
+ * update reports the row the path produced, bounded by `ADMISSION_ROW_BYTES`; an
+ * append reports the fragment size, bounded by `FRAGMENT_BYTES`, which is far
+ * below either.
  * The relay guard has to cover both, so it is the larger of the two rather than
  * either rule alone — otherwise a Markdown write whose text shrinks on encoding
  * could commit and then be reported as a failure, inviting a retry that
@@ -342,10 +349,9 @@ export const CONFLICT_RESOLVE_PAYLOAD_BYTES = 65_536;
  *
  * This is an allocation guard, not an admission rule. It exists so a runaway
  * encode cannot allocate without bound; it is not the size a note is allowed to
- * be. The codec must be able to produce a row bigger than the read threshold,
- * because admission (which tracks the server limit) may move while the codec's
- * own guard stays put — and an injected codec need not honour this value at
- * all.
+ * be. The codec must be able to produce a row bigger than admission, because
+ * admission (which tracks the server limit) may move while the codec's own guard
+ * stays put — and an injected codec need not honour this value at all.
  *
  * What a note is allowed to be is decided after encoding, in the write adapter,
  * against `ADMISSION_ROW_BYTES`. That check is deliberately downstream of the

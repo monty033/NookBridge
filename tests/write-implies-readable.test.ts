@@ -213,8 +213,8 @@ describe("write implies readable", () => {
   });
 
   it("refuses a codec that ignores its own bound, because the adapter measures the row", async () => {
-    // An injected codec is a supported seam. One that emits a row above the read
-    // threshold must not be able to write it, whatever its own limits say.
+    // An injected codec is a supported seam. One that emits a row above
+    // admission must not be able to write it, whatever its own limits say.
     const oversized = seededDocumentOf(ADMISSION_ROW_BYTES + 1);
     const leakyCodec: NotesnookWriteMarkdownCodec = {
       ...DETERMINISTIC_MARKDOWN_CODEC,

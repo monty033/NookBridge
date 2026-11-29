@@ -29,8 +29,9 @@ import { readFileSync } from "node:fs";
 import { dirname as dirnameOf, join as joinPath } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { COMPOSITION_RELAY_BYTES } from "../src/core/size-limits.js";
 import { describe, expect, it, vi } from "vitest";
+
+import { COMPOSITION_RELAY_BYTES } from "../src/core/size-limits.js";
 
 import {
   NotesnookLocalWriteComposition,
