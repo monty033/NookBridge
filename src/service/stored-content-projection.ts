@@ -182,7 +182,7 @@ interface FailureClassification {
  * `unclassified` rather than escaping and turning a note that cannot be
  * projected into a request that fails.
  */
-function classifyFailure(error: unknown): FailureClassification {
+function classifyFailure(error: unknown): FailureClassification | undefined {
   try {
     if (error instanceof NoteDocumentNativeError) return { reason: error.reason };
     if (isNoteDocumentError(error)) {
@@ -193,7 +193,12 @@ function classifyFailure(error: unknown): FailureClassification {
     }
     return { serializationReason: "unclassified", serializationStage: "unclassified" };
   } catch {
-    return { serializationReason: "unclassified", serializationStage: "unclassified" };
+    // The reader of a hostile error object can throw as easily as the error it
+    // is being asked about. Before the extraction the outer guard turned that
+    // into `unavailable`, and it still does: reporting it as an unclassified
+    // serializer refusal would claim the decode succeeded when nothing about the
+    // failure is known.
+    return undefined;
   }
 }
 
@@ -247,6 +252,9 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
     // carrying a closed code — the only thing that can tell an operator why a
     // note is not editable.
     const failure = classifyFailure(error);
+    if (failure === undefined) {
+      return { outcome: "unavailable", ...nothing, carriesBody: false };
+    }
     reason = failure.reason;
     serializationReason = failure.serializationReason;
     serializationStage = failure.serializationStage;

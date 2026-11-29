@@ -20,9 +20,9 @@
  * string. Its response half — the header's own fields charged alongside the
  * Markdown — stays here, because it is about the response and not the document.
  *
- * Steps 3-7 now live in `stored-content-projection.ts`, which is the part a
- * worker can be handed. This module keeps the order itself: the policy questions
- * first, then the projection, then the response preflight.
+ * Steps 3-6, and step 7's Markdown half, live in `stored-content-projection.ts`
+ * — the part a worker can be handed. This module keeps the order itself: the
+ * policy questions first, then the projection, then step 7's response half.
  *
  * The refusal reason is carried only so the operator census can count it.  It is
  * never included in the `notes.get` projection.
@@ -91,8 +91,9 @@ export interface NoteProjectionClassification {
    * Opaque blocks (and of those, list regions) in the decoded document. The
    * projection counts them only for a document it decoded and rendered — a
    * strict render with preserved blocks, or a strict render that then fell back
-   * to read-only Markdown. A native refusal, an unavailable envelope or an
-   * oversize result reports zero, because nothing was decoded to count.
+   * to read-only Markdown. A native refusal, an unavailable envelope, an
+   * oversize document or a response that will not fit reports zero, so a count
+   * is never reported for a note the caller cannot see.
    */
   readonly preservedBlocks: number;
   readonly preservedTaskLists: number;
@@ -196,7 +197,7 @@ export function classifyNoteContentProjection(
       : { bodyMarkdownBytes: input.bodyMarkdownBytes }),
   });
   const result = {
-    outcome: projection.outcome as NoteProjectionOutcome,
+    outcome: projection.outcome,
     ...(projection.reason === undefined ? {} : { reason: projection.reason }),
     ...(projection.serializationReason === undefined
       ? {}

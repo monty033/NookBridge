@@ -123,11 +123,19 @@ describe("the stored-content projection", () => {
     expect(fits.carriesBody).toBe(true);
 
     // Markdown a body cannot carry goes back to the single-frame bound even when
-    // an offer was made, so the answer matches the read without `accept`. The
-    // predicate is exercised directly here; the projection's use of it is what
-    // `carriesBody` reports.
-    expect(canCarryMarkdownAsBody("a\u0001b")).toBe(false);
-    expect(canCarryMarkdownAsBody("a\ud800b")).toBe(false);
+    // an offer was made, so the answer matches the read without `accept`. A lone
+    // surrogate reaches this through the read-only fallback, which keeps it: the
+    // HTML parser strips control characters but has no way to repair half of a
+    // surrogate pair.
+    const unpaired = projectStoredContent({
+      envelope: { type: "html", data: "<p>a\ud800b</p>" },
+      binding: BINDING,
+      bodyMarkdownBytes: 10_000,
+    });
+    expect(unpaired.markdown).toContain("\ud800");
+    expect(unpaired.carriesBody).toBe(false);
+    // And the predicate agrees with what the projection decided.
+    expect(canCarryMarkdownAsBody(unpaired.markdown as string)).toBe(false);
     expect(canCarryMarkdownAsBody("plain\ntext\twith tabs")).toBe(true);
   });
 
@@ -138,8 +146,11 @@ describe("the stored-content projection", () => {
     });
     expect(projection.outcome).toBe("unavailable");
     // The reason is what the census counts; losing it would turn a note the
-    // decoder refused into an anonymous failure.
-    expect(projection.reason ?? projection.serializationReason).toBeDefined();
+    // decoder refused into an anonymous failure. `??` would hide exactly that
+    // loss, so both sides are asserted: the decode's own reason, and the absence
+    // of a serializer code, which can only belong to a document that decoded.
+    expect(projection.reason).toBe("envelope_shape");
+    expect(projection.serializationReason).toBeUndefined();
   });
 
   it("reports a serializer refusal as a fallback carrying the closed code", () => {
@@ -180,5 +191,19 @@ describe("the decision order around the projection", () => {
     });
     expect(classification.outcome).toBe("unavailable");
     expect(classification.markdown).toBeUndefined();
+    expect(classification.reason).toBeUndefined();
+    expect(classification.serializationReason).toBeUndefined();
+
+    // The control: the same note with a plain title is classified normally, so
+    // the test above fails on the getter and not on the fixture.
+    expect(
+      classifyNoteContentProjection({
+        requestId: "req-1",
+        noteId: "note-1",
+        contentRefusal: undefined,
+        note: { id: "note-1", title: "plain", revision: "rev_1" },
+        envelope: { type: "tiptap", data: '<div data-type="document"><p>hello</p></div>' },
+      }).outcome,
+    ).toBe("strict");
   });
 });
