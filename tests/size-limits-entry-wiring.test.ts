@@ -84,10 +84,11 @@ describe("modules take the registry entry they are supposed to take", () => {
     const decoded = decodeNoteDocumentNative(envelope, binding);
 
     // A fresh write refuses at the emit bound, where the decode bound would have
-    // allowed it. The quantity under test is the rendered envelope, not the
-    // document it renders from, so the two directions are bracketed rather than
-    // measured: this document is over the bound and the small one below is under
-    // it.
+    // allowed it. The quantity charged is the rendered envelope, not the document
+    // it renders from; rendering this shape hands back the input bytes, which the
+    // check above brackets between the two bounds. If a future change made
+    // rendering grow the output, that bracket would stop holding and the probe
+    // would have to measure the output instead.
     expect(() => serializeNoteDocumentNative(decoded.document, { binding })).toThrowError(
       expect.objectContaining({ reason: "document_too_large" }),
     );
@@ -100,10 +101,11 @@ describe("modules take the registry entry they are supposed to take", () => {
       serializeNoteDocumentNative(decoded.document, { context: decoded.context, binding }),
     ).toThrowError(expect.objectContaining({ reason: "document_too_large" }));
 
-    // The other half of the bracket, and the only proof that the branch above was
-    // the unchanged one: a document that fits, serialized with its own context,
-    // comes back as the bytes it was decoded from — not as a re-render that
-    // happens to be the same size.
+    // The other half of the bracket: a document that fits, serialized with its
+    // own context, comes back as the bytes it was decoded from rather than as a
+    // re-render. That the over-sized document above took the same branch rests on
+    // its fingerprint matching, which it does for any document decoded and then
+    // serialized unchanged.
     const small = decodeNoteDocumentNative({ type: "tiptap", data: "<p>small</p>" }, binding);
     const unchanged = serializeNoteDocumentNative(small.document, {
       context: small.context,

@@ -237,12 +237,13 @@ describe("size limit registry", () => {
     // The serializer measures the JSON envelope, which is always larger than the
     // row it carries, so it binds before the adapter's admission check does.
     expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(SIZE_LIMITS.ADMISSION_ROW_BYTES);
-    // The decoder is charged on a stored row that the read threshold has already
-    // admitted, so the read threshold is its ceiling: nothing wider than read can
-    // reach it. It is not a promise that every admitted row decodes — the decoder
-    // measures the whole JSON envelope while the read threshold measures `data`,
-    // so the envelopes at the very top of the admitted range take the Markdown
-    // fallback instead. That is the documented behaviour, not an invariant.
+    // On the read paths the decoder is charged on a row the read threshold has
+    // already admitted, so that threshold is the read side's ceiling. It is not a
+    // global one: the write adapter also decodes rows straight from its own store
+    // (`notesnook-write-adapter.ts`), under this same entry. And it is not a
+    // promise that every admitted row decodes — the decoder measures the whole
+    // JSON envelope while the read threshold measures `data`, so envelopes at the
+    // very top of the admitted range take the Markdown fallback by design.
     expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
       SIZE_LIMITS.NATIVE_DECODE_BYTES,
     );
