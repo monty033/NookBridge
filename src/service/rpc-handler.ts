@@ -63,7 +63,7 @@ import {
   type RpcSuccessEnvelope,
   RPC_ERROR_MESSAGES,
 } from "./rpc-protocol.js";
-import { WIRE_BODY_BYTES } from "../core/size-limits.js";
+import { REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES } from "../core/size-limits.js";
 import type {
   CreateNoteCommand,
   AppendNoteCommand,
@@ -255,7 +255,7 @@ export interface RpcHandlerOptions {
   readonly bodyPath?: boolean;
   /**
    * The `notes.get` projection bound for a request that carried `accept`:
-   * `min(accept.bodyBytes, WIRE_BODY_BYTES)`, computed by the daemon. It applies
+   * `min(accept.bodyBytes, RESPONSE_BODY_BYTES)`, computed by the daemon. It applies
    * only to Markdown that can travel as a declared body; Markdown that cannot
    * keeps the single-frame bound. Absent, the projection keeps that bound
    * exactly as before.
@@ -278,7 +278,7 @@ export async function handleRpcRequest<T extends RpcRequest>(
   try {
     const structural = validateRequestStructurally(
       request,
-      options.bodyPath === true ? WIRE_BODY_BYTES : STAGE5_RPC_LIMITS.maxContentBytes,
+      options.bodyPath === true ? REQUEST_BODY_BYTES : STAGE5_RPC_LIMITS.maxContentBytes,
     );
     if (structural.kind === "ok") {
       // Negotiation is deliberately runtime- and policy-independent.
@@ -2221,12 +2221,12 @@ async function runNotesGet(
 
 /**
  * The body-framed projection bound, or `undefined` for the single-frame read.
- * Never above `WIRE_BODY_BYTES` whatever the caller passed; a value that is not
+ * Never above `RESPONSE_BODY_BYTES` whatever the caller passed; a value that is not
  * a positive safe integer is treated as no offer rather than guessed at.
  */
 function normaliseMarkdownBodyBytes(value: unknown): number | undefined {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) return undefined;
-  return value > WIRE_BODY_BYTES ? WIRE_BODY_BYTES : value;
+  return value > RESPONSE_BODY_BYTES ? RESPONSE_BODY_BYTES : value;
 }
 
 type BoundedNoteRead = {

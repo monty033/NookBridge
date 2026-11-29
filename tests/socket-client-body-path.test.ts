@@ -18,7 +18,7 @@ import process from "node:process";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { RPC_FRAME_BYTES, WIRE_BODY_BYTES } from "../src/core/size-limits.js";
+import { RPC_FRAME_BYTES, REQUEST_BODY_BYTES } from "../src/core/size-limits.js";
 import { NookdSocketClient, type SocketConnect } from "../src/mcp/socket-client.js";
 import {
   startNookdServer,
@@ -575,11 +575,11 @@ describe("refusal against a protocol-1 daemon", () => {
     }
   });
 
-  it("refuses a body over WIRE_BODY_BYTES as too_large without connecting at all", async () => {
+  it("refuses a body over REQUEST_BODY_BYTES as too_large without connecting at all", async () => {
     const daemon = fakeDaemon(protocol2());
     const result = await client(daemon.connect).createNote({
       title: "Huge",
-      content: "a".repeat(WIRE_BODY_BYTES + 1),
+      content: "a".repeat(REQUEST_BODY_BYTES + 1),
     });
     expect(result).toEqual({ ok: false, code: "too_large" });
     expect(daemon.connections).toHaveLength(0);
@@ -685,22 +685,22 @@ describe("two-phase write", () => {
     expect(connection.request.params).toEqual({ title: "Wide" });
   });
 
-  it("declares bytes and sha256 that match the bytes written for a body of exactly WIRE_BODY_BYTES", async () => {
+  it("declares bytes and sha256 that match the bytes written for a body of exactly REQUEST_BODY_BYTES", async () => {
     const daemon = fakeDaemon(protocol2());
-    const content = "é".repeat(WIRE_BODY_BYTES / 2);
-    expect(Buffer.byteLength(content)).toBe(WIRE_BODY_BYTES);
+    const content = "é".repeat(REQUEST_BODY_BYTES / 2);
+    expect(Buffer.byteLength(content)).toBe(REQUEST_BODY_BYTES);
     const result = await client(daemon.connect).createNote({ title: "Edge", content });
     const connection = daemon.connections[1] as FakeConnection;
     const declared = connection.request.body as BodyDecl;
     const written = connection.writes[1] as Buffer;
-    expect(declared.bytes).toBe(WIRE_BODY_BYTES);
-    expect(written.length).toBe(WIRE_BODY_BYTES);
+    expect(declared.bytes).toBe(REQUEST_BODY_BYTES);
+    expect(written.length).toBe(REQUEST_BODY_BYTES);
     expect(declared.sha256).toBe(sha256(written));
     expect(written.equals(Buffer.from(content, "utf8"))).toBe(true);
     // A body-path result may report more than the single-frame content cap.
     expect(result).toMatchObject({
       ok: true,
-      envelope: { result: { kind: "create", contentBytes: WIRE_BODY_BYTES } },
+      envelope: { result: { kind: "create", contentBytes: REQUEST_BODY_BYTES } },
     });
   });
 
@@ -758,7 +758,7 @@ describe("two-phase write", () => {
         } as unknown as RpcNotesUpdateParams),
     ],
   ] as const)(
-    "bounds a single-frame %s reply's byte count by the inline cap, not WIRE_BODY_BYTES",
+    "bounds a single-frame %s reply's byte count by the inline cap, not REQUEST_BODY_BYTES",
     async (_name, run) => {
       // A single frame carried at most the inline cap, so a larger count is not its answer.
       const daemon = fakeDaemon((connection, bytes) => {
@@ -783,7 +783,7 @@ describe("two-phase write", () => {
       const daemon = fakeDaemon(protocol2());
       const valid = "a".repeat(INLINE_CONTENT_BYTES + 1);
       // Every later read returns something no validation would pass.
-      const hostile = "\u0000".repeat(WIRE_BODY_BYTES + 1);
+      const hostile = "\u0000".repeat(REQUEST_BODY_BYTES + 1);
       let reads = 0;
       const params: Record<string, unknown> =
         method === "create" ? { title: "Getter" } : { id: "note-1", expectedRevision: REV };

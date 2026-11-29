@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 
-import { WIRE_BODY_BYTES } from "../src/core/size-limits.js";
+import { REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES } from "../src/core/size-limits.js";
+
+const SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES);
 import { buildServiceAuditRecord } from "../src/service/service-audit.js";
 
 import { createLargeBodyBudget } from "../src/service/large-body-budget.js";
@@ -36,13 +38,13 @@ describe("large body budget", () => {
 describe("wire bound", () => {
   it("accepts a body at the wire bound and refuses one byte more", () => {
     const budget = createLargeBodyBudget();
-    const lease = budget.tryAcquire(WIRE_BODY_BYTES);
+    const lease = budget.tryAcquire(SLOT_BYTES);
     expect(lease.kind).toBe("acquired");
     if (lease.kind === "acquired") lease.release();
     // The parser refuses this before the budget is consulted; reaching the
     // budget with it is a caller bug, so it fails loudly instead of sizing a
     // buffer the wire never allowed.
-    expect(() => budget.tryAcquire(WIRE_BODY_BYTES + 1)).toThrow(RangeError);
+    expect(() => budget.tryAcquire(SLOT_BYTES + 1)).toThrow(RangeError);
   });
 });
 

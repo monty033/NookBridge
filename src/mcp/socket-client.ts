@@ -19,13 +19,13 @@
  *     grammar — a body field over the inline content cap — not the
  *     frame size; see `planRequest`. Such a request takes the
  *     protocol-2 body path only when the daemon has advertised it;
- *     the raw body is bounded by `WIRE_BODY_BYTES` and is written
+ *     the raw body is bounded by `REQUEST_BODY_BYTES` and is written
  *     only after the daemon's `body_continue`.
  *   - Responses are bounded by the same Stage 5 frame budget. The one
  *     exception is a note read whose single-frame result is `oversize`
  *     from a daemon that speaks protocol 2: it is repeated once with
  *     `accept`, and the Markdown may then follow the header as a
- *     declared raw body of at most `WIRE_BODY_BYTES`, verified by
+ *     declared raw body of at most `RESPONSE_BODY_BYTES`, verified by
  *     length, SHA-256 and strict UTF-8 before it is returned. Every
  *     read goes as one frame first; see `#readNote`.
  *   - Any connect / read / write / timeout failure is normalized
@@ -63,7 +63,12 @@ import {
   type NotesnookListKind,
 } from "../core/notesnook-write-list-intent.js";
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "../service/service-abuse-bounds.js";
-import { RPC_RESPONSE_BYTES, RPC_TITLE_BYTES, WIRE_BODY_BYTES } from "../core/size-limits.js";
+import {
+  REQUEST_BODY_BYTES,
+  RESPONSE_BODY_BYTES,
+  RPC_RESPONSE_BYTES,
+  RPC_TITLE_BYTES,
+} from "../core/size-limits.js";
 
 const FRAME_PREFIX_BYTES = 4;
 const MAX_FRAME_BYTES_ON_WIRE = STAGE5_RPC_LIMITS.maxFrameBytes;
@@ -438,7 +443,7 @@ export class NookdSocketClient {
       return single;
     }
     if (protocol !== 2) return single;
-    return this.#exchange(id, method, acceptFrame, deadline, undefined, WIRE_BODY_BYTES);
+    return this.#exchange(id, method, acceptFrame, deadline, undefined, RESPONSE_BODY_BYTES);
   }
 
   /**
@@ -519,10 +524,10 @@ export class NookdSocketClient {
         // The reply's byte count can exceed the single-frame cap but is not
         // `body.byteLength`: an update reports the stored document it wrote,
         // which may be larger than the Markdown sent. The daemon bounds the
-        // same field by `WIRE_BODY_BYTES` on this path, so the client does too.
+        // same field by `RESPONSE_BODY_BYTES` on this path, so the client does too.
         const response = decodeResponseFrame(await Promise.race([reply, deadline.expired]), {
           method,
-          resultContentBytes: WIRE_BODY_BYTES,
+          resultContentBytes: RESPONSE_BODY_BYTES,
         });
         if (response === undefined) return { ok: false, code: "service_unavailable" };
         return mapResponseEnvelope(response, id);
@@ -597,7 +602,7 @@ class RequestDeadline {
  * inline, and would admit to the body path only what the grammar already
  * sends there. Under the cap the request goes as one frame, byte for byte
  * as before; the frame bound is still checked there, as a backstop. Over
- * it, a body up to `WIRE_BODY_BYTES` is a body-path candidate and anything
+ * it, a body up to `REQUEST_BODY_BYTES` is a body-path candidate and anything
  * larger is `too_large` for any daemon.
  */
 function planRequest(id: string, method: SocketMethod, params: SocketParams): RequestPlan {
@@ -615,7 +620,7 @@ function planRequest(id: string, method: SocketMethod, params: SocketParams): Re
       const frame = frameRequestEnvelope(id, method, cleanParams);
       if (method !== "notes.get") return { kind: "frame", frame };
       const accept = Object.create(null) as Record<string, unknown>;
-      accept.bodyBytes = WIRE_BODY_BYTES;
+      accept.bodyBytes = RESPONSE_BODY_BYTES;
       return {
         kind: "frame",
         frame,
@@ -627,7 +632,7 @@ function planRequest(id: string, method: SocketMethod, params: SocketParams): Re
     }
   }
   // Over the inline cap implies a body field was found.
-  if (located === undefined || bodyBytes > WIRE_BODY_BYTES) {
+  if (located === undefined || bodyBytes > REQUEST_BODY_BYTES) {
     return { kind: "refused", code: "too_large" };
   }
   // The declared bytes must be the caller's text exactly; a lone surrogate
@@ -731,7 +736,7 @@ function requireRequestId(id: string): void {
  * `contentCap` bounds the body field — create `content`, append
  * `markdownFragment`, update `patch.content` — and nothing else.
  * `planRequest` passes it unbounded and applies the inline cap and
- * `WIRE_BODY_BYTES` to the projected field itself, so the caller's
+ * `RESPONSE_BODY_BYTES` to the projected field itself, so the caller's
  * params are projected once.
  */
 function projectRequestParams(
@@ -1459,7 +1464,7 @@ interface ResponseDecodeOptions {
   readonly allowBusy?: boolean;
   /** Admit `body_continue`, and only for exactly this many bytes. */
   readonly continueBytes?: number;
-  /** Bound on a result's content byte count; a body-path reply may reach `WIRE_BODY_BYTES`. */
+  /** Bound on a result's content byte count; a body-path reply may reach `RESPONSE_BODY_BYTES`. */
   readonly resultContentBytes?: number;
 }
 

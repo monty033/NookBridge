@@ -17,7 +17,7 @@ import type { Socket } from "node:net";
 
 import { describe, expect, it } from "vitest";
 
-import { WIRE_BODY_BYTES } from "../src/core/size-limits.js";
+import { RESPONSE_BODY_BYTES } from "../src/core/size-limits.js";
 import { NookdSocketClient, type SocketConnect } from "../src/mcp/socket-client.js";
 
 const SOCKET_PATH = "/tmp/nookbridge-327-response-client.sock";
@@ -267,7 +267,7 @@ describe("reading a declared body", () => {
       "notes.get",
     ]);
     const accepted = (daemon.connections[2] as FakeConnection).request;
-    expect(accepted.accept).toEqual({ bodyBytes: WIRE_BODY_BYTES });
+    expect(accepted.accept).toEqual({ bodyBytes: RESPONSE_BODY_BYTES });
     expect(accepted.params).toEqual({ id: "note-1" });
     expect(result).toEqual({
       ok: true,
@@ -303,7 +303,7 @@ describe("reading a declared body", () => {
     expect(later[1]?.request).toMatchObject({
       method: "notes.get",
       params: { path: "Inbox/Big" },
-      accept: { bodyBytes: WIRE_BODY_BYTES },
+      accept: { bodyBytes: RESPONSE_BODY_BYTES },
     });
     expect(
       result.ok && result.envelope.result.kind === "note" && result.envelope.result.markdown,
@@ -459,7 +459,7 @@ describe("a body that does not verify fails categorically", () => {
     [
       "a declaration over the wire bound",
       (connection, request) => {
-        const huge = Buffer.alloc(WIRE_BODY_BYTES + 1, 0x61);
+        const huge = Buffer.alloc(RESPONSE_BODY_BYTES + 1, 0x61);
         connection.send(bodyHeader(request.id, huge), huge);
       },
     ],

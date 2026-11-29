@@ -128,7 +128,7 @@ export interface ClassifyNoteContentInput {
    * the declaration, not the whole Markdown, in the header preflight. Markdown
    * a body cannot carry keeps `PROJECTION_MARKDOWN_BYTES` and the inline
    * charge, so the answer matches the read without `accept`. The daemon passes
-   * `min(accept.bodyBytes, WIRE_BODY_BYTES)`; it is never raised here.
+   * `min(accept.bodyBytes, RESPONSE_BODY_BYTES)`; it is never raised here.
    */
   readonly bodyMarkdownBytes?: number;
 }

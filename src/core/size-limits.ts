@@ -10,17 +10,18 @@
  * they are named below when they matter for note size.
  *
  * Most entries are independent conservative numbers, not consequences of one
- * another. Four are derived, in two different ways. `PROJECTION_MARKDOWN_BYTES`
- * is defined as `RPC_RESPONSE_BYTES`, permanently: a read without `accept` is
- * bounded by the frame it has to fit, so the two are the same number by
- * definition. `ADMISSION_ROW_BYTES` names a job a neighbour currently does, so
- * that job can move without moving the bound that happens to share its value;
- * `WIRE_BODY_BYTES` is a multiple of `ADMISSION_ROW_BYTES` so wire sizing can
- * never outrun admission; `PROJECTION_HTML_BYTES` follows
- * `STORED_CONTENT_READ_BYTES` because both measure the same stored string, so
- * the fallback's cap cannot bind before the read threshold. Derived entries say
- * which derivation applies. One entry, `BODY_RECEIVE_TIMEOUT_MS`, is a deadline
- * rather than a byte cap, and lives here because it bounds the same exchange.
+ * another. `ADMISSION_ROW_BYTES` and `STORED_CONTENT_READ_BYTES` are both
+ * written as plain numbers even though they are equal today: they are two
+ * rules — what may be created, and what must still open — and the read side is
+ * meant to be able to move first. Entries that do derive from one of them say
+ * which: `PROJECTION_MARKDOWN_BYTES` is `RPC_RESPONSE_BYTES` permanently,
+ * because a read without `accept` is bounded by the frame it has to fit;
+ * `REQUEST_BODY_BYTES` follows admission and `RESPONSE_BODY_BYTES` follows the
+ * read threshold, so each direction's wire sizing tracks its own rule;
+ * `PROJECTION_HTML_BYTES` follows `STORED_CONTENT_READ_BYTES` because both
+ * measure the same stored string, so the fallback's cap cannot bind before the
+ * read threshold. One entry, `BODY_RECEIVE_TIMEOUT_MS`, is a deadline rather
+ * than a byte cap, and lives here because it bounds the same exchange.
  *
  * Rules for this file:
  *
@@ -73,7 +74,7 @@ export const RPC_FRAME_BYTES = 65_536;
  * out in one reply frame. A note's projection is bounded through
  * `PROJECTION_MARKDOWN_BYTES`, which is this value. A read that carries
  * `accept` may send Markdown it can carry as a declared body under
- * `min(accept.bodyBytes, WIRE_BODY_BYTES)` instead, with only its header in
+ * `min(accept.bodyBytes, RESPONSE_BODY_BYTES)` instead, with only its header in
  * this frame; Markdown a body cannot carry is still bounded and answered by
  * this frame, exactly as the read without `accept` is.
  */
@@ -86,7 +87,7 @@ export const RPC_RESPONSE_BYTES = 65_536;
  * Derived, and equal to `RPC_RESPONSE_BYTES` by definition: a read that carries
  * no `accept` is bounded by the frame it has to fit. It is not a value that
  * could drift from the frame, and a body-framed read does not raise it — that
- * read is bounded by `min(accept.bodyBytes, WIRE_BODY_BYTES)` instead. This
+ * read is bounded by `min(accept.bodyBytes, RESPONSE_BODY_BYTES)` instead. This
  * value still applies to Markdown a declared body cannot carry: a lone
  * surrogate, or a disallowed control character. Both go back to the bound the
  * same read without `accept` would get, answered inline or refused by the
@@ -218,22 +219,30 @@ export const STORED_CONTENT_BYTES = 262_144;
  *
  * It is a refusal threshold, not an allowance: a larger row is refused
  * categorically, it is not partially read.
+ *
+ * It is never smaller than `ADMISSION_ROW_BYTES`: a row the write path accepted
+ * must stay readable. The registry test asserts that ordering, not an equality,
+ * because the two move at different times.
  */
 export const STORED_CONTENT_READ_BYTES = 262_144;
 
 /**
- * Largest produced stored-content row admitted by the write path.
+ * Largest produced stored-content row the write path admits.
  *
- * This is the wire-sizing name for the bound `STORED_CONTENT_READ_BYTES`
- * already states — the two are the same number deliberately, and that entry is
- * where the admission rule itself lives. It follows the read threshold today;
- * when the stored-row limit changes, this entry becomes `MAX_STORED_JSON_BYTES`
- * so wire sizing continues to follow admission rather than moving ahead of it.
+ * This is the write-side rule and its own number, not a mirror of the read
+ * threshold. The two are equal today, but they move at different times: the
+ * read threshold can rise first, because a read only has to be *able* to open
+ * what was already written, while admission decides what may still be created.
+ * A writer bounded by the read threshold would start producing rows before the
+ * reader was ready for them.
+ *
+ * `STORED_CONTENT_READ_BYTES` must therefore always be at least this value, and
+ * the registry test asserts that ordering rather than an equality.
  */
-export const ADMISSION_ROW_BYTES = STORED_CONTENT_READ_BYTES;
+export const ADMISSION_ROW_BYTES = 262_144;
 
 /**
- * Largest declared raw body carried alongside an RPC header frame.
+ * Largest declared raw body a caller may send with a request.
  *
  * Derived from `ADMISSION_ROW_BYTES`, though the factor is a budget choice
  * rather than a derived invariant: the multiple keeps wire sizing from
@@ -242,14 +251,27 @@ export const ADMISSION_ROW_BYTES = STORED_CONTENT_READ_BYTES;
  * shape projects within it, so do not read the allowance as a proven bound.
  * Nothing depends on it holding — a body over it is refused, never truncated.
  *
- * It governs both directions. A request body is refused above it. For a note
- * read that carries `accept`, Markdown the body path can carry is bounded by
- * `min(accept.bodyBytes, WIRE_BODY_BYTES)` — refused `oversize` above that,
- * never truncated — and then travels as a declared response body of at most
- * this many bytes. Markdown a body cannot carry, and every read without
- * `accept`, is bounded by `PROJECTION_MARKDOWN_BYTES`.
+ * This is the inbound direction only. It moves with admission, which is the
+ * bound that decides what may be created; the reply direction has its own
+ * entry below so a reader can be widened without widening what a writer may
+ * send.
  */
-export const WIRE_BODY_BYTES = 2 * ADMISSION_ROW_BYTES;
+export const REQUEST_BODY_BYTES = 2 * ADMISSION_ROW_BYTES;
+
+/**
+ * Largest declared raw body the daemon may send back for one read.
+ *
+ * Derived from `STORED_CONTENT_READ_BYTES` for the same budget reason as the
+ * request bound, and kept separate from it on purpose: the read side is allowed
+ * to move before admission does, and a shared constant would drag one along
+ * with the other. For a note read that carries `accept`, Markdown the body path
+ * can carry is bounded by `min(accept.bodyBytes, RESPONSE_BODY_BYTES)` —
+ * refused `oversize` above that, never truncated — and then travels as a
+ * declared response body of at most this many bytes. Markdown a body cannot
+ * carry, and every read without `accept`, is bounded by
+ * `PROJECTION_MARKDOWN_BYTES`.
+ */
+export const RESPONSE_BODY_BYTES = 2 * STORED_CONTENT_READ_BYTES;
 
 /**
  * Absolute deadline for receiving a declared raw body, in milliseconds.
@@ -418,7 +440,8 @@ export const SIZE_LIMITS = Object.freeze({
   STORED_CONTENT_BYTES,
   STORED_CONTENT_READ_BYTES,
   ADMISSION_ROW_BYTES,
-  WIRE_BODY_BYTES,
+  REQUEST_BODY_BYTES,
+  RESPONSE_BODY_BYTES,
   BODY_RECEIVE_TIMEOUT_MS,
   NATIVE_DOCUMENT_BYTES,
   STORED_TITLE_BYTES,

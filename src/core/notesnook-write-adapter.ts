@@ -77,7 +77,7 @@ import type { NoteBlock } from "./note-document.js";
 import { classifyMarkdownVersionClaim } from "./note-document-version-claim.js";
 import { noteHtmlReadonlyMarkdown } from "./note-html-readonly-markdown.js";
 import { fitsResponsePreflight, STAGE5_RPC_LIMITS } from "../service/rpc-protocol.js";
-import { STORED_CONTENT_READ_BYTES } from "./size-limits.js";
+import { ADMISSION_ROW_BYTES } from "./size-limits.js";
 import {
   createNotesnookRecoveryMarker,
   type NotesnookRecoveryJournal,
@@ -97,10 +97,11 @@ import {
  * block tagging make the row larger, and by a ratio that depends on the shape of
  * the content, so an input-side check cannot decide this.
  *
- * Both ends matter. The reader rejects an empty `data` outright and refuses a
- * row above `STORED_CONTENT_READ_BYTES`, so a write that produced either would
- * hand back a note the bridge cannot open — the defect this guard exists to
- * prevent, in whichever direction it is approached.
+ * Both ends matter. The reader rejects an empty `data` outright, and the write
+ * path admits no row above `ADMISSION_ROW_BYTES`; since the read threshold is
+ * never smaller than that, a write producing either would hand back a note the
+ * bridge cannot open — the defect this guard exists to prevent, in whichever
+ * direction it is approached.
  *
  * The two conditions are different diagnoses, so they carry different codes: an
  * empty row is content we cannot represent, an oversized one is content too
@@ -126,7 +127,7 @@ function assertStoredRowReadable(stored: NotesnookStoredContent): NotesnookStore
       "Notesnook write adapter: encoded content is empty and the bridge cannot read it back",
     );
   }
-  if (Buffer.byteLength(stored.data, "utf8") > STORED_CONTENT_READ_BYTES) {
+  if (Buffer.byteLength(stored.data, "utf8") > ADMISSION_ROW_BYTES) {
     throw adapterError(
       "too_large",
       "Notesnook write adapter: encoded content exceeds what the bridge can read back",

@@ -114,7 +114,7 @@ import {
   type SyncPendingMarker,
 } from "./notesnook-sync-coordinator.js";
 import { withMutex } from "./notesnook-database-mutex.js";
-import { STORED_CONTENT_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
+import { ADMISSION_ROW_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
 
 // ---------------------------------------------------------------------------
 // Bounds.
@@ -125,8 +125,13 @@ import { STORED_CONTENT_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
 // cannot drift away from the adapter it composes.
 // ---------------------------------------------------------------------------
 
-/** Largest byte count the composition will relay for a body/fragment. */
-const MAX_RESULT_CONTENT_BYTES = STORED_CONTENT_BYTES;
+/**
+ * Largest byte count the composition will relay for a body/fragment.
+ *
+ * The admission rule, not the inbound contract cap: this bound exists to stop a
+ * composed result relaying more than the write path could have admitted.
+ */
+const MAX_RESULT_CONTENT_BYTES = ADMISSION_ROW_BYTES;
 
 /** Largest byte count the composition will relay for a title (UTF-8 ≤ 4 B/char). */
 const MAX_RESULT_TITLE_BYTES = STORED_TITLE_BYTES;

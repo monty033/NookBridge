@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import { nookMcpErrorMessage } from "../src/mcp/errors.js";
 
-import { WIRE_BODY_BYTES } from "../src/core/size-limits.js";
+import { REQUEST_BODY_BYTES } from "../src/core/size-limits.js";
 import {
   RPC_ERROR_MESSAGES,
   createRpcFrameParser,
@@ -95,13 +95,13 @@ describe("request body wire bound", () => {
   });
 
   it("accepts exactly the wire bound", () => {
-    expect(parser(frame(declaration(WIRE_BODY_BYTES)))).toBeDefined();
+    expect(parser(frame(declaration(REQUEST_BODY_BYTES)))).toBeDefined();
   });
 
   it("refuses one byte over the bound as a size refusal, not a malformed one", () => {
     let thrown: unknown;
     try {
-      parser(frame(declaration(WIRE_BODY_BYTES + 1)));
+      parser(frame(declaration(REQUEST_BODY_BYTES + 1)));
     } catch (error) {
       thrown = error;
     }
@@ -140,14 +140,14 @@ describe("protocol 2 response codec", () => {
       serializeProtocol2({
         id: "at-limit",
         ok: true,
-        result: { kind: "body_continue", bytes: WIRE_BODY_BYTES },
+        result: { kind: "body_continue", bytes: REQUEST_BODY_BYTES },
       }),
     ).not.toThrow();
     expect(() =>
       serializeProtocol2({
         id: "over-limit",
         ok: true,
-        result: { kind: "body_continue", bytes: WIRE_BODY_BYTES + 1 },
+        result: { kind: "body_continue", bytes: REQUEST_BODY_BYTES + 1 },
       }),
     ).toThrow(/rpc protocol/);
   });

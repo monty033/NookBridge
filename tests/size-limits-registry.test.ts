@@ -100,7 +100,8 @@ describe("size limit registry", () => {
       STORED_CONTENT_BYTES: 262_144,
       STORED_CONTENT_READ_BYTES: 262_144,
       ADMISSION_ROW_BYTES: 262_144,
-      WIRE_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
+      REQUEST_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
+      RESPONSE_BODY_BYTES: 2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
       BODY_RECEIVE_TIMEOUT_MS: 30_000,
       NATIVE_DOCUMENT_BYTES: 262_144,
       STORED_TITLE_BYTES: 1_024,
@@ -170,16 +171,32 @@ describe("size limit registry", () => {
   });
 
   it("keeps the invariants that make the caps safe to reason about", () => {
-    // The read threshold must not be tighter than the inbound write cap.
-    expect(SIZE_LIMITS.STORED_CONTENT_BYTES).toBe(SIZE_LIMITS.STORED_CONTENT_READ_BYTES);
+    // The read threshold must not be tighter than what admission accepts: a row
+    // the write path admitted has to stay openable. Asserted as an ordering, not
+    // an equality, because the two move at different times by design — the read
+    // side can rise first, admission never gets ahead of it.
+    expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.ADMISSION_ROW_BYTES,
+    );
+    // The inbound contract cap is the entry-point bound and stays at least as
+    // loose as the rule applied to what the path produces.
+    expect(SIZE_LIMITS.STORED_CONTENT_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.ADMISSION_ROW_BYTES,
+    );
     // The content cap has to survive JSON escaping of the whole body plus the
     // rest of the envelope: 2x the body for escaping, and roughly 5 KiB of id,
     // revision, title and tag fields. This is the assertion that fails if the
     // cap is raised without raising the frame.
     expect(2 * SIZE_LIMITS.RPC_CONTENT_BYTES + 5_200).toBeLessThanOrEqual(SIZE_LIMITS.RPC_FRAME_BYTES);
-    // Wire bodies retain the deliberate 2x projection/escape allowance over
-    // the current admission row; this is a relationship, not a second value.
-    expect(SIZE_LIMITS.WIRE_BODY_BYTES).toBe(2 * SIZE_LIMITS.ADMISSION_ROW_BYTES);
+    // Wire bodies retain the deliberate 2x projection/escape allowance, and each
+    // direction tracks its own rule: a request body follows admission, a response
+    // body follows the read threshold. Kept as two relationships rather than one
+    // value so the read side can be widened without widening what may be sent.
+    expect(SIZE_LIMITS.REQUEST_BODY_BYTES).toBe(2 * SIZE_LIMITS.ADMISSION_ROW_BYTES);
+    expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBe(2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES);
+    expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.REQUEST_BODY_BYTES,
+    );
     // This equality is permanent by definition: a read without `accept` is
     // bounded by the frame it has to fit, so the projection bound is that
     // frame. A body read is what moves content past it.
@@ -193,14 +210,14 @@ describe("size limit registry", () => {
     // threshold afterwards. `tests/write-implies-readable.test.ts` proves that
     // check binds, including for an injected codec that ignores this value.
     expect(SIZE_LIMITS.MARKDOWN_CODEC_STORED_BYTES).toBeGreaterThan(
-      SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
+      SIZE_LIMITS.ADMISSION_ROW_BYTES,
     );
     // The daemon store retains at least one maximum-size record.
     expect(SIZE_LIMITS.UNDO_TOTAL_BYTES).toBeGreaterThan(SIZE_LIMITS.UNDO_RECORD_BYTES);
     // Deliberately not asserted: that a single-frame response can carry a
     // maximum-size stored row. It cannot, which is why a large note is refused
     // `oversize` there rather than returned whole; a protocol-2 body read up to
-    // `WIRE_BODY_BYTES` is what returns it in one piece.
+    // `RESPONSE_BODY_BYTES` is what returns it in one piece.
   });
 
   it("defines named byte caps by import, not by literal", () => {
