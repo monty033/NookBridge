@@ -425,6 +425,32 @@ export function configureOpaquePlaceholderKey(keyMaterial: string | undefined): 
       : derivePlaceholderKey(keyMaterial);
 }
 
+/**
+ * Set the placeholder key from its derived bytes.
+ *
+ * A projection that runs in a worker has to mint the same opaque tokens as the
+ * thread that validates them later, and the worker must not be given the
+ * database key material it was derived from. This hands over the 32 derived
+ * bytes instead, so the derivation happens once on the thread that owns the
+ * database and the worker never sees the input.
+ */
+export function configureOpaquePlaceholderKeyBytes(key: Uint8Array | undefined): void {
+  if (key === undefined || key.length === 0) {
+    placeholderKey = randomBytes(32);
+    return;
+  }
+  if (key.length !== 32) throw new RangeError("placeholder key must be 32 bytes");
+  placeholderKey = Buffer.from(key);
+}
+
+/**
+ * The derived placeholder key, for handing to a worker that must mint the same
+ * tokens. Copy so a caller cannot mutate the live key through the return value.
+ */
+export function opaquePlaceholderKeyBytes(): Buffer {
+  return Buffer.from(placeholderKey);
+}
+
 function bindingKey(value: unknown, limit: number): string {
   const r = record(snapshot(value, limit), ["noteId", "revision"]);
   const noteId = r.noteId;
