@@ -29,7 +29,7 @@ import type { NotesnookStoredContent } from "./notesnook-write-adapter.js";
 import { NATIVE_DECODE_BYTES, NATIVE_EMIT_BYTES } from "./size-limits.js";
 
 export const NOTESNOOK_JSON_WRITER_ENABLED = false;
-export const MAX_NOTE_DOCUMENT_NATIVE_BYTES = NATIVE_EMIT_BYTES;
+export const MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES = NATIVE_EMIT_BYTES;
 
 /**
  * Largest envelope the decoder will walk.
@@ -1730,12 +1730,15 @@ export function serializeNoteDocumentNative(
     if (writer === "json" && !NOTESNOOK_JSON_WRITER_ENABLED) fail("json_writer_disabled");
     if (writer !== "html") fail("writer_unsupported");
     const kind = normaliseNotesnookListKind(options.listKind);
-    const doc = snapshot(document, MAX_NOTE_DOCUMENT_NATIVE_BYTES);
+    const doc = snapshot(document, MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES);
     validated(doc);
     closedDocument(doc);
     const context = options.context === undefined ? undefined : contexts.get(options.context);
     if (options.context !== undefined && !context) fail("context_unknown");
-    if (context && context.binding !== bindingKey(options.binding, MAX_NOTE_DOCUMENT_NATIVE_BYTES))
+    if (
+      context &&
+      context.binding !== bindingKey(options.binding, MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES)
+    )
       fail("context_binding_mismatch");
     if (JSON.stringify(references(doc)) !== JSON.stringify(context?.refs ?? []))
       fail("context_references_mismatch");
@@ -1743,14 +1746,14 @@ export function serializeNoteDocumentNative(
       // Unchanged, so the document is handed back as it came in. It was measured
       // against the decode bound on the way in; this path is a write, so it is
       // measured again against what the serializer is willing to emit.
-      return bounded(context.original, MAX_NOTE_DOCUMENT_NATIVE_BYTES);
+      return bounded(context.original, MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES);
     }
     return bounded(
       {
         type: context?.original.type ?? "tiptap",
         data: `${context?.container ?? '<div data-type="document">'}${renderBlocks(doc.blocks, kind, context?.payloads, context?.blocks)}</div>`,
       },
-      MAX_NOTE_DOCUMENT_NATIVE_BYTES,
+      MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES,
     );
   });
 }

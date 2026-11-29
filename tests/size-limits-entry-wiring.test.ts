@@ -56,14 +56,14 @@ describe("modules take the registry entry they are supposed to take", () => {
 
   it("the decoder charges the decode bound and the serializer the emit bound", async () => {
     const {
-      MAX_NOTE_DOCUMENT_NATIVE_BYTES,
+      MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES,
       MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
       decodeNoteDocumentNative,
       serializeNoteDocumentNative,
     } = await import("../src/core/note-document-native.js");
 
     // Swapping the two aliases fails here.
-    expect(MAX_NOTE_DOCUMENT_NATIVE_BYTES).toBe(60_000);
+    expect(MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES).toBe(60_000);
     expect(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES).toBe(70_000);
 
     // And the split actually binds. Nine paragraphs of 7,000 bytes put the whole
@@ -82,8 +82,75 @@ describe("modules take the registry entry they are supposed to take", () => {
 
     const binding = { noteId: "note", revision: "rev" };
     const decoded = decodeNoteDocumentNative(envelope, binding);
+
+    // A fresh write refuses at the emit bound, where the decode bound would have
+    // allowed it. The quantity under test is the rendered envelope, not the
+    // document it renders from, so the two directions are bracketed rather than
+    // measured: this document is over the bound and the small one below is under
+    // it.
     expect(() => serializeNoteDocumentNative(decoded.document, { binding })).toThrowError(
       expect.objectContaining({ reason: "document_too_large" }),
     );
+
+    // And so does the unchanged-document return, which is a write even though it
+    // hands back the bytes it was given. That branch only runs when the context
+    // is the one the document was decoded with, so passing it is what puts the
+    // second charge under test.
+    expect(() =>
+      serializeNoteDocumentNative(decoded.document, { context: decoded.context, binding }),
+    ).toThrowError(expect.objectContaining({ reason: "document_too_large" }));
+
+    // The other half of the bracket, and the only proof that the branch above was
+    // the unchanged one: a document that fits, serialized with its own context,
+    // comes back as the bytes it was decoded from — not as a re-render that
+    // happens to be the same size.
+    const small = decodeNoteDocumentNative({ type: "tiptap", data: "<p>small</p>" }, binding);
+    const unchanged = serializeNoteDocumentNative(small.document, {
+      context: small.context,
+      binding,
+    });
+    expect(unchanged).toEqual({ type: "tiptap", data: "<p>small</p>" });
+  });
+
+  it("the input walks charge the bound of the path they are on", async () => {
+    const { decodeNoteDocumentNative, serializeNoteDocumentNative } = await import(
+      "../src/core/note-document-native.js"
+    );
+    const binding = { noteId: "note", revision: "rev" };
+
+    // Each path allows eight times its own bound while walking input, so these
+    // sizes sit between the two allowances: 500,000 bytes is inside the decoder's
+    // (560,000) and outside the serializer's (480,000).
+    const big = "x".repeat(500_000);
+
+    // A stored envelope this size gets through the decoder's walk and is then
+    // refused by the decode bound itself. Under the serializer's walk it would
+    // have been envelope_too_large instead, so the reason discriminates.
+    expect(() =>
+      decodeNoteDocumentNative({ type: "tiptap", data: `<p>${big}</p>` }, binding),
+    ).toThrowError(expect.objectContaining({ reason: "document_too_large" }));
+
+    // The same size handed to the serializer is over its own walk, so it is
+    // refused there rather than by any validator bound.
+    const decoded = decodeNoteDocumentNative({ type: "tiptap", data: "<p>small</p>" }, binding);
+    const huge = { ...decoded.document, marker: big } as typeof decoded.document;
+    expect(() => serializeNoteDocumentNative(huge, { binding })).toThrowError(
+      expect.objectContaining({ reason: "envelope_too_large" }),
+    );
+
+    // The binding is walked beside the content, under the same bound. A binding
+    // this size is inside the decoder's walk, so it decodes; the serializer walks
+    // the same binding against its own smaller allowance and refuses it.
+    const longBinding = { noteId: `n${big}`, revision: "rev" };
+    const withLongBinding = decodeNoteDocumentNative(
+      { type: "tiptap", data: "<p>small</p>" },
+      longBinding,
+    );
+    expect(() =>
+      serializeNoteDocumentNative(withLongBinding.document, {
+        context: withLongBinding.context,
+        binding: longBinding,
+      }),
+    ).toThrowError(expect.objectContaining({ reason: "envelope_too_large" }));
   });
 });

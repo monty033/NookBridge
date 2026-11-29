@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { SIZE_LIMITS } from "../src/core/size-limits.js";
 import { MAX_NOTE_DOCUMENT_MARKDOWN_BYTES } from "../src/core/note-document-markdown.js";
 import {
-  MAX_NOTE_DOCUMENT_NATIVE_BYTES,
+  MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES,
   MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
 } from "../src/core/note-document-native.js";
 import {
@@ -147,12 +147,8 @@ describe("size limit registry", () => {
     expect(STAGE5_RPC_LIMITS.maxIdentifierBytes).toBe(SIZE_LIMITS.RPC_IDENTIFIER_BYTES);
     expect(STAGE4_WRITE_LIMITS.maxContentBytes).toBe(SIZE_LIMITS.STORED_CONTENT_BYTES);
     expect(STAGE4_WRITE_LIMITS.maxFragmentBytes).toBe(SIZE_LIMITS.FRAGMENT_BYTES);
-    expect(MAX_NOTE_DOCUMENT_NATIVE_BYTES).toBe(SIZE_LIMITS.NATIVE_EMIT_BYTES);
+    expect(MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES).toBe(SIZE_LIMITS.NATIVE_EMIT_BYTES);
     expect(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES).toBe(SIZE_LIMITS.NATIVE_DECODE_BYTES);
-    // The serializer measures the JSON envelope, which is always larger than the
-    // row it carries, so it binds before the adapter's admission check does.
-    // Stated as an ordering so that stops being true loudly if either moves.
-    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(SIZE_LIMITS.ADMISSION_ROW_BYTES);
     expect(MAX_NOTE_DOCUMENT_BLOCK_BYTES).toBe(SIZE_LIMITS.DOCUMENT_BLOCK_BYTES);
     expect(MAX_NOTE_DOCUMENT_INLINE_BYTES).toBe(SIZE_LIMITS.DOCUMENT_INLINE_BYTES);
     expect(MAX_NOTE_DOCUMENT_OPAQUE_SENTINEL_BYTES).toBe(
@@ -238,14 +234,22 @@ describe("size limit registry", () => {
     // bounded by the frame it has to fit, so the projection bound is that
     // frame. A body read is what moves content past it.
     expect(SIZE_LIMITS.PROJECTION_MARKDOWN_BYTES).toBe(SIZE_LIMITS.RPC_RESPONSE_BYTES);
-    // What the native codec produces, the read side accepts.
-    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(
-      SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
+    // The serializer measures the JSON envelope, which is always larger than the
+    // row it carries, so it binds before the adapter's admission check does.
+    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(SIZE_LIMITS.ADMISSION_ROW_BYTES);
+    // The decoder is charged on a stored row that the read threshold has already
+    // admitted, so the read threshold is its ceiling: nothing wider than read can
+    // reach it. It is not a promise that every admitted row decodes — the decoder
+    // measures the whole JSON envelope while the read threshold measures `data`,
+    // so the envelopes at the very top of the admitted range take the Markdown
+    // fallback instead. That is the documented behaviour, not an invariant.
+    expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.NATIVE_DECODE_BYTES,
     );
-    // And what it produces, the decoder must be able to open again — otherwise
-    // the bridge writes a document it cannot read back. This is the property the
-    // two bounds exist to express, and neither bound against the read threshold
-    // implies it.
+    // And what the serializer emits, the decoder must be able to open again —
+    // otherwise the bridge writes a document it cannot read back. This is the
+    // property the two entries exist to express, and neither bound against the
+    // read threshold implies it.
     expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(SIZE_LIMITS.NATIVE_DECODE_BYTES);
     // The codec's guard is looser than the admission rule on purpose: it bounds
     // allocation, and the adapter measures the produced row against admission

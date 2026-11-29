@@ -369,7 +369,10 @@ describe("bound selection with accept", () => {
   it("delivers a projection of exactly RESPONSE_BODY_BYTES and refuses one byte more single-frame", async () => {
     const { socketPath } = await daemon();
     serializerOverride.value = "z".repeat(RESPONSE_BODY_BYTES);
-    const atBound = await exchange(socketPath, getFrame("at", noteId("small"), RESPONSE_BODY_BYTES));
+    const atBound = await exchange(
+      socketPath,
+      getFrame("at", noteId("small"), RESPONSE_BODY_BYTES),
+    );
     const at = splitHeader(atBound.bytes);
     expect(at.header).toMatchObject({
       result: { contentStatus: "ok", markdownBytes: RESPONSE_BODY_BYTES },
@@ -741,7 +744,13 @@ describe("a peer that goes away mid-body", () => {
       }),
     );
     const audited = JSON.stringify(records);
-    for (const absent of ["stall", "second", noteId("small"), "ssss", String(RESPONSE_BODY_BYTES)]) {
+    for (const absent of [
+      "stall",
+      "second",
+      noteId("small"),
+      "ssss",
+      String(RESPONSE_BODY_BYTES),
+    ]) {
       expect(audited, absent).not.toContain(absent);
     }
   });

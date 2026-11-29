@@ -2506,9 +2506,7 @@ export const parseRpcFrame: (input: Uint8Array) => RpcRequest = wrapProtocolBoun
  * error messages, `cause` chains, or context through the boundary.
  */
 function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Uint8Array {
-  const resultContentBytes = allowBody
-    ? RESPONSE_BODY_BYTES
-    : STAGE5_RPC_LIMITS.maxContentBytes;
+  const resultContentBytes = allowBody ? RESPONSE_BODY_BYTES : STAGE5_RPC_LIMITS.maxContentBytes;
   if (envelope === null || typeof envelope !== "object" || arrayIsArray(envelope)) {
     throw rpcProtocolError("rpc protocol: response envelope must be a plain object");
   }
