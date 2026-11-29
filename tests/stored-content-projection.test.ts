@@ -127,13 +127,17 @@ describe("the stored-content projection", () => {
     // surrogate reaches this through the read-only fallback, which keeps it: the
     // HTML parser strips control characters but has no way to repair half of a
     // surrogate pair.
+    // A one-byte offer is the discriminating case: had the projection measured
+    // this Markdown against the offer it would be `oversize`, so the outcome
+    // proves the bound switched rather than merely that the flag is false.
     const unpaired = projectStoredContent({
       envelope: { type: "html", data: "<p>a\ud800b</p>" },
       binding: BINDING,
-      bodyMarkdownBytes: 10_000,
+      bodyMarkdownBytes: 1,
     });
     expect(unpaired.markdown).toContain("\ud800");
     expect(unpaired.carriesBody).toBe(false);
+    expect(unpaired.outcome).toBe("serializer_fallback");
     // And the predicate agrees with what the projection decided.
     expect(canCarryMarkdownAsBody(unpaired.markdown as string)).toBe(false);
     expect(canCarryMarkdownAsBody("plain\ntext\twith tabs")).toBe(true);
@@ -151,21 +155,6 @@ describe("the stored-content projection", () => {
     // of a serializer code, which can only belong to a document that decoded.
     expect(projection.reason).toBe("envelope_shape");
     expect(projection.serializationReason).toBeUndefined();
-  });
-
-  it("reports a serializer refusal as a fallback carrying the closed code", () => {
-    // A document the decoder accepts but the strict serializer refuses: the
-    // result must still be editable Markdown, with the code the census counts.
-    const projection = projectStoredContent({
-      envelope: stored(
-        '<div data-type="document"><p>ok</p><div data-type="totally-unknown-node">x</div></div>',
-      ),
-      binding: BINDING,
-    });
-    expect(["strict", "strict_with_preserved_blocks", "serializer_fallback"]).toContain(
-      projection.outcome,
-    );
-    expect(projection.markdown).toBeDefined();
   });
 });
 
@@ -193,6 +182,19 @@ describe("the decision order around the projection", () => {
     expect(classification.markdown).toBeUndefined();
     expect(classification.reason).toBeUndefined();
     expect(classification.serializationReason).toBeUndefined();
+
+    // The case where the reason matters: a note that fell back still has a
+    // decode reason, and it has to survive the preflight throwing.
+    const fallback = classifyNoteContentProjection({
+      requestId: "req-1",
+      noteId: "note-1",
+      contentRefusal: undefined,
+      note: hostile,
+      envelope: { type: "html", data: "<p>a\u0001b</p>" },
+    });
+    expect(fallback.outcome).toBe("unavailable");
+    expect(fallback.reason).toBe("control_character");
+    expect(fallback.serializationStage).toBeUndefined();
 
     // The control: the same note with a plain title is classified normally, so
     // the test above fails on the getter and not on the fixture.

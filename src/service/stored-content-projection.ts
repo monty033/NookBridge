@@ -178,9 +178,10 @@ interface FailureClassification {
  *
  * This runs inside a `catch`, so nothing above it can guard it: the reader of a
  * hostile error object can throw from its getters as easily as the throw it is
- * being asked about. Any failure to classify is itself classified as
- * `unclassified` rather than escaping and turning a note that cannot be
- * projected into a request that fails.
+ * being asked about. A failure to classify returns `undefined`, and the caller
+ * answers `unavailable` — what this path produced before the extraction. It does
+ * not invent `unclassified`, which would claim the decode succeeded when nothing
+ * about the failure is known.
  */
 function classifyFailure(error: unknown): FailureClassification | undefined {
   try {
