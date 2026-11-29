@@ -13,8 +13,16 @@
  *      document still carries opaque blocks
  *   6. a failing strict serializer -> serializer fallback, whose closed
  *      validator code is recorded so the census can say why
- *   7. decoded Markdown over the response budget, or the whole response over
- *      preflight -> oversize
+ *   7. decoded Markdown over the budget it was measured against -> oversize
+ *
+ * Step 7's Markdown half travels with the projection: the bound is one number
+ * the caller passes in, and measuring the string against it belongs beside the
+ * string. Its response half — the header's own fields charged alongside the
+ * Markdown — stays here, because it is about the response and not the document.
+ *
+ * Steps 3-7 now live in `stored-content-projection.ts`, which is the part a
+ * worker can be handed. This module keeps the order itself: the policy questions
+ * first, then the projection, then the response preflight.
  *
  * The refusal reason is carried only so the operator census can count it.  It is
  * never included in the `notes.get` projection.
@@ -35,16 +43,6 @@ export { canCarryMarkdownAsBody };
 
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const bufferByteLength = Buffer.byteLength;
-
-/**
- * Bounded Markdown content size for `notes.get` when the read carries no
- * `accept`. It is the single-frame response bound, so the two are equal by
- * definition. A body-framed read that can send Markdown as a declared body
- * does not raise this value: it uses the bound it negotiated. Text a declared
- * body cannot carry is measured here, so the answer matches the read without
- * `accept`.
- */
-const MAX_PROJECTION_MARKDOWN_BYTES = PROJECTION_MARKDOWN_BYTES;
 
 export type NoteProjectionOutcome =
   | "strict"
@@ -90,10 +88,11 @@ export interface NoteProjectionClassification {
   readonly markdown?: string;
   readonly markdownBytes?: number;
   /**
-   * Opaque blocks (and of those, list regions) in the decoded document, counted
-   * only when the outcome is one of {@link PRESERVING_OUTCOMES}. Any other
-   * outcome, including a note that decoded and then fell back or went over
-   * budget, carries zero.
+   * Opaque blocks (and of those, list regions) in the decoded document. The
+   * projection counts them only for a document it decoded and rendered — a
+   * strict render with preserved blocks, or a strict render that then fell back
+   * to read-only Markdown. A native refusal, an unavailable envelope or an
+   * oversize result reports zero, because nothing was decoded to count.
    */
   readonly preservedBlocks: number;
   readonly preservedTaskLists: number;
@@ -165,7 +164,7 @@ export function fitsSingleFrameNoteProjection(
   note: object,
   markdown: string,
 ): boolean {
-  if (bufferByteLength(markdown, "utf8") > MAX_PROJECTION_MARKDOWN_BYTES) return false;
+  if (bufferByteLength(markdown, "utf8") > PROJECTION_MARKDOWN_BYTES) return false;
   const charged = chargedNoteFields(requestId, note);
   charged.push(markdown);
   return fitsResponsePreflight(charged);
@@ -208,17 +207,32 @@ export function classifyNoteContentProjection(
     preservedBlocks: projection.preservedBlocks,
     preservedTaskLists: projection.preservedTaskLists,
   } as const;
-  // Step 7 is the response's business, not the document's: it charges the
-  // header's own fields alongside the Markdown, so it stays where the request is
-  // known.
+  // Step 7's response half: the header's own fields are charged alongside the
+  // Markdown, so it stays where the request is known. The predicate that decided
+  // which bound applied travelled with the projection, so it is not run a second
+  // time over the whole Markdown here.
   if (projection.markdown === undefined) return result;
   const markdown = projection.markdown;
-  const carriesBody = input.bodyMarkdownBytes !== undefined && canCarryMarkdownAsBody(markdown);
-  const charged = chargedNoteFields(input.requestId, input.note);
-  if (carriesBody) charged.push(...BODY_DECLARATION_CHARGE);
-  else charged.push(markdown);
-  if (!fitsResponsePreflight(charged)) {
-    return { ...result, outcome: "oversize", ...nothing };
+  try {
+    const charged = chargedNoteFields(input.requestId, input.note);
+    if (projection.carriesBody) charged.push(...BODY_DECLARATION_CHARGE);
+    else charged.push(markdown);
+    if (!fitsResponsePreflight(charged)) {
+      return { ...result, outcome: "oversize", ...nothing };
+    }
+  } catch {
+    // Reading the header's fields runs their getters. A metadata object whose
+    // getter throws used to be classified `unavailable` by the outer guard that
+    // this step used to sit inside, and the census can hand that object over, so
+    // the answer is the same one it gave then.
+    return {
+      outcome: "unavailable",
+      ...(projection.reason === undefined ? {} : { reason: projection.reason }),
+      ...(projection.serializationReason === undefined
+        ? {}
+        : { serializationReason: projection.serializationReason }),
+      ...nothing,
+    };
   }
   return { ...result, markdown, markdownBytes: projection.markdownBytes ?? 0 };
 }

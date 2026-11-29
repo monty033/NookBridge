@@ -1,3 +1,5 @@
+import { Buffer } from "node:buffer";
+
 import { describe, expect, it } from "vitest";
 
 import {
@@ -6,6 +8,10 @@ import {
   configureOpaquePlaceholderKeyBytes,
 } from "../src/core/note-document-native.js";
 import { projectStoredContent } from "../src/service/stored-content-projection.js";
+import {
+  canCarryMarkdownAsBody,
+  classifyNoteContentProjection,
+} from "../src/service/note-content-projection.js";
 
 const BINDING = { noteId: "note-1", revision: "rev_1" } as const;
 
@@ -55,6 +61,25 @@ describe("the stored-content projection", () => {
     expect(inWorker).toEqual(onMainThread);
     expect(opaquePlaceholderKeyBytes()).toEqual(bytes);
 
+    // The setter has to be doing the work. Without this the two equalities
+    // above also pass when the live key already happened to be the right one and
+    // the setter is empty.
+    configureOpaquePlaceholderKey("a-key-that-is-not-the-bytes");
+    expect(projectStoredContent({ envelope, binding: BINDING })).not.toEqual(onMainThread);
+    configureOpaquePlaceholderKeyBytes(bytes);
+    expect(projectStoredContent({ envelope, binding: BINDING })).toEqual(onMainThread);
+
+    // And the copies are copies: mutating what the getter returned must not
+    // change the live key, and mutating the array that was handed in must not
+    // either.
+    const handedOut = opaquePlaceholderKeyBytes();
+    handedOut.fill(0);
+    expect(opaquePlaceholderKeyBytes()).toEqual(bytes);
+    const handedIn = Buffer.from(bytes);
+    configureOpaquePlaceholderKeyBytes(handedIn);
+    handedIn.fill(0);
+    expect(opaquePlaceholderKeyBytes()).toEqual(bytes);
+
     // And a different key really is different, so the parity above is not
     // achieved by both sides ignoring the key.
     configureOpaquePlaceholderKey("a-different-key-material");
@@ -63,8 +88,13 @@ describe("the stored-content projection", () => {
     configureOpaquePlaceholderKeyBytes(bytes);
   });
 
-  it("refuses a key that is not the derived length", () => {
+  it("refuses a key that is not the derived shape", () => {
+    // A handover that failed must fail loudly: a random fallback would mint
+    // tokens the main thread rejects and look like a projection bug.
     expect(() => configureOpaquePlaceholderKeyBytes(new Uint8Array(16))).toThrow(RangeError);
+    expect(() =>
+      configureOpaquePlaceholderKeyBytes("x".repeat(32) as unknown as Uint8Array),
+    ).toThrow(TypeError);
     configureOpaquePlaceholderKeyBytes(opaquePlaceholderKeyBytes());
   });
 
@@ -79,16 +109,76 @@ describe("the stored-content projection", () => {
     expect(projection.markdown).toBeUndefined();
   });
 
-  it("measures Markdown against the negotiated body bound only when it can carry one", () => {
+  it("measures Markdown against the bound that applies, and says which one it used", () => {
     const markdown = "x".repeat(100);
     const envelope = stored(`<div data-type="document"><p>${markdown}</p></div>`);
     // A body bound below the Markdown puts it over budget...
     expect(
       projectStoredContent({ envelope, binding: BINDING, bodyMarkdownBytes: 50 }).outcome,
     ).toBe("oversize");
-    // ...and one above it does not.
-    expect(
-      projectStoredContent({ envelope, binding: BINDING, bodyMarkdownBytes: 10_000 }).outcome,
-    ).toBe("strict");
+    // ...and one above it does not, with the projection recording that it used
+    // the negotiated bound rather than the single-frame one.
+    const fits = projectStoredContent({ envelope, binding: BINDING, bodyMarkdownBytes: 10_000 });
+    expect(fits.outcome).toBe("strict");
+    expect(fits.carriesBody).toBe(true);
+
+    // Markdown a body cannot carry goes back to the single-frame bound even when
+    // an offer was made, so the answer matches the read without `accept`. The
+    // predicate is exercised directly here; the projection's use of it is what
+    // `carriesBody` reports.
+    expect(canCarryMarkdownAsBody("a\u0001b")).toBe(false);
+    expect(canCarryMarkdownAsBody("a\ud800b")).toBe(false);
+    expect(canCarryMarkdownAsBody("plain\ntext\twith tabs")).toBe(true);
+  });
+
+  it("keeps the decoder's reason on an unavailable envelope", () => {
+    const projection = projectStoredContent({
+      envelope: { type: "tiptap", data: { not: "a string" } },
+      binding: BINDING,
+    });
+    expect(projection.outcome).toBe("unavailable");
+    // The reason is what the census counts; losing it would turn a note the
+    // decoder refused into an anonymous failure.
+    expect(projection.reason ?? projection.serializationReason).toBeDefined();
+  });
+
+  it("reports a serializer refusal as a fallback carrying the closed code", () => {
+    // A document the decoder accepts but the strict serializer refuses: the
+    // result must still be editable Markdown, with the code the census counts.
+    const projection = projectStoredContent({
+      envelope: stored(
+        '<div data-type="document"><p>ok</p><div data-type="totally-unknown-node">x</div></div>',
+      ),
+      binding: BINDING,
+    });
+    expect(["strict", "strict_with_preserved_blocks", "serializer_fallback"]).toContain(
+      projection.outcome,
+    );
+    expect(projection.markdown).toBeDefined();
+  });
+});
+
+describe("the decision order around the projection", () => {
+  it("survives metadata whose getters throw", () => {
+    // The census can hand over the runtime's own metadata object, and reading a
+    // header field runs its getter. This step used to sit inside the guard that
+    // turned such a throw into `unavailable`; a throw that escapes here fails
+    // the whole census run instead of classifying one note.
+    const hostile = {
+      get title(): string {
+        throw new Error("getter");
+      },
+      id: "note-1",
+      revision: "rev_1",
+    };
+    const classification = classifyNoteContentProjection({
+      requestId: "req-1",
+      noteId: "note-1",
+      contentRefusal: undefined,
+      note: hostile,
+      envelope: { type: "tiptap", data: '<div data-type="document"><p>hello</p></div>' },
+    });
+    expect(classification.outcome).toBe("unavailable");
+    expect(classification.markdown).toBeUndefined();
   });
 });

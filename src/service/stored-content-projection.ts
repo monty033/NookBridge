@@ -42,7 +42,9 @@ const bufferByteLength = Buffer.byteLength;
  * is no longer produced, so counting preserved blocks for it would be counting a
  * case that cannot occur.
  */
-const PRESERVING_OUTCOMES: ReadonlySet<string> = new Set(["strict_with_preserved_blocks"]);
+const PRESERVING_OUTCOMES: ReadonlySet<StoredContentOutcome> = new Set([
+  "strict_with_preserved_blocks",
+]);
 
 /**
  * Bounded Markdown content size when the read carries no `accept`. It is the
@@ -98,6 +100,13 @@ export interface StoredContentProjection {
   readonly markdownBytes?: number;
   readonly preservedBlocks: number;
   readonly preservedTaskLists: number;
+  /**
+   * Whether the Markdown was measured against the caller's body bound rather
+   * than the single-frame one. The response's own preflight needs this answer,
+   * and recomputing it there would run the whole Markdown through the predicate
+   * again — on the main thread, which is the work this slice is moving away.
+   */
+  readonly carriesBody: boolean;
 }
 
 function countPreserved(
@@ -158,6 +167,36 @@ function hasDisallowedMarkdownControl(value: string): boolean {
   return false;
 }
 
+interface FailureClassification {
+  readonly reason?: NativeFailureReason;
+  readonly serializationReason?: NoteDocumentErrorCode | "unclassified";
+  readonly serializationStage?: NoteDocumentSerializationStage;
+}
+
+/**
+ * Sort a caught error into the closed reasons the census counts.
+ *
+ * This runs inside a `catch`, so nothing above it can guard it: the reader of a
+ * hostile error object can throw from its getters as easily as the throw it is
+ * being asked about. Any failure to classify is itself classified as
+ * `unclassified` rather than escaping and turning a note that cannot be
+ * projected into a request that fails.
+ */
+function classifyFailure(error: unknown): FailureClassification {
+  try {
+    if (error instanceof NoteDocumentNativeError) return { reason: error.reason };
+    if (isNoteDocumentError(error)) {
+      return {
+        serializationReason: error.code,
+        serializationStage: error.serializationStage ?? "unclassified",
+      };
+    }
+    return { serializationReason: "unclassified", serializationStage: "unclassified" };
+  } catch {
+    return { serializationReason: "unclassified", serializationStage: "unclassified" };
+  }
+}
+
 function readOnlyMarkdownFallback(envelope: unknown): string {
   if (!envelope || typeof envelope !== "object") throw new Error("unavailable");
   const candidate = envelope as { type?: unknown; data?: unknown };
@@ -207,14 +246,10 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
     // decode, and the serializer's own guard makes those a `NoteDocumentError`
     // carrying a closed code — the only thing that can tell an operator why a
     // note is not editable.
-    if (error instanceof NoteDocumentNativeError) reason = error.reason;
-    else if (isNoteDocumentError(error)) {
-      serializationReason = error.code;
-      serializationStage = error.serializationStage ?? "unclassified";
-    } else {
-      serializationReason = "unclassified";
-      serializationStage = "unclassified";
-    }
+    const failure = classifyFailure(error);
+    reason = failure.reason;
+    serializationReason = failure.serializationReason;
+    serializationStage = failure.serializationStage;
     try {
       markdown = readOnlyMarkdownFallback(input.envelope);
       outcome = "serializer_fallback";
@@ -225,6 +260,7 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
         ...(reason === undefined ? {} : { reason }),
         ...(serializationReason === undefined ? {} : { serializationReason }),
         ...nothing,
+        carriesBody: false,
       };
     }
   }
@@ -237,6 +273,7 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
     (serializationReason !== undefined && outcome === "serializer_fallback");
   const result = {
     outcome,
+    carriesBody: false,
     ...(reason === undefined ? {} : { reason }),
     ...(serializationReason === undefined ? {} : { serializationReason }),
     ...(serializationStage === undefined ? {} : { serializationStage }),
@@ -244,7 +281,8 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
       ? { preservedBlocks: preserved.blocks, preservedTaskLists: preserved.lists }
       : nothing),
   } as const;
-  const oversize = { ...result, outcome: "oversize", ...nothing } as const;
+  const oversizeFor = (carriesBody: boolean) =>
+    ({ ...result, outcome: "oversize", carriesBody, ...nothing }) as const;
   // Markdown a declared body cannot carry is measured against the bound the same
   // read without `accept` would get, not against the offer: otherwise a small
   // offer alone would turn an inline answer into `oversize`. The whole
@@ -252,6 +290,6 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
   // is truncated to fit either bound.
   const carriesBody = input.bodyMarkdownBytes !== undefined && canCarryMarkdownAsBody(markdown);
   const bound = carriesBody ? (input.bodyMarkdownBytes as number) : MAX_PROJECTION_MARKDOWN_BYTES;
-  if (markdownBytes > bound) return oversize;
-  return { ...result, markdown, markdownBytes };
+  if (markdownBytes > bound) return oversizeFor(carriesBody);
+  return { ...result, carriesBody, markdown, markdownBytes };
 }

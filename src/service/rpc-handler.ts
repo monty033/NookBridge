@@ -2243,7 +2243,9 @@ type BoundedNoteRead = {
  *
  * The decision order (and every category) lives in
  * `note-content-projection.ts`, shared with the edit census so the census
- * partitions the corpus exactly the way a read does.
+ * partitions the corpus exactly the way a read does. The decode and Markdown
+ * half of it is `stored-content-projection.ts`, which is the part that can run
+ * off this thread.
  */
 function readBoundedNoteContent(
   contentRefusal: unknown,
