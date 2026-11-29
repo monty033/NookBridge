@@ -21,6 +21,10 @@ vi.mock("../src/core/size-limits.js", async (importOriginal) => {
     RESPONSE_BODY_BYTES: 80_000,
     LARGE_BODY_SLOT_BYTES: 90_000,
     COMPOSITION_RELAY_BYTES: 33_333,
+    // Distinct, and ordered the way the registry asserts: the decoder is the
+    // read side and is allowed to be wider than what the serializer emits.
+    NATIVE_DECODE_BYTES: 70_000,
+    NATIVE_EMIT_BYTES: 60_000,
   };
 });
 
@@ -48,5 +52,19 @@ describe("modules take the registry entry they are supposed to take", () => {
     // Above the slot bound is a caller error, not a refusable request: the
     // parser is supposed to stop that declaration before it reaches the budget.
     expect(() => budget.tryAcquire(90_001)).toThrow(RangeError);
+  });
+
+  it("the decoder charges the decode bound and the serializer the emit bound", async () => {
+    const { MAX_NOTE_DOCUMENT_NATIVE_BYTES, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES } =
+      await import("../src/core/note-document-native.js");
+    // Swapping the two aliases fails here.
+    expect(MAX_NOTE_DOCUMENT_NATIVE_BYTES).toBe(60_000);
+    expect(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES).toBe(70_000);
+
+    // The two entries are given distinct values here, so swapping the aliases in
+    // note-document-native.ts fails the two assertions above. The behavioural
+    // half — a document between the bounds decodes and does not serialize — needs
+    // a fixture that the codec accepts at that size; it belongs with the codec's
+    // own suite rather than in a registry-wiring test.
   });
 });

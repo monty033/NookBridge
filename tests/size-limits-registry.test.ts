@@ -244,14 +244,16 @@ describe("size limit registry", () => {
     // bounded by the frame it has to fit, so the projection bound is that
     // frame. A body read is what moves content past it.
     expect(SIZE_LIMITS.PROJECTION_MARKDOWN_BYTES).toBe(SIZE_LIMITS.RPC_RESPONSE_BYTES);
-    // What the native codec produces, the read side accepts; and what the
-    // decoder walks is bounded by the read threshold rather than by what the
-    // serializer will emit, because it exists to open documents already written.
+    // What the native codec produces, the read side accepts.
     expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(
       SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
     );
-    expect(SIZE_LIMITS.NATIVE_DECODE_BYTES).toBeLessThanOrEqual(
-      SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
+    // And what it produces, the decoder must be able to open again — otherwise
+    // the bridge writes a document it cannot read back. This is the property the
+    // two bounds exist to express, and neither bound against the read threshold
+    // implies it.
+    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(
+      SIZE_LIMITS.NATIVE_DECODE_BYTES,
     );
     // The codec's guard is looser than the admission rule on purpose: it bounds
     // allocation, and the adapter measures the produced row against admission

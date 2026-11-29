@@ -344,7 +344,7 @@ function clean(s: string): string {
   return s;
 }
 // Snapshot own data only; never invoke accessors, proxies, toJSON or cycles.
-function snapshot(value: unknown): unknown {
+function snapshot(value: unknown, limit = MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES): unknown {
   const active = new Set<object>();
   let count = 0;
   let bytes = 0;
@@ -352,7 +352,7 @@ function snapshot(value: unknown): unknown {
     if (++count > 100_000 || depth > 80) fail("envelope_too_complex");
     if (typeof v === "string") {
       bytes += Buffer.byteLength(v);
-      if (bytes > MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES * 8) fail("envelope_too_large");
+      if (bytes > limit * 8) fail("envelope_too_large");
       return clean(v);
     }
     if (v === undefined || v === null || typeof v === "boolean" || typeof v === "number") return v;
@@ -434,9 +434,11 @@ function bindingKey(value: unknown): string {
     defer("binding_invalid");
   return JSON.stringify([noteId, revision]);
 }
-function bounded(stored: NotesnookStoredContent): NotesnookStoredContent {
-  if (Buffer.byteLength(JSON.stringify(stored)) > MAX_NOTE_DOCUMENT_NATIVE_BYTES)
-    fail("document_too_large");
+function bounded(
+  stored: NotesnookStoredContent,
+  limit: number,
+): NotesnookStoredContent {
+  if (Buffer.byteLength(JSON.stringify(stored)) > limit) fail("document_too_large");
   return Object.freeze(stored);
 }
 /**
@@ -1519,7 +1521,10 @@ export function decodeNoteDocumentNative(
     // A string body under an unknown type is still scanned as markup, so its
     // class is certified like any other; with no string body there is none.
     const data = typeof r.data === "string" ? r.data : "";
-    const original = bounded({ type: r.type as NotesnookStoredContent["type"], data });
+    const original = bounded(
+      { type: r.type as NotesnookStoredContent["type"], data },
+      MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
+    );
     const nodes = parseHtml(data);
     const roots = elements(nodes);
     if (!roots.length && data.trim()) defer("document_without_blocks");
@@ -1728,7 +1733,7 @@ export function serializeNoteDocumentNative(
     if (writer === "json" && !NOTESNOOK_JSON_WRITER_ENABLED) fail("json_writer_disabled");
     if (writer !== "html") fail("writer_unsupported");
     const kind = normaliseNotesnookListKind(options.listKind);
-    const doc = snapshot(document);
+    const doc = snapshot(document, MAX_NOTE_DOCUMENT_NATIVE_BYTES);
     validated(doc);
     closedDocument(doc);
     const context = options.context === undefined ? undefined : contexts.get(options.context);
@@ -1737,10 +1742,18 @@ export function serializeNoteDocumentNative(
       fail("context_binding_mismatch");
     if (JSON.stringify(references(doc)) !== JSON.stringify(context?.refs ?? []))
       fail("context_references_mismatch");
-    if (context && fingerprint(doc) === context.baseline) return context.original;
-    return bounded({
-      type: context?.original.type ?? "tiptap",
-      data: `${context?.container ?? '<div data-type="document">'}${renderBlocks(doc.blocks, kind, context?.payloads, context?.blocks)}</div>`,
-    });
+    if (context && fingerprint(doc) === context.baseline) {
+      // Unchanged, so the document is handed back as it came in. It was measured
+      // against the decode bound on the way in; this path is a write, so it is
+      // measured again against what the serializer is willing to emit.
+      return bounded(context.original, MAX_NOTE_DOCUMENT_NATIVE_BYTES);
+    }
+    return bounded(
+      {
+        type: context?.original.type ?? "tiptap",
+        data: `${context?.container ?? '<div data-type="document">'}${renderBlocks(doc.blocks, kind, context?.payloads, context?.blocks)}</div>`,
+      },
+      MAX_NOTE_DOCUMENT_NATIVE_BYTES,
+    );
   });
 }

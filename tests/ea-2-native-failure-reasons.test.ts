@@ -23,7 +23,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   decodeNoteDocumentNative,
-  MAX_NOTE_DOCUMENT_NATIVE_BYTES,
+  MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
   NATIVE_FAILURE_REASONS,
   nativeFailureClass,
   NoteDocumentNativeError,
@@ -97,7 +97,7 @@ const TABLE: ReadonlyArray<Entry> = [
     failureClass: "limit",
     exercise: () =>
       decodeNoteDocumentNative(envelope("<p>x</p>"), {
-        noteId: "x".repeat(MAX_NOTE_DOCUMENT_NATIVE_BYTES * 8 + 1),
+        noteId: "x".repeat(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES * 8 + 1),
         revision: "r",
       }),
   },
@@ -195,7 +195,7 @@ const TABLE: ReadonlyArray<Entry> = [
   {
     reason: "document_too_large",
     failureClass: "limit",
-    exercise: decode("x".repeat(MAX_NOTE_DOCUMENT_NATIVE_BYTES + 1)),
+    exercise: decode("x".repeat(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES + 1)),
   },
   {
     reason: "url_not_permitted",
