@@ -10,16 +10,21 @@
  * they are named below when they matter for note size.
  *
  * Most entries are independent conservative numbers, not consequences of one
- * another. Four are derived, in two different ways. `PROJECTION_MARKDOWN_BYTES`
- * is defined as `RPC_RESPONSE_BYTES`, permanently: a read without `accept` is
- * bounded by the frame it has to fit, so the two are the same number by
- * definition. `ADMISSION_ROW_BYTES` names a job a neighbour currently does, so
- * that job can move without moving the bound that happens to share its value;
- * `WIRE_BODY_BYTES` is a multiple of `ADMISSION_ROW_BYTES` so wire sizing can
- * never outrun admission; `PROJECTION_HTML_BYTES` follows
- * `STORED_CONTENT_READ_BYTES` because both measure the same stored string, so
- * the fallback's cap cannot bind before the read threshold. Derived entries say
- * which derivation applies. One entry, `BODY_RECEIVE_TIMEOUT_MS`, is a deadline
+ * another. `ADMISSION_ROW_BYTES` and `STORED_CONTENT_READ_BYTES` are both
+ * written as plain numbers even though they are equal today: they are two
+ * rules — what may be created, and what must still open — and the read side is
+ * meant to be able to move first. Entries that do derive from one of them say
+ * which: `PROJECTION_MARKDOWN_BYTES` is `RPC_RESPONSE_BYTES` permanently,
+ * because a read without `accept` is bounded by the frame it has to fit;
+ * `REQUEST_BODY_BYTES` follows admission and `RESPONSE_BODY_BYTES` follows the
+ * read threshold, so each direction's wire sizing tracks its own rule;
+ * `PROJECTION_HTML_BYTES` follows `STORED_CONTENT_READ_BYTES` because both
+ * measure the same stored string, so the fallback's cap cannot bind before the
+ * read threshold. `COMPOSITION_RELAY_BYTES` is the larger of the inbound cap and
+ * admission, because a composed result's byte count is the caller's text for a
+ * Markdown write but the produced row for a native one; `LARGE_BODY_SLOT_BYTES`
+ * is the larger of the two wire directions, because the shared slot holds one
+ * operation of either kind. One entry, `BODY_RECEIVE_TIMEOUT_MS`, is a deadline
  * rather than a byte cap, and lives here because it bounds the same exchange.
  *
  * Rules for this file:
@@ -73,7 +78,7 @@ export const RPC_FRAME_BYTES = 65_536;
  * out in one reply frame. A note's projection is bounded through
  * `PROJECTION_MARKDOWN_BYTES`, which is this value. A read that carries
  * `accept` may send Markdown it can carry as a declared body under
- * `min(accept.bodyBytes, WIRE_BODY_BYTES)` instead, with only its header in
+ * `min(accept.bodyBytes, RESPONSE_BODY_BYTES)` instead, with only its header in
  * this frame; Markdown a body cannot carry is still bounded and answered by
  * this frame, exactly as the read without `accept` is.
  */
@@ -86,7 +91,7 @@ export const RPC_RESPONSE_BYTES = 65_536;
  * Derived, and equal to `RPC_RESPONSE_BYTES` by definition: a read that carries
  * no `accept` is bounded by the frame it has to fit. It is not a value that
  * could drift from the frame, and a body-framed read does not raise it — that
- * read is bounded by `min(accept.bodyBytes, WIRE_BODY_BYTES)` instead. This
+ * read is bounded by `min(accept.bodyBytes, RESPONSE_BODY_BYTES)` instead. This
  * value still applies to Markdown a declared body cannot carry: a lone
  * surrogate, or a disallowed control character. Both go back to the bound the
  * same read without `accept` would get, answered inline or refused by the
@@ -178,62 +183,96 @@ export const MCP_QUERY_BYTES = 512;
  * Largest stored content the write path accepts.
  *
  * Applied to what a caller sends — an inbound Markdown body or native
- * envelope — not to what the path produces. The produced row is bounded
- * separately, and differently by codec: the native codec is bounded by
- * `NATIVE_DOCUMENT_BYTES`, the Markdown codec by
- * `MARKDOWN_CODEC_STORED_BYTES`.
+ * envelope — not to what the path produces. Each codec has its own allocation
+ * guard on the way out (`NATIVE_EMIT_BYTES`, `MARKDOWN_CODEC_STORED_BYTES`),
+ * and every produced row is then measured against `ADMISSION_ROW_BYTES`, which
+ * is the rule that decides what may still be created.
  */
 export const STORED_CONTENT_BYTES = 262_144;
 
 /**
  * Largest stored content row the read path will decode.
  *
- * Equal to the inbound `STORED_CONTENT_BYTES`, because the read threshold must
- * not be tighter than what the native write path accepts.
+ * The row the read path will accept. It is never below `ADMISSION_ROW_BYTES`
+ * (what the write path may still create) nor below the inbound
+ * `STORED_CONTENT_BYTES` (which keep-both conflict resolution writes verbatim,
+ * without passing through the admission guard); the registry test asserts both
+ * orderings. They are stated as orderings rather than recorded as an equality
+ * because the read side is allowed to rise first.
  *
- * This is the row the read path will accept, and the row the write path is
- * allowed to produce. The Markdown codec's own bound (`MARKDOWN_CODEC_STORED_BYTES`)
- * is larger, because it is an allocation guard rather than an admission rule, so
- * the adapter measures the row it produced — after encoding, on create, update
- * and the composed result of an append — and refuses it as `too_large` before
- * any mutator runs.
+ * The check on what is written is `ADMISSION_ROW_BYTES`, not this value: the
+ * adapter measures the row it produced — after encoding, on create, update and
+ * the composed result of an append — and refuses it as `too_large` before any
+ * mutator runs. This entry only describes what the reader can open.
  *
  * Where a write is bounded somewhere else instead, that bound is never looser
  * than this one, and the refusal carries that layer's own code:
  *
- *   - the native stored envelope is caller-supplied and written verbatim; the
- *     contract refuses one above this value as `invalid_input` before the
- *     adapter sees it, and the adapter's own check catches an empty one;
- *   - a native document is bounded by `NATIVE_DOCUMENT_BYTES` (equal to this
- *     value) inside the serializer; its `document_too_large` reason is reported
- *     as `too_large`, its other refusals as `unsupported_content`;
- *   - conflict keep-both refuses when either side's text is empty or exceeds the
- *     Stage 4 content cap (equal to this value), as `unsupported_content` — it
- *     refuses the whole conflict rather than diagnosing one row.
+ *   - the native stored envelope is caller-supplied: the contract refuses one
+ *     above the inbound `STORED_CONTENT_BYTES` as `invalid_input` before the
+ *     adapter sees it, and the adapter then measures the row it would write
+ *     against `ADMISSION_ROW_BYTES` and refuses an empty one;
+ *   - a native document is bounded by `NATIVE_EMIT_BYTES` inside the
+ *     serializer, and the row it produces is then measured against
+ *     `ADMISSION_ROW_BYTES` like any other; its `document_too_large` reason is
+ *     reported as `too_large`, its other refusals as `unsupported_content`;
+ *   - conflict keep-both bounds each side by the Stage 4 content cap, which is
+ *     the inbound `STORED_CONTENT_BYTES`, and refuses the whole conflict as
+ *     `unsupported_content` rather than diagnosing one row. It writes an
+ *     existing side verbatim and never passes through admission, so the ordering
+ *     that keeps its rows readable — `read >= inbound` — is what this path
+ *     relies on, not an admission rule.
  *
  * An empty row is refused on every channel except compensation, because the
- * reader rejects it and this threshold only describes the upper end. The one
- * write that is neither measured nor refused is compensation, which restores the
- * pre-mutation row verbatim rather than composing anything new.
+ * reader rejects it and this threshold only describes the upper end. Two writes
+ * hand back a row that already exists rather than composing a new one: a
+ * projection or headerless echo writes the stored row back verbatim, and
+ * compensation restores the pre-mutation row. Neither is measured against
+ * admission, because refusing them would strand an existing note rather than
+ * prevent a new oversized one.
  *
  * It is a refusal threshold, not an allowance: a larger row is refused
  * categorically, it is not partially read.
+ *
+ * Both orderings above are asserted by the registry test; neither is an
+ * equality, because the three bounds move at different times.
  */
 export const STORED_CONTENT_READ_BYTES = 262_144;
 
 /**
- * Largest produced stored-content row admitted by the write path.
+ * Largest produced stored-content row the write path admits.
  *
- * This is the wire-sizing name for the bound `STORED_CONTENT_READ_BYTES`
- * already states — the two are the same number deliberately, and that entry is
- * where the admission rule itself lives. It follows the read threshold today;
- * when the stored-row limit changes, this entry becomes `MAX_STORED_JSON_BYTES`
- * so wire sizing continues to follow admission rather than moving ahead of it.
+ * This is the write-side rule and its own number, not a mirror of the read
+ * threshold. The two are equal today, but they move at different times: the
+ * read threshold can rise first, because a read only has to be *able* to open
+ * what was already written, while admission decides what may still be created.
+ * A writer bounded by the read threshold would start producing rows before the
+ * reader was ready for them.
+ *
+ * `STORED_CONTENT_READ_BYTES` must therefore always be at least this value, and
+ * the registry test asserts that ordering rather than an equality.
  */
-export const ADMISSION_ROW_BYTES = STORED_CONTENT_READ_BYTES;
+export const ADMISSION_ROW_BYTES = 262_144;
 
 /**
- * Largest declared raw body carried alongside an RPC header frame.
+ * Largest `contentBytes` the write composition will relay back to a caller.
+ *
+ * A result's byte count is not one quantity. For a Markdown create or update it
+ * is the caller's text, bounded by the inbound `STORED_CONTENT_BYTES`; a native
+ * update reports the row the path produced, bounded by `ADMISSION_ROW_BYTES`; an
+ * append reports the fragment size, bounded by `FRAGMENT_BYTES`, which is far
+ * below either.
+ * The relay guard has to cover both, so it is the larger of the two rather than
+ * either rule alone — otherwise a Markdown write whose text shrinks on encoding
+ * could commit and then be reported as a failure, inviting a retry that
+ * duplicates the note. It lives here, not in the composition, because every
+ * byte cap in the bridge is declared in this registry and the composition is not
+ * allowed a second definition site.
+ */
+export const COMPOSITION_RELAY_BYTES = Math.max(STORED_CONTENT_BYTES, ADMISSION_ROW_BYTES);
+
+/**
+ * Largest declared raw body a caller may send with a request.
  *
  * Derived from `ADMISSION_ROW_BYTES`, though the factor is a budget choice
  * rather than a derived invariant: the multiple keeps wire sizing from
@@ -242,14 +281,37 @@ export const ADMISSION_ROW_BYTES = STORED_CONTENT_READ_BYTES;
  * shape projects within it, so do not read the allowance as a proven bound.
  * Nothing depends on it holding — a body over it is refused, never truncated.
  *
- * It governs both directions. A request body is refused above it. For a note
- * read that carries `accept`, Markdown the body path can carry is bounded by
- * `min(accept.bodyBytes, WIRE_BODY_BYTES)` — refused `oversize` above that,
- * never truncated — and then travels as a declared response body of at most
- * this many bytes. Markdown a body cannot carry, and every read without
- * `accept`, is bounded by `PROJECTION_MARKDOWN_BYTES`.
+ * This is the inbound direction only. It moves with admission, which is the
+ * bound that decides what may be created; the reply direction has its own
+ * entry below so a reader can be widened without widening what a writer may
+ * send.
  */
-export const WIRE_BODY_BYTES = 2 * ADMISSION_ROW_BYTES;
+export const REQUEST_BODY_BYTES = 2 * ADMISSION_ROW_BYTES;
+
+/**
+ * Largest declared raw body the daemon may send back for one read.
+ *
+ * Derived from `STORED_CONTENT_READ_BYTES` for the same budget reason as the
+ * request bound, and kept separate from it on purpose: the read side is allowed
+ * to move before admission does, and a shared constant would drag one along
+ * with the other. For a note read that carries `accept`, Markdown the body path
+ * can carry is bounded by `min(accept.bodyBytes, RESPONSE_BODY_BYTES)` —
+ * refused `oversize` above that, never truncated — and then travels as a
+ * declared response body of at most this many bytes. Markdown a body cannot
+ * carry, and every read without `accept`, is bounded by
+ * `PROJECTION_MARKDOWN_BYTES`.
+ */
+export const RESPONSE_BODY_BYTES = 2 * STORED_CONTENT_READ_BYTES;
+
+/**
+ * Largest raw body the one shared body slot will hold at a time.
+ *
+ * The slot is process-wide and holds one operation of either direction, so its
+ * ceiling is whichever direction can carry more. Declared here rather than
+ * computed in the budget, because a cap defined at the point of use is a second
+ * definition site and the registry scanner does not see an inline comparison.
+ */
+export const LARGE_BODY_SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES);
 
 /**
  * Absolute deadline for receiving a declared raw body, in milliseconds.
@@ -265,13 +327,24 @@ export const WIRE_BODY_BYTES = 2 * ADMISSION_ROW_BYTES;
 export const BODY_RECEIVE_TIMEOUT_MS = 30_000;
 
 /**
- * Largest native (`tiptap`) document envelope the bridge will accept or emit.
+ * Largest native (`tiptap`) document envelope the bridge will decode.
  *
- * Bounds the stored envelope on the way in and the serialized document on the
- * way out. The decoder's own input-byte bound is derived from this value, so
- * that derivation moves with it.
+ * Bounds the stored envelope walk, the binding beside it, and the whole-document
+ * check after decoding. The serializer has its own entry: reading a document
+ * that is already written and producing a new one are different decisions.
  */
-export const NATIVE_DOCUMENT_BYTES = 262_144;
+export const NATIVE_DECODE_BYTES = 262_144;
+
+/**
+ * Largest native document the serializer will emit.
+ *
+ * Separate from the decode bound on purpose. They are equal today and they move
+ * at different times: the read side may be widened to open a document already
+ * written, while what the serializer is willing to produce is a write-side
+ * decision that should not follow it. One number for both would drag one along
+ * with the other.
+ */
+export const NATIVE_EMIT_BYTES = 262_144;
 
 /**
  * Largest payload a single conflict resolution may carry.
@@ -287,14 +360,13 @@ export const CONFLICT_RESOLVE_PAYLOAD_BYTES = 65_536;
  *
  * This is an allocation guard, not an admission rule. It exists so a runaway
  * encode cannot allocate without bound; it is not the size a note is allowed to
- * be. The codec must be able to produce a row bigger than the read threshold,
- * because the read threshold may move (and does, with the server limit) while
- * the codec's own guard stays put — and an injected codec need not honour this
- * value at all.
+ * be. The codec must be able to produce a row bigger than admission, because
+ * admission (which tracks the server limit) may move while the codec's own guard
+ * stays put — and an injected codec need not honour this value at all.
  *
  * What a note is allowed to be is decided after encoding, in the write adapter,
- * against `STORED_CONTENT_READ_BYTES`. That check is deliberately downstream of
- * the codec so it binds whatever codec is installed.
+ * against `ADMISSION_ROW_BYTES`. That check is deliberately downstream of the
+ * codec so it binds whatever codec is installed.
  */
 export const MARKDOWN_CODEC_STORED_BYTES = 1_048_576;
 
@@ -308,7 +380,7 @@ export const FRAGMENT_BYTES = 32_768;
  * Largest single block in a decoded document.
  *
  * A per-block bound. The whole-document byte budget is not this value and not
- * `NATIVE_DOCUMENT_BYTES`: the validator's whole-document check multiplies the
+ * `NATIVE_DECODE_BYTES`: the validator's whole-document check multiplies the
  * block count by this cap, so raising this one raises that product too.
  */
 export const DOCUMENT_BLOCK_BYTES = 65_536;
@@ -418,9 +490,13 @@ export const SIZE_LIMITS = Object.freeze({
   STORED_CONTENT_BYTES,
   STORED_CONTENT_READ_BYTES,
   ADMISSION_ROW_BYTES,
-  WIRE_BODY_BYTES,
+  COMPOSITION_RELAY_BYTES,
+  LARGE_BODY_SLOT_BYTES,
+  REQUEST_BODY_BYTES,
+  RESPONSE_BODY_BYTES,
   BODY_RECEIVE_TIMEOUT_MS,
-  NATIVE_DOCUMENT_BYTES,
+  NATIVE_DECODE_BYTES,
+  NATIVE_EMIT_BYTES,
   STORED_TITLE_BYTES,
   FRAGMENT_BYTES,
   MARKDOWN_CODEC_STORED_BYTES,

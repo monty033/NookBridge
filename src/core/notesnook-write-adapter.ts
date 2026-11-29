@@ -77,7 +77,7 @@ import type { NoteBlock } from "./note-document.js";
 import { classifyMarkdownVersionClaim } from "./note-document-version-claim.js";
 import { noteHtmlReadonlyMarkdown } from "./note-html-readonly-markdown.js";
 import { fitsResponsePreflight, STAGE5_RPC_LIMITS } from "../service/rpc-protocol.js";
-import { STORED_CONTENT_READ_BYTES } from "./size-limits.js";
+import { ADMISSION_ROW_BYTES } from "./size-limits.js";
 import {
   createNotesnookRecoveryMarker,
   type NotesnookRecoveryJournal,
@@ -90,23 +90,27 @@ import {
  * A row the read path will not accept must never reach storage. The codec's own
  * bound is an allocation guard, not an admission rule, and an injected codec is
  * free to ignore it — so every encoded row is measured here, after encoding and
- * before any mutator, against the threshold the reader enforces. A row between
- * the two is exactly the shape issue #331 describes: written, then unreadable.
+ * before any mutator, against `ADMISSION_ROW_BYTES`. The shape issue #331
+ * describes is a row that passes the codec's guard but exceeds the read
+ * threshold: written, then refused when someone tries to open it. Measuring
+ * against admission, which the registry keeps at or below the read threshold,
+ * stops that row being written at all.
  *
  * The check is on the produced row, never on the caller's Markdown: escaping and
  * block tagging make the row larger, and by a ratio that depends on the shape of
  * the content, so an input-side check cannot decide this.
  *
- * Both ends matter. The reader rejects an empty `data` outright and refuses a
- * row above `STORED_CONTENT_READ_BYTES`, so a write that produced either would
- * hand back a note the bridge cannot open — the defect this guard exists to
- * prevent, in whichever direction it is approached.
+ * Both ends matter, for different reasons. An empty row would be rejected by the
+ * reader outright, so it is refused here rather than stored. An oversized row is
+ * one this path must not create: admission is the rule for what may still be
+ * written, and keeping it at or below the read threshold means a row this guard
+ * admits is one the reader can open.
  *
  * The two conditions are different diagnoses, so they carry different codes: an
  * empty row is content we cannot represent, an oversized one is content too
- * large to read.
+ * large to store.
  */
-function assertStoredRowReadable(stored: NotesnookStoredContent): NotesnookStoredContent {
+function assertAdmittedRow(stored: NotesnookStoredContent): NotesnookStoredContent {
   // The codec is an injected seam. A return value that is not a stored content
   // is a codec fault, not a size fault, and it must not surface as a TypeError
   // from inside this guard.
@@ -126,10 +130,10 @@ function assertStoredRowReadable(stored: NotesnookStoredContent): NotesnookStore
       "Notesnook write adapter: encoded content is empty and the bridge cannot read it back",
     );
   }
-  if (Buffer.byteLength(stored.data, "utf8") > STORED_CONTENT_READ_BYTES) {
+  if (Buffer.byteLength(stored.data, "utf8") > ADMISSION_ROW_BYTES) {
     throw adapterError(
       "too_large",
-      "Notesnook write adapter: encoded content exceeds what the bridge can read back",
+      "Notesnook write adapter: encoded content exceeds what the write path admits",
     );
   }
   return stored;
@@ -558,9 +562,9 @@ export class NotesnookWriteAdapter {
       );
     }
     // The fragment is bounded by the contract; the composed row is what lands in
-    // storage, and appending grows it past the read threshold long before any
+    // storage, and appending grows it past the admission rule long before any
     // single fragment is refused.
-    next = assertStoredRowReadable(next);
+    next = assertAdmittedRow(next);
 
     // Order matters.  The pinned `@notesnook/core@8.1.3` Content
     // collection does not bump the parent note's `dateEdited` when a
@@ -765,7 +769,7 @@ export class NotesnookWriteAdapter {
         // verbatim and re-pinned to the note's existing slot type.
         // Verbatim, but not unmeasured: this envelope is supplied by the
         // caller, so it is the one content channel the codec never sees.
-        preparedContent = assertStoredRowReadable({
+        preparedContent = assertAdmittedRow({
           type: stored.type,
           data: plan.storedContent.data,
         });
@@ -836,6 +840,7 @@ export class NotesnookWriteAdapter {
         } else if (claimsVersionedFormat || isHeaderlessVersioned) {
           // Versioned input is a distinct, fail-closed representation. Never
           // reinterpret a malformed/unknown version as legacy Markdown.
+          let nativePrepared: NotesnookStoredContent;
           try {
             if (claimsVersionedFormat && !newContent.startsWith(NOTE_DOCUMENT_MARKDOWN_HEADER)) {
               throw new Error("unsupported format");
@@ -882,7 +887,7 @@ export class NotesnookWriteAdapter {
               binding,
               ...(effectiveListKind === undefined ? {} : { listKind: effectiveListKind }),
             });
-            preparedContent = { type: stored.type, data: nativeStored.data };
+            nativePrepared = { type: stored.type, data: nativeStored.data };
           } catch (error) {
             // A too-large document is a size diagnosis, not a format one, and
             // the caller can act on the difference.
@@ -893,7 +898,7 @@ export class NotesnookWriteAdapter {
             if (reason === "document_too_large") {
               throw adapterError(
                 "too_large",
-                "Notesnook write adapter: native document exceeds what the bridge can read back",
+                "Notesnook write adapter: native document exceeds the document byte bound",
               );
             }
             throw adapterError(
@@ -901,6 +906,12 @@ export class NotesnookWriteAdapter {
               "Notesnook write adapter: unsupported content format",
             );
           }
+          // Measured after the catch, not inside it: the serializer's own bound
+          // is an allocation guard, and folding the admission refusal into that
+          // catch would re-read a size diagnosis as a format fault. Every other
+          // encoded row goes through this guard, and a versioned update must not
+          // be the one path that can store a row admission would refuse.
+          preparedContent = assertAdmittedRow(nativePrepared);
         } else {
           // The legacy codec cannot preserve native list-title metadata. Refuse
           // rather than silently flattening a titled or opaque list.
@@ -1472,7 +1483,7 @@ export class NotesnookWriteAdapter {
     }
     // Measured after encoding: the codec's own bound is an allocation guard and
     // an injected codec need not honour it.
-    return assertStoredRowReadable(encoded);
+    return assertAdmittedRow(encoded);
   }
 
   async #readNoteFreshly(id: string): Promise<NotesnookWriteNoteMetadata> {

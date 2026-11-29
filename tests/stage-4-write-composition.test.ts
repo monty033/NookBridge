@@ -31,6 +31,8 @@ import { fileURLToPath } from "node:url";
 
 import { describe, expect, it, vi } from "vitest";
 
+import { COMPOSITION_RELAY_BYTES } from "../src/core/size-limits.js";
+
 import {
   NotesnookLocalWriteComposition,
   createNotesnookLocalWriteComposition,
@@ -1391,7 +1393,7 @@ describe("Stage 4 write composition — hostile input normalisation", () => {
       [goodCreateResultWith({ contentBytes: -1 }), "invalid_input"],
       [goodCreateResultWith({ contentBytes: 1.5 }), "invalid_input"],
       [goodCreateResultWith({ contentBytes: Number.NaN }), "invalid_input"],
-      [goodCreateResultWith({ contentBytes: 262_145 }), "invalid_input"],
+      [goodCreateResultWith({ contentBytes: COMPOSITION_RELAY_BYTES + 1 }), "invalid_input"],
       [goodCreateResultWith({ titleBytes: 1_025 }), "invalid_input"],
       [goodCreateResultWith({ titleBytes: "7" }), "invalid_input"],
     ];

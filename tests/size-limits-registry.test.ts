@@ -7,7 +7,10 @@ import { describe, expect, it } from "vitest";
 
 import { SIZE_LIMITS } from "../src/core/size-limits.js";
 import { MAX_NOTE_DOCUMENT_MARKDOWN_BYTES } from "../src/core/note-document-markdown.js";
-import { MAX_NOTE_DOCUMENT_NATIVE_BYTES } from "../src/core/note-document-native.js";
+import {
+  MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES,
+  MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
+} from "../src/core/note-document-native.js";
 import {
   MAX_NOTE_DOCUMENT_BLOCK_BYTES,
   MAX_NOTE_DOCUMENT_INLINE_BYTES,
@@ -18,10 +21,8 @@ import {
   MAX_NOTE_DOCUMENT_REFERENCE_URL_BYTES,
 } from "../src/core/note-document.js";
 import { STAGE4_WRITE_LIMITS } from "../src/core/notesnook-write-contract.js";
-import {
-  MAX_NOTES_QUERY_BYTES,
-  MAX_NOTES_GET_MARKDOWN_BYTES,
-} from "../src/operator/notes-cli.js";
+import { MAX_RESULT_CONTENT_BYTES } from "../src/core/notesnook-write-composition.js";
+import { MAX_NOTES_QUERY_BYTES, MAX_NOTES_GET_MARKDOWN_BYTES } from "../src/operator/notes-cli.js";
 import { MAX_EDITOR_MARKDOWN_BYTES } from "../src/operator/notes-editor-runner.js";
 import { MAX_NOTES_READ_QUERY_BYTES } from "../src/operator/notes-read-runtime.js";
 import { NOTES_UNDO_CONTENT_MAX_BYTES } from "../src/operator/notes-undo-journal.js";
@@ -51,7 +52,11 @@ function constantValue(node: ts.Node): number | null {
   if (ts.isParenthesizedExpression(node)) return constantValue(node.expression);
   // `as const`, `as number` and `satisfies` wrap the value without changing it,
   // and `as const` is this codebase's idiom for a fixed constant.
-  if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
+  if (
+    ts.isAsExpression(node) ||
+    ts.isSatisfiesExpression(node) ||
+    ts.isTypeAssertionExpression(node)
+  ) {
     return constantValue(node.expression);
   }
   if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken) {
@@ -100,9 +105,13 @@ describe("size limit registry", () => {
       STORED_CONTENT_BYTES: 262_144,
       STORED_CONTENT_READ_BYTES: 262_144,
       ADMISSION_ROW_BYTES: 262_144,
-      WIRE_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
+      REQUEST_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
+      RESPONSE_BODY_BYTES: 2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
+      COMPOSITION_RELAY_BYTES: 262_144,
+      LARGE_BODY_SLOT_BYTES: 524_288,
       BODY_RECEIVE_TIMEOUT_MS: 30_000,
-      NATIVE_DOCUMENT_BYTES: 262_144,
+      NATIVE_DECODE_BYTES: 262_144,
+      NATIVE_EMIT_BYTES: 262_144,
       STORED_TITLE_BYTES: 1_024,
       FRAGMENT_BYTES: 32_768,
       MARKDOWN_CODEC_STORED_BYTES: 1_048_576,
@@ -138,7 +147,8 @@ describe("size limit registry", () => {
     expect(STAGE5_RPC_LIMITS.maxIdentifierBytes).toBe(SIZE_LIMITS.RPC_IDENTIFIER_BYTES);
     expect(STAGE4_WRITE_LIMITS.maxContentBytes).toBe(SIZE_LIMITS.STORED_CONTENT_BYTES);
     expect(STAGE4_WRITE_LIMITS.maxFragmentBytes).toBe(SIZE_LIMITS.FRAGMENT_BYTES);
-    expect(MAX_NOTE_DOCUMENT_NATIVE_BYTES).toBe(SIZE_LIMITS.NATIVE_DOCUMENT_BYTES);
+    expect(MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES).toBe(SIZE_LIMITS.NATIVE_EMIT_BYTES);
+    expect(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES).toBe(SIZE_LIMITS.NATIVE_DECODE_BYTES);
     expect(MAX_NOTE_DOCUMENT_BLOCK_BYTES).toBe(SIZE_LIMITS.DOCUMENT_BLOCK_BYTES);
     expect(MAX_NOTE_DOCUMENT_INLINE_BYTES).toBe(SIZE_LIMITS.DOCUMENT_INLINE_BYTES);
     expect(MAX_NOTE_DOCUMENT_OPAQUE_SENTINEL_BYTES).toBe(
@@ -158,6 +168,7 @@ describe("size limit registry", () => {
     expect(MAX_NOTES_READ_QUERY_BYTES).toBe(SIZE_LIMITS.NOTES_READ_QUERY_BYTES);
     expect(MAX_EDITOR_MARKDOWN_BYTES).toBe(SIZE_LIMITS.EDITOR_MARKDOWN_BYTES);
     expect(NOTES_UNDO_CONTENT_MAX_BYTES).toBe(SIZE_LIMITS.NOTES_UNDO_CONTENT_BYTES);
+    expect(MAX_RESULT_CONTENT_BYTES).toBe(SIZE_LIMITS.COMPOSITION_RELAY_BYTES);
   });
 
   it("is a leaf module: it defines numbers and imports nothing", () => {
@@ -170,37 +181,90 @@ describe("size limit registry", () => {
   });
 
   it("keeps the invariants that make the caps safe to reason about", () => {
-    // The read threshold must not be tighter than the inbound write cap.
-    expect(SIZE_LIMITS.STORED_CONTENT_BYTES).toBe(SIZE_LIMITS.STORED_CONTENT_READ_BYTES);
+    // The read threshold must not be tighter than what admission accepts: a row
+    // the write path admitted has to stay openable. Asserted as an ordering, not
+    // an equality, because the two move at different times by design — the read
+    // side can rise first, admission never gets ahead of it.
+    expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.ADMISSION_ROW_BYTES,
+    );
+    // The inbound contract cap is the entry-point bound and stays at least as
+    // loose as the rule applied to what the path produces.
+    expect(SIZE_LIMITS.STORED_CONTENT_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.ADMISSION_ROW_BYTES,
+    );
+    // Keep-both conflict resolution writes a side verbatim, bounded only by the
+    // inbound cap and never through the admission guard, so the read threshold
+    // has to cover the inbound cap as well as admission.
+    expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.STORED_CONTENT_BYTES,
+    );
     // The content cap has to survive JSON escaping of the whole body plus the
     // rest of the envelope: 2x the body for escaping, and roughly 5 KiB of id,
     // revision, title and tag fields. This is the assertion that fails if the
     // cap is raised without raising the frame.
-    expect(2 * SIZE_LIMITS.RPC_CONTENT_BYTES + 5_200).toBeLessThanOrEqual(SIZE_LIMITS.RPC_FRAME_BYTES);
-    // Wire bodies retain the deliberate 2x projection/escape allowance over
-    // the current admission row; this is a relationship, not a second value.
-    expect(SIZE_LIMITS.WIRE_BODY_BYTES).toBe(2 * SIZE_LIMITS.ADMISSION_ROW_BYTES);
+    expect(2 * SIZE_LIMITS.RPC_CONTENT_BYTES + 5_200).toBeLessThanOrEqual(
+      SIZE_LIMITS.RPC_FRAME_BYTES,
+    );
+    // Wire bodies retain the deliberate 2x projection/escape allowance, and each
+    // direction tracks its own rule: a request body follows admission, a response
+    // body follows the read threshold. Kept as two relationships rather than one
+    // value so the read side can be widened without widening what may be sent.
+    expect(SIZE_LIMITS.REQUEST_BODY_BYTES).toBe(2 * SIZE_LIMITS.ADMISSION_ROW_BYTES);
+    expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBe(2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES);
+    expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBeGreaterThanOrEqual(SIZE_LIMITS.REQUEST_BODY_BYTES);
+    // The shared slot holds one operation of either direction, so it must be able
+    // to hold whichever is larger. Asserted both ways round rather than as an
+    // equality with one of them, which is what the old single constant did.
+    expect(SIZE_LIMITS.LARGE_BODY_SLOT_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.REQUEST_BODY_BYTES,
+    );
+    expect(SIZE_LIMITS.LARGE_BODY_SLOT_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.RESPONSE_BODY_BYTES,
+    );
+    // A relayed result is a caller's text for a Markdown write and a produced row
+    // for a native one, so the relay bound has to cover both sources.
+    expect(SIZE_LIMITS.COMPOSITION_RELAY_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.STORED_CONTENT_BYTES,
+    );
+    expect(SIZE_LIMITS.COMPOSITION_RELAY_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.ADMISSION_ROW_BYTES,
+    );
     // This equality is permanent by definition: a read without `accept` is
     // bounded by the frame it has to fit, so the projection bound is that
     // frame. A body read is what moves content past it.
     expect(SIZE_LIMITS.PROJECTION_MARKDOWN_BYTES).toBe(SIZE_LIMITS.RPC_RESPONSE_BYTES);
-    // What the native codec produces, the read side accepts.
-    expect(SIZE_LIMITS.NATIVE_DOCUMENT_BYTES).toBeLessThanOrEqual(
-      SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
+    // The serializer measures the JSON envelope, which is always larger than the
+    // row it carries, so it binds before the adapter's admission check does.
+    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(SIZE_LIMITS.ADMISSION_ROW_BYTES);
+    // On the read paths the decoder is charged on a row the read threshold has
+    // already admitted, so that threshold is the read side's ceiling. It is not a
+    // global one: the write adapter also decodes rows straight from its own store
+    // (`notesnook-write-adapter.ts`), under this same entry. And it is not a
+    // promise that every admitted row decodes — the decoder measures the whole
+    // JSON envelope while the read threshold measures `data`, so envelopes at the
+    // very top of the admitted range take the Markdown fallback by design.
+    expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.NATIVE_DECODE_BYTES,
     );
+    // And what the serializer emits, the decoder must be able to open again —
+    // otherwise the bridge writes a document it cannot read back. This is the
+    // property the two entries exist to express, and neither bound against the
+    // read threshold implies it.
+    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(SIZE_LIMITS.NATIVE_DECODE_BYTES);
     // The codec's guard is looser than the admission rule on purpose: it bounds
-    // allocation, and the adapter measures the produced row against the read
-    // threshold afterwards. `tests/write-implies-readable.test.ts` proves that
+    // allocation, and the adapter measures the produced row against admission
+    // afterwards. `tests/write-implies-readable.test.ts` proves that
     // check binds, including for an injected codec that ignores this value.
     expect(SIZE_LIMITS.MARKDOWN_CODEC_STORED_BYTES).toBeGreaterThan(
-      SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
+      SIZE_LIMITS.ADMISSION_ROW_BYTES,
     );
     // The daemon store retains at least one maximum-size record.
     expect(SIZE_LIMITS.UNDO_TOTAL_BYTES).toBeGreaterThan(SIZE_LIMITS.UNDO_RECORD_BYTES);
     // Deliberately not asserted: that a single-frame response can carry a
     // maximum-size stored row. It cannot, which is why a large note is refused
     // `oversize` there rather than returned whole; a protocol-2 body read up to
-    // `WIRE_BODY_BYTES` is what returns it in one piece.
+    // `RESPONSE_BODY_BYTES` is what returns it in one piece.
   });
 
   it("defines named byte caps by import, not by literal", () => {
@@ -214,12 +278,18 @@ describe("size limit registry", () => {
     // tag, salt, hash and frame-prefix lengths are properties of a format.
     const fixedPrimitive = /(KEY|NONCE|TAG|SALT|HASH|DIGEST|IV|PREFIX)_?bytes$/i;
     const allowed = new Map([
-      ["config/service-config.ts: SERVICE_CONFIG_MAX_BYTES", "the service config file, not note content"],
+      [
+        "config/service-config.ts: SERVICE_CONFIG_MAX_BYTES",
+        "the service config file, not note content",
+      ],
       [
         "core/note-document-version-claim.ts: MARKDOWN_VERSION_CLAIM_MAX_HEADER_BYTES",
         "the window scanned for the version header; it never refuses a note",
       ],
-      ["core/note-document.ts: MAX_NOTE_DOCUMENT_OPAQUE_PAYLOAD_BYTES", "a policy zero, not a budget"],
+      [
+        "core/note-document.ts: MAX_NOTE_DOCUMENT_OPAQUE_PAYLOAD_BYTES",
+        "a policy zero, not a budget",
+      ],
       ["service/exact-note-path-resolver.ts: MAX_PATH_BYTES", "a path or title length, not a body"],
       ["operator/path-diagnostic.ts: MAX_PATH_BYTES", "a path length"],
       ["operator/locked-note-proof.ts: MAX_PATH_BYTES", "a path length"],

@@ -1,9 +1,15 @@
 import { describe, expect, it } from "vitest";
 
-import { WIRE_BODY_BYTES } from "../src/core/size-limits.js";
+import { LARGE_BODY_SLOT_BYTES } from "../src/core/size-limits.js";
 import { buildServiceAuditRecord } from "../src/service/service-audit.js";
 
 import { createLargeBodyBudget } from "../src/service/large-body-budget.js";
+
+// Derived from the registry entry the budget itself uses. The two direction
+// bounds are equal today, so this cannot tell one from the other; what it does
+// pin is that the budget admits exactly the declared slot size and no more,
+// which is the behaviour that has to keep holding once they diverge.
+const SLOT_BYTES = LARGE_BODY_SLOT_BYTES;
 
 describe("large body budget", () => {
   it("admits one body, refuses a concurrent body, and reacquires after release", () => {
@@ -36,13 +42,13 @@ describe("large body budget", () => {
 describe("wire bound", () => {
   it("accepts a body at the wire bound and refuses one byte more", () => {
     const budget = createLargeBodyBudget();
-    const lease = budget.tryAcquire(WIRE_BODY_BYTES);
+    const lease = budget.tryAcquire(SLOT_BYTES);
     expect(lease.kind).toBe("acquired");
     if (lease.kind === "acquired") lease.release();
     // The parser refuses this before the budget is consulted; reaching the
     // budget with it is a caller bug, so it fails loudly instead of sizing a
     // buffer the wire never allowed.
-    expect(() => budget.tryAcquire(WIRE_BODY_BYTES + 1)).toThrow(RangeError);
+    expect(() => budget.tryAcquire(SLOT_BYTES + 1)).toThrow(RangeError);
   });
 });
 

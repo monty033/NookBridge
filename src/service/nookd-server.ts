@@ -69,7 +69,7 @@ import { isOperatorTransportMethod } from "./operator-methods.js";
 import type { OperatorPeer } from "./operator-server.js";
 import { defaultPeerCredentialHelperPath, resolvePeerAsync } from "./peer-credentials.js";
 import type { Logger } from "../logging/logger.js";
-import { RPC_FRAME_BYTES, WIRE_BODY_BYTES } from "../core/size-limits.js";
+import { RESPONSE_BODY_BYTES, RPC_FRAME_BYTES } from "../core/size-limits.js";
 
 const FRAME_PREFIX_BYTES = 4;
 const MAX_FRAME_BYTES_ON_WIRE = RPC_FRAME_BYTES;
@@ -1000,7 +1000,7 @@ export async function startNookdServer(
             // The offer bounds the projection; it is not part of the request
             // the handler authorizes, so it never reaches the handler.
             handlerRequest = withoutAccept(request);
-            acceptBodyBytes = Math.min(request.accept.bodyBytes, WIRE_BODY_BYTES);
+            acceptBodyBytes = Math.min(request.accept.bodyBytes, RESPONSE_BODY_BYTES);
             // The MCP client offers `accept` only to repeat a read whose
             // single-frame result was `oversize`, so this is a genuinely large
             // read; small reads never reach the slot and never contend for it.

@@ -56,7 +56,7 @@ threshold. A read without `accept` is bounded by the response budget (65,536
 bytes less the envelope allowance and the note's charged metadata). A
 protocol-2 caller may offer to accept a response body (`accept: { bodyBytes }`),
 which sets that read's content bound to the smaller of its offer and
-`WIRE_BODY_BYTES` (524,288 bytes) — an offer below the single-frame budget
+`RESPONSE_BODY_BYTES` (524,288 bytes) — an offer below the single-frame budget
 therefore lowers it. That is twice the stored-row threshold, so a
 body read of a large note normally hits the threshold first. Projection is not
 bounded at twice the stored row, though: an `accept` offer below that bound, a
@@ -74,10 +74,12 @@ single-frame `oversize`, so in that flow the answer is `oversize`.
 Stored HTML larger than `PROJECTION_HTML_BYTES` is refused (`unavailable`)
 rather than tokenised; that cap is the read-only Markdown fallback's own input
 bound, and on the read path it equals the stored-row threshold, so it never
-binds there. `NATIVE_DOCUMENT_BYTES` and the `DOCUMENT_*` limits bound how much
+binds there. `NATIVE_DECODE_BYTES` and the `DOCUMENT_*` limits bound how much
 the native decoder will attempt, and content beyond them takes the read-only
 Markdown fallback, whose own byte, token and depth caps decide whether any
-Markdown is produced.
+Markdown is produced. `NATIVE_EMIT_BYTES` is the write side instead: it bounds
+what the native serializer will produce, and it never decides whether a note can
+be read.
 
 The content bounds here are staging values rather than policy, because decoding,
 projection and encoding run on the daemon's main thread: the stored-row

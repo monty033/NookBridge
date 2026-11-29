@@ -7,7 +7,7 @@
  * seam is the strict Markdown serializer, mocked to delegate to the real one
  * unless a test sets an exact output. The wire bound is a budget choice rather
  * than a proven ceiling on projection — no test establishes that every stored
- * shape projects within `WIRE_BODY_BYTES` — so exercising the exact bound is
+ * shape projects within `RESPONSE_BODY_BYTES` — so exercising the exact bound is
  * what the seam is for. The bound check, header, body and client all stay real.
  */
 
@@ -18,7 +18,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { PROJECTION_MARKDOWN_BYTES, WIRE_BODY_BYTES } from "../src/core/size-limits.js";
+import { PROJECTION_MARKDOWN_BYTES, RESPONSE_BODY_BYTES } from "../src/core/size-limits.js";
 import { createLogger } from "../src/logging/logger.js";
 import { NookdSocketClient } from "../src/mcp/socket-client.js";
 import type * as NoteDocumentMarkdown from "../src/core/note-document-markdown.js";
@@ -161,7 +161,7 @@ function projectionOf(name: string): string {
     noteId: noteId(name),
     note: { id: noteId(name), title: `Title ${name}`, revision: REVISION },
     requestId: "projection",
-    bodyMarkdownBytes: WIRE_BODY_BYTES,
+    bodyMarkdownBytes: RESPONSE_BODY_BYTES,
   });
   if (classification.markdown === undefined) throw new Error("fixture note does not project");
   return classification.markdown;
@@ -268,18 +268,18 @@ describe("codec: accept is a protocol-2 note-read field only", () => {
   };
 
   it("parses accept on notes.get for the protocol-2 parser", () => {
-    const request = parseBody(getFrame("a", "note-1", WIRE_BODY_BYTES));
+    const request = parseBody(getFrame("a", "note-1", RESPONSE_BODY_BYTES));
     expect(request).toMatchObject({
       id: "a",
       method: "notes.get",
       params: { id: "note-1" },
-      accept: { bodyBytes: WIRE_BODY_BYTES },
+      accept: { bodyBytes: RESPONSE_BODY_BYTES },
     });
     expect(Object.isFrozen((request as { accept: object }).accept)).toBe(true);
     // An offer larger than the wire bound is a larger offer, not a refusal.
-    expect(parseBody(getFrame("b", "note-1", 2 * WIRE_BODY_BYTES))).toHaveProperty(
+    expect(parseBody(getFrame("b", "note-1", 2 * RESPONSE_BODY_BYTES))).toHaveProperty(
       "accept.bodyBytes",
-      2 * WIRE_BODY_BYTES,
+      2 * RESPONSE_BODY_BYTES,
     );
   });
 
@@ -343,11 +343,11 @@ describe("bound selection with accept", () => {
   it("delivers a projection between the single-frame and wire bounds as a declared body", async () => {
     const expected = Buffer.from(projectionOf("large"), "utf8");
     expect(expected.length).toBeGreaterThan(PROJECTION_MARKDOWN_BYTES);
-    expect(expected.length).toBeLessThan(WIRE_BODY_BYTES);
+    expect(expected.length).toBeLessThan(RESPONSE_BODY_BYTES);
     const { socketPath } = await daemon();
     const { bytes, closed } = await exchange(
       socketPath,
-      getFrame("large", noteId("large"), WIRE_BODY_BYTES),
+      getFrame("large", noteId("large"), RESPONSE_BODY_BYTES),
     );
     expect(closed).toBe(false);
     const { header, rest } = splitHeader(bytes);
@@ -366,20 +366,23 @@ describe("bound selection with accept", () => {
     expect(rest.equals(expected)).toBe(true);
   });
 
-  it("delivers a projection of exactly WIRE_BODY_BYTES and refuses one byte more single-frame", async () => {
+  it("delivers a projection of exactly RESPONSE_BODY_BYTES and refuses one byte more single-frame", async () => {
     const { socketPath } = await daemon();
-    serializerOverride.value = "z".repeat(WIRE_BODY_BYTES);
-    const atBound = await exchange(socketPath, getFrame("at", noteId("small"), WIRE_BODY_BYTES));
+    serializerOverride.value = "z".repeat(RESPONSE_BODY_BYTES);
+    const atBound = await exchange(
+      socketPath,
+      getFrame("at", noteId("small"), RESPONSE_BODY_BYTES),
+    );
     const at = splitHeader(atBound.bytes);
     expect(at.header).toMatchObject({
-      result: { contentStatus: "ok", markdownBytes: WIRE_BODY_BYTES },
-      body: { field: "markdown", bytes: WIRE_BODY_BYTES },
+      result: { contentStatus: "ok", markdownBytes: RESPONSE_BODY_BYTES },
+      body: { field: "markdown", bytes: RESPONSE_BODY_BYTES },
     });
-    expect(at.rest.length).toBe(WIRE_BODY_BYTES);
+    expect(at.rest.length).toBe(RESPONSE_BODY_BYTES);
 
-    serializerOverride.value = "z".repeat(WIRE_BODY_BYTES + 1);
+    serializerOverride.value = "z".repeat(RESPONSE_BODY_BYTES + 1);
     // An offer above the wire bound does not raise it: the bound is the smaller.
-    for (const offer of [WIRE_BODY_BYTES, WIRE_BODY_BYTES + 1, 4 * WIRE_BODY_BYTES]) {
+    for (const offer of [RESPONSE_BODY_BYTES, RESPONSE_BODY_BYTES + 1, 4 * RESPONSE_BODY_BYTES]) {
       const over = await exchange(socketPath, getFrame("over", noteId("small"), offer));
       expect(over.closed, String(offer)).toBe(false);
       const { header, rest } = splitHeader(over.bytes);
@@ -415,26 +418,26 @@ describe("bound selection with accept", () => {
     const unit = "\u{1F600}";
     expect(Buffer.byteLength(unit)).toBe(4);
     expect(unit.length).toBe(2);
-    expect(WIRE_BODY_BYTES % 4).toBe(0);
+    expect(RESPONSE_BODY_BYTES % 4).toBe(0);
     const { socketPath } = await daemon();
 
-    const atBound = unit.repeat(WIRE_BODY_BYTES / 4);
+    const atBound = unit.repeat(RESPONSE_BODY_BYTES / 4);
     serializerOverride.value = atBound;
     const at = splitHeader(
-      (await exchange(socketPath, getFrame("at", noteId("small"), WIRE_BODY_BYTES))).bytes,
+      (await exchange(socketPath, getFrame("at", noteId("small"), RESPONSE_BODY_BYTES))).bytes,
     );
     expect(at.header).toMatchObject({
-      result: { contentStatus: "ok", markdownBytes: WIRE_BODY_BYTES },
-      body: { field: "markdown", bytes: WIRE_BODY_BYTES },
+      result: { contentStatus: "ok", markdownBytes: RESPONSE_BODY_BYTES },
+      body: { field: "markdown", bytes: RESPONSE_BODY_BYTES },
     });
     expect(at.rest.equals(Buffer.from(atBound, "utf8"))).toBe(true);
 
     // One byte more than the wire bound, still far under it in code units.
-    serializerOverride.value = `${unit.repeat(WIRE_BODY_BYTES / 4 - 1)}zzzzz`;
-    expect(Buffer.byteLength(serializerOverride.value)).toBe(WIRE_BODY_BYTES + 1);
-    expect(serializerOverride.value.length).toBeLessThan(WIRE_BODY_BYTES / 2 + 5);
+    serializerOverride.value = `${unit.repeat(RESPONSE_BODY_BYTES / 4 - 1)}zzzzz`;
+    expect(Buffer.byteLength(serializerOverride.value)).toBe(RESPONSE_BODY_BYTES + 1);
+    expect(serializerOverride.value.length).toBeLessThan(RESPONSE_BODY_BYTES / 2 + 5);
     const over = splitHeader(
-      (await exchange(socketPath, getFrame("over", noteId("small"), WIRE_BODY_BYTES))).bytes,
+      (await exchange(socketPath, getFrame("over", noteId("small"), RESPONSE_BODY_BYTES))).bytes,
     );
     expect(over.header).toMatchObject({ result: { contentStatus: "oversize" } });
     expect(over.header).not.toHaveProperty("body");
@@ -466,7 +469,7 @@ describe("bound selection with accept", () => {
     const { socketPath } = await daemon();
     const { bytes } = await exchange(
       socketPath,
-      getFrame("empty", noteId("empty"), WIRE_BODY_BYTES),
+      getFrame("empty", noteId("empty"), RESPONSE_BODY_BYTES),
     );
     const { header, rest } = splitHeader(bytes);
     expect(header).toMatchObject({
@@ -484,7 +487,7 @@ describe("locked and failed reads with accept", () => {
     const started = await daemon({ readLockedContent: true });
     const accepted = await exchange(
       started.socketPath,
-      getFrame("compat-locked", noteId("locked"), WIRE_BODY_BYTES),
+      getFrame("compat-locked", noteId("locked"), RESPONSE_BODY_BYTES),
     );
     const plain = await exchange(started.socketPath, getFrame("compat-locked", noteId("locked")));
     expect(started.contentReads).toContain(noteId("locked"));
@@ -502,7 +505,7 @@ describe("locked and failed reads with accept", () => {
     const { socketPath } = await daemon();
     const { bytes } = await exchange(
       socketPath,
-      getFrame("u", noteId("unreadable"), WIRE_BODY_BYTES),
+      getFrame("u", noteId("unreadable"), RESPONSE_BODY_BYTES),
     );
     const { header, rest } = splitHeader(bytes);
     expect(header).toMatchObject({
@@ -524,7 +527,7 @@ describe("locked and failed reads with accept", () => {
     const { socketPath } = await daemon();
     const accepted = await exchange(
       socketPath,
-      getFrame("surrogate", noteId("surrogate"), WIRE_BODY_BYTES),
+      getFrame("surrogate", noteId("surrogate"), RESPONSE_BODY_BYTES),
     );
     const plain = await exchange(socketPath, getFrame("surrogate", noteId("surrogate")));
     expect(accepted.closed).toBe(false);
@@ -541,7 +544,7 @@ describe("locked and failed reads with accept", () => {
     serializerOverride.value = `${"a".repeat(PROJECTION_MARKDOWN_BYTES)}\uD83Dtail`;
     const refused = await exchange(
       socketPath,
-      getFrame("surrogateLarge", noteId("small"), WIRE_BODY_BYTES),
+      getFrame("surrogateLarge", noteId("small"), RESPONSE_BODY_BYTES),
     );
     const refusedPlain = await exchange(socketPath, getFrame("surrogateLarge", noteId("small")));
     expect(refused.closed).toBe(false);
@@ -567,7 +570,7 @@ describe("locked and failed reads with accept", () => {
       serializerOverride.value = markdown;
       const accepted = await exchange(
         socketPath,
-        getFrame("ctl", noteId("small"), WIRE_BODY_BYTES),
+        getFrame("ctl", noteId("small"), RESPONSE_BODY_BYTES),
       );
       const plain = await exchange(socketPath, getFrame("ctl", noteId("small")));
       expect(accepted.closed, expected).toBe(plain.closed);
@@ -619,7 +622,7 @@ describe("policy before the slot", () => {
     });
     const { bytes, closed } = await exchange(
       started.socketPath,
-      getFrame("denied", noteId("large"), WIRE_BODY_BYTES),
+      getFrame("denied", noteId("large"), RESPONSE_BODY_BYTES),
     );
     expect(closed).toBe(true);
     expect(splitHeader(bytes)).toEqual({
@@ -651,10 +654,10 @@ describe("policy before the slot", () => {
     const started = await daemon({ bodyBudget: { tryAcquire } });
     const { bytes } = await exchange(
       started.socketPath,
-      getFrame("named", noteId("large"), WIRE_BODY_BYTES),
+      getFrame("named", noteId("large"), RESPONSE_BODY_BYTES),
     );
     expect(splitHeader(bytes).header).toHaveProperty("body.field", "markdown");
-    expect(tryAcquire.mock.calls).toEqual([[WIRE_BODY_BYTES]]);
+    expect(tryAcquire.mock.calls).toEqual([[RESPONSE_BODY_BYTES]]);
     await expectSlotReleased(inner);
   });
 });
@@ -663,12 +666,12 @@ describe("a peer that goes away mid-body", () => {
   it("leaves no state behind when the client closes after the header", async () => {
     const budget = createLargeBodyBudget();
     const started = await daemon({ bodyBudget: budget });
-    serializerOverride.value = "q".repeat(WIRE_BODY_BYTES);
+    serializerOverride.value = "q".repeat(RESPONSE_BODY_BYTES);
     const socket = await connect(started.socketPath);
     const firstChunk = new Promise<Buffer>((resolve) => socket.once("data", resolve));
-    socket.write(getFrame("gone", noteId("small"), WIRE_BODY_BYTES));
+    socket.write(getFrame("gone", noteId("small"), RESPONSE_BODY_BYTES));
     const chunk = await firstChunk;
-    expect(chunk.length).toBeLessThan(4 + 300 + WIRE_BODY_BYTES);
+    expect(chunk.length).toBeLessThan(4 + 300 + RESPONSE_BODY_BYTES);
     // Mid-body, the accepted read holds the one process-wide slot.
     expect(slotHeld(budget)).toBe(true);
     socket.destroy();
@@ -689,7 +692,7 @@ describe("a peer that goes away mid-body", () => {
     const budget = createLargeBodyBudget();
     const { records, auditLogger } = auditCapture();
     const started = await daemon({ bodyReceiveTimeoutMs: 300, bodyBudget: budget, auditLogger });
-    serializerOverride.value = "s".repeat(WIRE_BODY_BYTES);
+    serializerOverride.value = "s".repeat(RESPONSE_BODY_BYTES);
     const socket = await connect(started.socketPath);
     let received = 0;
     const firstChunk = new Promise<void>((resolve) =>
@@ -703,7 +706,7 @@ describe("a peer that goes away mid-body", () => {
       received += chunk.length;
     });
     const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
-    socket.write(getFrame("stall", noteId("small"), WIRE_BODY_BYTES));
+    socket.write(getFrame("stall", noteId("small"), RESPONSE_BODY_BYTES));
     await firstChunk;
     // While the stalled body holds the slot, another accepted read is refused
     // busy in one frame, before any projection is computed for it.
@@ -711,7 +714,7 @@ describe("a peer that goes away mid-body", () => {
     const contentReadsBefore = started.contentReads.length;
     const refused = await exchange(
       started.socketPath,
-      getFrame("second", noteId("small"), WIRE_BODY_BYTES),
+      getFrame("second", noteId("small"), RESPONSE_BODY_BYTES),
     );
     expect(splitHeader(refused.bytes)).toEqual({
       header: { id: "second", ok: false, error: { code: "busy", message: "Service busy" } },
@@ -728,7 +731,7 @@ describe("a peer that goes away mid-body", () => {
     ]);
     expect(outcome).toBe("closed");
     // Fewer bytes than header plus body: the body was cut off, not completed.
-    expect(received).toBeLessThan(4 + WIRE_BODY_BYTES);
+    expect(received).toBeLessThan(4 + RESPONSE_BODY_BYTES);
     await expectSlotReleased(budget);
     // The expiry is audited like the receive side's: method and outcome, the
     // deadline as the latency, and nothing of the note, its size or the ids.
@@ -741,7 +744,13 @@ describe("a peer that goes away mid-body", () => {
       }),
     );
     const audited = JSON.stringify(records);
-    for (const absent of ["stall", "second", noteId("small"), "ssss", String(WIRE_BODY_BYTES)]) {
+    for (const absent of [
+      "stall",
+      "second",
+      noteId("small"),
+      "ssss",
+      String(RESPONSE_BODY_BYTES),
+    ]) {
       expect(audited, absent).not.toContain(absent);
     }
   });
@@ -834,7 +843,7 @@ describe("the MCP client against the real daemon", () => {
     const { socketPath } = await daemon({ bodyBudget: { tryAcquire } });
     const c = await protocol2Client(socketPath);
     // The large read in `protocol2Client` was the one that took it.
-    expect(tryAcquire.mock.calls).toEqual([[WIRE_BODY_BYTES]]);
+    expect(tryAcquire.mock.calls).toEqual([[RESPONSE_BODY_BYTES]]);
     tryAcquire.mockClear();
     await expect(c.getNote(noteId("small"))).resolves.toMatchObject({ ok: true });
     expect(tryAcquire).not.toHaveBeenCalled();
@@ -850,7 +859,7 @@ describe("the MCP client against the real daemon", () => {
       await expect(c.getNote(noteId("large"))).resolves.toEqual({ ok: false, code: "busy" });
       const refused = await exchange(
         socketPath,
-        getFrame("held", noteId("small"), WIRE_BODY_BYTES),
+        getFrame("held", noteId("small"), RESPONSE_BODY_BYTES),
       );
       expect(splitHeader(refused.bytes).header).toEqual({
         id: "held",
@@ -869,7 +878,7 @@ describe("the MCP client against the real daemon", () => {
   it("never returns a shorter string: an over-bound projection is oversize, a refused one an error", async () => {
     const { socketPath } = await daemon();
     const c = await protocol2Client(socketPath);
-    serializerOverride.value = "w".repeat(WIRE_BODY_BYTES + 1);
+    serializerOverride.value = "w".repeat(RESPONSE_BODY_BYTES + 1);
     const over = await c.getNote(noteId("small"));
     if (!over.ok || over.envelope.result.kind !== "note") throw new Error("read failed");
     expect(over.envelope.result.contentStatus).toBe("oversize");

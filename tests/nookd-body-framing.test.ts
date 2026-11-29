@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { RPC_FRAME_BYTES, WIRE_BODY_BYTES } from "../src/core/size-limits.js";
+import { RPC_FRAME_BYTES, REQUEST_BODY_BYTES } from "../src/core/size-limits.js";
 import { createLogger } from "../src/logging/logger.js";
 import { createLargeBodyBudget, type LargeBodyBudget } from "../src/service/large-body-budget.js";
 import {
@@ -334,25 +334,25 @@ describe("nookd protocol-2 negotiation and legacy compatibility", () => {
 });
 
 describe("nookd request bodies", () => {
-  it("accepts and dispatches exactly WIRE_BODY_BYTES", async () => {
+  it("accepts and dispatches exactly REQUEST_BODY_BYTES", async () => {
     const { socketPath, createNote, records, budget } = await fixture();
-    const body = Buffer.alloc(WIRE_BODY_BYTES, "x".charCodeAt(0));
+    const body = Buffer.alloc(REQUEST_BODY_BYTES, "x".charCodeAt(0));
     const socket = await connect(socketPath);
     socket.write(createBodyHeader("at-limit", body));
 
     await expect(readFrame(socket)).resolves.toMatchObject({
       id: "at-limit",
       ok: true,
-      result: { kind: "body_continue", bytes: WIRE_BODY_BYTES },
+      result: { kind: "body_continue", bytes: REQUEST_BODY_BYTES },
     });
     socket.write(body);
     await expect(readFrame(socket)).resolves.toMatchObject({
       id: "at-limit",
       ok: true,
-      result: { kind: "create", contentBytes: WIRE_BODY_BYTES },
+      result: { kind: "create", contentBytes: REQUEST_BODY_BYTES },
     });
     expect(createNote).toHaveBeenCalledTimes(1);
-    expect(createNote.mock.calls[0]?.[0].content).toHaveLength(WIRE_BODY_BYTES);
+    expect(createNote.mock.calls[0]?.[0].content).toHaveLength(REQUEST_BODY_BYTES);
     expect(records.filter((record) => record.event === "rpc.request.dispatched")).toHaveLength(1);
     await expectLeaseReleased(budget);
   });
@@ -362,7 +362,7 @@ describe("nookd request bodies", () => {
     const tryAcquire = vi.fn((bytes: number) => inner.tryAcquire(bytes));
     const budget: LargeBodyBudget = { tryAcquire };
     const { socketPath, createNote, records } = await fixture({ budget });
-    const body = Buffer.alloc(WIRE_BODY_BYTES + 1, 120);
+    const body = Buffer.alloc(REQUEST_BODY_BYTES + 1, 120);
     const socket = await connect(socketPath);
     socket.write(createBodyHeader("over-limit", body));
 
@@ -477,7 +477,7 @@ describe("nookd request bodies", () => {
         id: "operator",
         method: "notes.apply-edit",
         params: {},
-        body: { field: "markdown", bytes: WIRE_BODY_BYTES + 1, sha256: "0".repeat(64) },
+        body: { field: "markdown", bytes: REQUEST_BODY_BYTES + 1, sha256: "0".repeat(64) },
       }),
     );
 

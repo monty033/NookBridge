@@ -42,7 +42,8 @@ import {
   RPC_CONTENT_BYTES,
   RPC_FRAME_BYTES,
   RPC_RESPONSE_BYTES,
-  WIRE_BODY_BYTES,
+  REQUEST_BODY_BYTES,
+  RESPONSE_BODY_BYTES,
 } from "../core/size-limits.js";
 import {
   RPC_IDENTIFIER_BYTES,
@@ -166,7 +167,7 @@ export interface RpcBodyDeclaration {
  * A protocol-2 reader's offer to take note content as a declared response
  * body of at most `bodyBytes` raw bytes. For Markdown that can travel as a
  * body, the daemon bounds the projection by the smaller of this and
- * `WIRE_BODY_BYTES`; Markdown a body cannot carry stays on the single-frame
+ * `RESPONSE_BODY_BYTES`; Markdown a body cannot carry stays on the single-frame
  * bound. It is an offer, not a request for a body, and a result that carries no
  * content is still one frame.
  */
@@ -2505,7 +2506,7 @@ export const parseRpcFrame: (input: Uint8Array) => RpcRequest = wrapProtocolBoun
  * error messages, `cause` chains, or context through the boundary.
  */
 function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Uint8Array {
-  const resultContentBytes = allowBody ? WIRE_BODY_BYTES : STAGE5_RPC_LIMITS.maxContentBytes;
+  const resultContentBytes = allowBody ? RESPONSE_BODY_BYTES : STAGE5_RPC_LIMITS.maxContentBytes;
   if (envelope === null || typeof envelope !== "object" || arrayIsArray(envelope)) {
     throw rpcProtocolError("rpc protocol: response envelope must be a plain object");
   }
@@ -2585,7 +2586,7 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
         typeof bytes !== "number" ||
         !Number.isSafeInteger(bytes) ||
         bytes < 1 ||
-        bytes > WIRE_BODY_BYTES
+        bytes > REQUEST_BODY_BYTES
       ) {
         throw rpcProtocolError("rpc protocol: body-continue result is invalid");
       }
@@ -2827,7 +2828,7 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
           typeof markdownBytes !== "number" ||
           !Number.isSafeInteger(markdownBytes) ||
           markdownBytes < 1 ||
-          markdownBytes > WIRE_BODY_BYTES ||
+          markdownBytes > RESPONSE_BODY_BYTES ||
           responseBody.bytes !== markdownBytes
         ) {
           throw rpcProtocolError("rpc protocol: response body byte count is invalid");
@@ -4366,7 +4367,7 @@ function normaliseResponseBodyDeclaration(
     typeof bytes !== "number" ||
     !Number.isSafeInteger(bytes) ||
     bytes < 1 ||
-    bytes > WIRE_BODY_BYTES
+    bytes > RESPONSE_BODY_BYTES
   ) {
     throw rpcProtocolError("rpc protocol: response body bytes are invalid");
   }
@@ -4582,7 +4583,7 @@ function parseRequestBodyDeclaration(
   // and it is a different refusal from a malformed declaration: the daemon
   // answers `too_large` rather than `invalid_request`, and sends no
   // `body_continue`.
-  if (bytes > WIRE_BODY_BYTES) {
+  if (bytes > REQUEST_BODY_BYTES) {
     throw rpcProtocolError(RPC_BODY_OVERSIZE_MESSAGE);
   }
   if (typeof sha256 !== "string" || !/^[0-9a-f]{64}$/.test(sha256)) {
@@ -4602,7 +4603,7 @@ function parseRequestBodyDeclaration(
 /**
  * Parse the closed `accept` offer. Only `notes.get` reads note content, so any
  * other method carrying it is malformed. `bodyBytes` may exceed
- * `WIRE_BODY_BYTES`: the daemon bounds by the smaller of the two, so an offer
+ * `RESPONSE_BODY_BYTES`: the daemon bounds by the smaller of the two, so an offer
  * above the wire bound is not a refusal, only a larger offer than is used.
  */
 function parseRequestBodyAccept(value: JsonValue | undefined, method: RpcMethod): RpcBodyAccept {
