@@ -102,6 +102,10 @@ describe("size limit registry", () => {
       ADMISSION_ROW_BYTES: 262_144,
       REQUEST_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
       RESPONSE_BODY_BYTES: 2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
+      COMPOSITION_RELAY_BYTES: Math.max(
+        SIZE_LIMITS.STORED_CONTENT_BYTES,
+        SIZE_LIMITS.ADMISSION_ROW_BYTES,
+      ),
       BODY_RECEIVE_TIMEOUT_MS: 30_000,
       NATIVE_DOCUMENT_BYTES: 262_144,
       STORED_TITLE_BYTES: 1_024,
@@ -183,6 +187,12 @@ describe("size limit registry", () => {
     expect(SIZE_LIMITS.STORED_CONTENT_BYTES).toBeGreaterThanOrEqual(
       SIZE_LIMITS.ADMISSION_ROW_BYTES,
     );
+    // Keep-both conflict resolution writes a side verbatim, bounded only by the
+    // inbound cap and never through the admission guard, so the read threshold
+    // has to cover the inbound cap as well as admission.
+    expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.STORED_CONTENT_BYTES,
+    );
     // The content cap has to survive JSON escaping of the whole body plus the
     // rest of the envelope: 2x the body for escaping, and roughly 5 KiB of id,
     // revision, title and tag fields. This is the assertion that fails if the
@@ -206,8 +216,8 @@ describe("size limit registry", () => {
       SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
     );
     // The codec's guard is looser than the admission rule on purpose: it bounds
-    // allocation, and the adapter measures the produced row against the read
-    // threshold afterwards. `tests/write-implies-readable.test.ts` proves that
+    // allocation, and the adapter measures the produced row against admission
+    // afterwards. `tests/write-implies-readable.test.ts` proves that
     // check binds, including for an injected codec that ignores this value.
     expect(SIZE_LIMITS.MARKDOWN_CODEC_STORED_BYTES).toBeGreaterThan(
       SIZE_LIMITS.ADMISSION_ROW_BYTES,

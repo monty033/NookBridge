@@ -114,24 +114,18 @@ import {
   type SyncPendingMarker,
 } from "./notesnook-sync-coordinator.js";
 import { withMutex } from "./notesnook-database-mutex.js";
-import { ADMISSION_ROW_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
+import { COMPOSITION_RELAY_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
 
 // ---------------------------------------------------------------------------
 // Bounds.
 //
 // The composition never recomputes a byte count or re-derives a note id;
 // it only refuses to relay an unbounded or malformed one.  The limits
-// below are derived from the published contract limits so this module
+// below are read from the same registry the adapter uses, so this module
 // cannot drift away from the adapter it composes.
 // ---------------------------------------------------------------------------
 
-/**
- * Largest byte count the composition will relay for a body/fragment.
- *
- * The admission rule, not the inbound contract cap: this bound exists to stop a
- * composed result relaying more than the write path could have admitted.
- */
-const MAX_RESULT_CONTENT_BYTES = ADMISSION_ROW_BYTES;
+const MAX_RESULT_CONTENT_BYTES = COMPOSITION_RELAY_BYTES;
 
 /** Largest byte count the composition will relay for a title (UTF-8 ≤ 4 B/char). */
 const MAX_RESULT_TITLE_BYTES = STORED_TITLE_BYTES;

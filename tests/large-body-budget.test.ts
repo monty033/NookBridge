@@ -1,11 +1,15 @@
 import { describe, expect, it } from "vitest";
 
 import { REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES } from "../src/core/size-limits.js";
-
-const SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES);
 import { buildServiceAuditRecord } from "../src/service/service-audit.js";
 
 import { createLargeBodyBudget } from "../src/service/large-body-budget.js";
+
+// Derived from the two bounds rather than restated, and deliberately the larger
+// of them: the slot holds one operation of either direction, so its ceiling is
+// whichever direction can carry more. Written this way the test fails if the
+// budget stops tracking that.
+const SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES);
 
 describe("large body budget", () => {
   it("admits one body, refuses a concurrent body, and reacquires after release", () => {

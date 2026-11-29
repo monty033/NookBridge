@@ -736,7 +736,7 @@ function requireRequestId(id: string): void {
  * `contentCap` bounds the body field — create `content`, append
  * `markdownFragment`, update `patch.content` — and nothing else.
  * `planRequest` passes it unbounded and applies the inline cap and
- * `RESPONSE_BODY_BYTES` to the projected field itself, so the caller's
+ * `REQUEST_BODY_BYTES` to the projected field itself, so the caller's
  * params are projected once.
  */
 function projectRequestParams(

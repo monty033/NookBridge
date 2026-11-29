@@ -189,11 +189,14 @@ export const STORED_CONTENT_BYTES = 262_144;
 /**
  * Largest stored content row the read path will decode.
  *
- * Equal to the inbound `STORED_CONTENT_BYTES`, because the read threshold must
- * not be tighter than what the native write path accepts.
+ * The row the read path will accept. It is never below `ADMISSION_ROW_BYTES`
+ * (what the write path may still create) nor below the inbound
+ * `STORED_CONTENT_BYTES` (which keep-both conflict resolution writes verbatim,
+ * without passing through the admission guard); the registry test asserts both
+ * orderings. They are stated as orderings rather than recorded as an equality
+ * because the read side is allowed to rise first.
  *
- * This is the row the read path will accept, and the row the write path is
- * allowed to produce. The Markdown codec's own bound (`MARKDOWN_CODEC_STORED_BYTES`)
+ * The Markdown codec's own bound (`MARKDOWN_CODEC_STORED_BYTES`)
  * is larger, because it is an allocation guard rather than an admission rule, so
  * the adapter measures the row it produced — after encoding, on create, update
  * and the composed result of an append — and refuses it as `too_large` before
@@ -240,6 +243,21 @@ export const STORED_CONTENT_READ_BYTES = 262_144;
  * the registry test asserts that ordering rather than an equality.
  */
 export const ADMISSION_ROW_BYTES = 262_144;
+
+/**
+ * Largest `contentBytes` the write composition will relay back to a caller.
+ *
+ * A result's byte count is not one quantity. For a Markdown create or update it
+ * is the caller's text, bounded by the inbound `STORED_CONTENT_BYTES`; a native
+ * update reports the row the path produced, bounded by `ADMISSION_ROW_BYTES`.
+ * The relay guard has to cover both, so it is the larger of the two rather than
+ * either rule alone — otherwise a Markdown write whose text shrinks on encoding
+ * could commit and then be reported as a failure, inviting a retry that
+ * duplicates the note. It lives here, not in the composition, because every
+ * byte cap in the bridge is declared in this registry and the composition is not
+ * allowed a second definition site.
+ */
+export const COMPOSITION_RELAY_BYTES = Math.max(STORED_CONTENT_BYTES, ADMISSION_ROW_BYTES);
 
 /**
  * Largest declared raw body a caller may send with a request.
@@ -315,8 +333,8 @@ export const CONFLICT_RESOLVE_PAYLOAD_BYTES = 65_536;
  * value at all.
  *
  * What a note is allowed to be is decided after encoding, in the write adapter,
- * against `STORED_CONTENT_READ_BYTES`. That check is deliberately downstream of
- * the codec so it binds whatever codec is installed.
+ * against `ADMISSION_ROW_BYTES`. That check is deliberately downstream of the
+ * codec so it binds whatever codec is installed.
  */
 export const MARKDOWN_CODEC_STORED_BYTES = 1_048_576;
 
@@ -440,6 +458,7 @@ export const SIZE_LIMITS = Object.freeze({
   STORED_CONTENT_BYTES,
   STORED_CONTENT_READ_BYTES,
   ADMISSION_ROW_BYTES,
+  COMPOSITION_RELAY_BYTES,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   BODY_RECEIVE_TIMEOUT_MS,

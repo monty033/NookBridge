@@ -2,10 +2,12 @@
  * Write implies readable — issue #331's invariant, tested at the boundary that
  * carries the risk.
  *
- * The bridge accepts a note if the sync server would take it, and the read path
- * refuses a stored row above `STORED_CONTENT_READ_BYTES`. Those two have to
- * agree: a row the write path produces but the read path refuses is a note the
- * owner can see in the app and cannot open here.
+ * The bridge accepts a note if the sync server would take it, and the write path
+ * admits a stored row only up to `ADMISSION_ROW_BYTES`. The read path refuses a
+ * row above `STORED_CONTENT_READ_BYTES`, and the registry guarantees that
+ * threshold is never below admission — so a row the write path produces is one
+ * the read path can open. A row produced but refused would be a note the owner
+ * can see in the app and cannot open here.
  *
  * The reachable case is not one huge body. `notes.append` composes a fragment
  * onto the stored content, and while each fragment is bounded on its own, the
@@ -26,7 +28,7 @@ import {
   type NotesnookWriteNoteMetadata,
 } from "../src/core/notesnook-write-adapter.js";
 import { DETERMINISTIC_MARKDOWN_CODEC } from "../src/core/notesnook-write-codec.js";
-import { MARKDOWN_CODEC_STORED_BYTES, STORED_CONTENT_READ_BYTES } from "../src/core/size-limits.js";
+import { ADMISSION_ROW_BYTES, MARKDOWN_CODEC_STORED_BYTES } from "../src/core/size-limits.js";
 import { createRevisionToken } from "../src/core/notesnook-write-contract.js";
 
 const NOTE_ID = "0123456789abcdef01234567";
@@ -155,11 +157,11 @@ describe("write implies readable", () => {
   it("lets the codec's bound stay looser than the read threshold, and says so", () => {
     // The codec bound is an allocation guard. If this ever inverts, the adapter
     // check below becomes dead code and this test says so.
-    expect(MARKDOWN_CODEC_STORED_BYTES).toBeGreaterThan(STORED_CONTENT_READ_BYTES);
+    expect(MARKDOWN_CODEC_STORED_BYTES).toBeGreaterThan(ADMISSION_ROW_BYTES);
   });
 
   it("refuses an append that would compose a row past the read threshold, before any mutation", async () => {
-    const seeded = seededDocumentOf(STORED_CONTENT_READ_BYTES - 512);
+    const seeded = seededDocumentOf(ADMISSION_ROW_BYTES - 512);
     const { database, calls, stored } = createFakeDatabase({
       content: { id: CONTENT_ID, noteId: NOTE_ID, type: "html", data: seeded },
     });
@@ -188,7 +190,7 @@ describe("write implies readable", () => {
   });
 
   it("accepts an append whose composed row still fits, and the row stays inside the threshold", async () => {
-    const seeded = seededDocumentOf(STORED_CONTENT_READ_BYTES - 8_192);
+    const seeded = seededDocumentOf(ADMISSION_ROW_BYTES - 8_192);
     const { database, calls, stored } = createFakeDatabase({
       content: { id: CONTENT_ID, noteId: NOTE_ID, type: "html", data: seeded },
     });
@@ -207,13 +209,13 @@ describe("write implies readable", () => {
 
     expect(calls.contentUpdate).toHaveLength(1);
     const composed = stored()?.data ?? "";
-    expect(Buffer.byteLength(composed, "utf8")).toBeLessThanOrEqual(STORED_CONTENT_READ_BYTES);
+    expect(Buffer.byteLength(composed, "utf8")).toBeLessThanOrEqual(ADMISSION_ROW_BYTES);
   });
 
   it("refuses a codec that ignores its own bound, because the adapter measures the row", async () => {
     // An injected codec is a supported seam. One that emits a row above the read
     // threshold must not be able to write it, whatever its own limits say.
-    const oversized = seededDocumentOf(STORED_CONTENT_READ_BYTES + 1);
+    const oversized = seededDocumentOf(ADMISSION_ROW_BYTES + 1);
     const leakyCodec: NotesnookWriteMarkdownCodec = {
       ...DETERMINISTIC_MARKDOWN_CODEC,
       encodeMarkdown: () => ({ type: "html", data: oversized }),
@@ -230,7 +232,7 @@ describe("write implies readable", () => {
   });
 
   it("reports a too-large update as too_large, not as unsupported content", async () => {
-    const oversized = seededDocumentOf(STORED_CONTENT_READ_BYTES + 1);
+    const oversized = seededDocumentOf(ADMISSION_ROW_BYTES + 1);
     const { database, calls } = createFakeDatabase();
     const adapter = createNotesnookWriteAdapter({
       source: database,
@@ -305,8 +307,8 @@ describe("write implies readable", () => {
   });
 
   it("accepts one byte under the threshold and refuses one byte over", async () => {
-    const under = seededDocumentOf(STORED_CONTENT_READ_BYTES - 1);
-    const over = seededDocumentOf(STORED_CONTENT_READ_BYTES + 1);
+    const under = seededDocumentOf(ADMISSION_ROW_BYTES - 1);
+    const over = seededDocumentOf(ADMISSION_ROW_BYTES + 1);
 
     const accepted = createNotesnookWriteAdapter({
       source: createFakeDatabase().database,

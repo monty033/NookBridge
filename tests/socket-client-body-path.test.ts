@@ -758,7 +758,7 @@ describe("two-phase write", () => {
         } as unknown as RpcNotesUpdateParams),
     ],
   ] as const)(
-    "bounds a single-frame %s reply's byte count by the inline cap, not REQUEST_BODY_BYTES",
+    "bounds a single-frame %s reply's byte count by the inline cap, not RESPONSE_BODY_BYTES",
     async (_name, run) => {
       // A single frame carried at most the inline cap, so a larger count is not its answer.
       const daemon = fakeDaemon((connection, bytes) => {

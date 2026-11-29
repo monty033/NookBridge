@@ -107,7 +107,7 @@ import {
  * empty row is content we cannot represent, an oversized one is content too
  * large to read.
  */
-function assertStoredRowReadable(stored: NotesnookStoredContent): NotesnookStoredContent {
+function assertAdmittedRow(stored: NotesnookStoredContent): NotesnookStoredContent {
   // The codec is an injected seam. A return value that is not a stored content
   // is a codec fault, not a size fault, and it must not surface as a TypeError
   // from inside this guard.
@@ -130,7 +130,7 @@ function assertStoredRowReadable(stored: NotesnookStoredContent): NotesnookStore
   if (Buffer.byteLength(stored.data, "utf8") > ADMISSION_ROW_BYTES) {
     throw adapterError(
       "too_large",
-      "Notesnook write adapter: encoded content exceeds what the bridge can read back",
+      "Notesnook write adapter: encoded content exceeds what the write path admits",
     );
   }
   return stored;
@@ -559,9 +559,9 @@ export class NotesnookWriteAdapter {
       );
     }
     // The fragment is bounded by the contract; the composed row is what lands in
-    // storage, and appending grows it past the read threshold long before any
+    // storage, and appending grows it past the admission rule long before any
     // single fragment is refused.
-    next = assertStoredRowReadable(next);
+    next = assertAdmittedRow(next);
 
     // Order matters.  The pinned `@notesnook/core@8.1.3` Content
     // collection does not bump the parent note's `dateEdited` when a
@@ -766,7 +766,7 @@ export class NotesnookWriteAdapter {
         // verbatim and re-pinned to the note's existing slot type.
         // Verbatim, but not unmeasured: this envelope is supplied by the
         // caller, so it is the one content channel the codec never sees.
-        preparedContent = assertStoredRowReadable({
+        preparedContent = assertAdmittedRow({
           type: stored.type,
           data: plan.storedContent.data,
         });
@@ -894,7 +894,7 @@ export class NotesnookWriteAdapter {
             if (reason === "document_too_large") {
               throw adapterError(
                 "too_large",
-                "Notesnook write adapter: native document exceeds what the bridge can read back",
+                "Notesnook write adapter: native document exceeds what the write path admits",
               );
             }
             throw adapterError(
@@ -1473,7 +1473,7 @@ export class NotesnookWriteAdapter {
     }
     // Measured after encoding: the codec's own bound is an allocation guard and
     // an injected codec need not honour it.
-    return assertStoredRowReadable(encoded);
+    return assertAdmittedRow(encoded);
   }
 
   async #readNoteFreshly(id: string): Promise<NotesnookWriteNoteMetadata> {
