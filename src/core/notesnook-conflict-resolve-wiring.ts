@@ -482,6 +482,13 @@ async function gate(slots: CapturedSlots, id: string, expectedBinding: string): 
   } catch {
     return refuse({ outcome: "read_failed" });
   }
+  // Bounded by the inbound cap, deliberately not by admission. Both sides here
+  // are rows that already exist: the original is adopted and the stranded side
+  // is copied, neither is composed. Refusing an existing side because admission
+  // has since tightened would discard the very content this resolution exists to
+  // preserve, so the exception is kept. What makes it safe is the registry
+  // ordering `read >= inbound`: a side accepted here is a side the reader can
+  // still open, which is the property that matters for data already written.
   const oversized =
     Buffer.byteLength(plan.localText, "utf8") > STAGE4_WRITE_LIMITS.maxContentBytes ||
     Buffer.byteLength(plan.remoteText, "utf8") > STAGE4_WRITE_LIMITS.maxContentBytes;

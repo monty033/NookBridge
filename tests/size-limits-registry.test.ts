@@ -26,6 +26,7 @@ import { MAX_EDITOR_MARKDOWN_BYTES } from "../src/operator/notes-editor-runner.j
 import { MAX_NOTES_READ_QUERY_BYTES } from "../src/operator/notes-read-runtime.js";
 import { NOTES_UNDO_CONTENT_MAX_BYTES } from "../src/operator/notes-undo-journal.js";
 import { STAGE5_RPC_LIMITS } from "../src/service/rpc-protocol.js";
+import { MAX_RESULT_CONTENT_BYTES } from "../src/core/notesnook-write-composition.js";
 
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src");
 
@@ -102,10 +103,8 @@ describe("size limit registry", () => {
       ADMISSION_ROW_BYTES: 262_144,
       REQUEST_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
       RESPONSE_BODY_BYTES: 2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
-      COMPOSITION_RELAY_BYTES: Math.max(
-        SIZE_LIMITS.STORED_CONTENT_BYTES,
-        SIZE_LIMITS.ADMISSION_ROW_BYTES,
-      ),
+      COMPOSITION_RELAY_BYTES: 262_144,
+      LARGE_BODY_SLOT_BYTES: 524_288,
       BODY_RECEIVE_TIMEOUT_MS: 30_000,
       NATIVE_DOCUMENT_BYTES: 262_144,
       STORED_TITLE_BYTES: 1_024,
@@ -163,6 +162,7 @@ describe("size limit registry", () => {
     expect(MAX_NOTES_READ_QUERY_BYTES).toBe(SIZE_LIMITS.NOTES_READ_QUERY_BYTES);
     expect(MAX_EDITOR_MARKDOWN_BYTES).toBe(SIZE_LIMITS.EDITOR_MARKDOWN_BYTES);
     expect(NOTES_UNDO_CONTENT_MAX_BYTES).toBe(SIZE_LIMITS.NOTES_UNDO_CONTENT_BYTES);
+    expect(MAX_RESULT_CONTENT_BYTES).toBe(SIZE_LIMITS.COMPOSITION_RELAY_BYTES);
   });
 
   it("is a leaf module: it defines numbers and imports nothing", () => {
@@ -206,6 +206,23 @@ describe("size limit registry", () => {
     expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBe(2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES);
     expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBeGreaterThanOrEqual(
       SIZE_LIMITS.REQUEST_BODY_BYTES,
+    );
+    // The shared slot holds one operation of either direction, so it must be able
+    // to hold whichever is larger. Asserted both ways round rather than as an
+    // equality with one of them, which is what the old single constant did.
+    expect(SIZE_LIMITS.LARGE_BODY_SLOT_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.REQUEST_BODY_BYTES,
+    );
+    expect(SIZE_LIMITS.LARGE_BODY_SLOT_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.RESPONSE_BODY_BYTES,
+    );
+    // A relayed result is a caller's text for a Markdown write and a produced row
+    // for a native one, so the relay bound has to cover both sources.
+    expect(SIZE_LIMITS.COMPOSITION_RELAY_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.STORED_CONTENT_BYTES,
+    );
+    expect(SIZE_LIMITS.COMPOSITION_RELAY_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.ADMISSION_ROW_BYTES,
     );
     // This equality is permanent by definition: a read without `accept` is
     // bounded by the frame it has to fit, so the projection bound is that

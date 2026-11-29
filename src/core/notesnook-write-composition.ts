@@ -125,7 +125,12 @@ import { COMPOSITION_RELAY_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
 // cannot drift away from the adapter it composes.
 // ---------------------------------------------------------------------------
 
-const MAX_RESULT_CONTENT_BYTES = COMPOSITION_RELAY_BYTES;
+/**
+ * The relay bound this module enforces, re-exported so the registry test can
+ * assert the composition actually takes it from the registry rather than
+ * computing a second one.
+ */
+export const MAX_RESULT_CONTENT_BYTES = COMPOSITION_RELAY_BYTES;
 
 /** Largest byte count the composition will relay for a title (UTF-8 ≤ 4 B/char). */
 const MAX_RESULT_TITLE_BYTES = STORED_TITLE_BYTES;

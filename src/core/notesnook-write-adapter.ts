@@ -90,8 +90,9 @@ import {
  * A row the read path will not accept must never reach storage. The codec's own
  * bound is an allocation guard, not an admission rule, and an injected codec is
  * free to ignore it — so every encoded row is measured here, after encoding and
- * before any mutator, against the threshold the reader enforces. A row between
- * the two is exactly the shape issue #331 describes: written, then unreadable.
+ * before any mutator, against `ADMISSION_ROW_BYTES`. A row between that rule and
+ * the read threshold is exactly the shape issue #331 describes: written, then
+ * unreadable once the reader falls behind the writer.
  *
  * The check is on the produced row, never on the caller's Markdown: escaping and
  * block tagging make the row larger, and by a ratio that depends on the shape of
@@ -105,7 +106,7 @@ import {
  *
  * The two conditions are different diagnoses, so they carry different codes: an
  * empty row is content we cannot represent, an oversized one is content too
- * large to read.
+ * large to store.
  */
 function assertAdmittedRow(stored: NotesnookStoredContent): NotesnookStoredContent {
   // The codec is an injected seam. A return value that is not a stored content
@@ -837,6 +838,7 @@ export class NotesnookWriteAdapter {
         } else if (claimsVersionedFormat || isHeaderlessVersioned) {
           // Versioned input is a distinct, fail-closed representation. Never
           // reinterpret a malformed/unknown version as legacy Markdown.
+          let nativePrepared: NotesnookStoredContent;
           try {
             if (claimsVersionedFormat && !newContent.startsWith(NOTE_DOCUMENT_MARKDOWN_HEADER)) {
               throw new Error("unsupported format");
@@ -883,7 +885,7 @@ export class NotesnookWriteAdapter {
               binding,
               ...(effectiveListKind === undefined ? {} : { listKind: effectiveListKind }),
             });
-            preparedContent = { type: stored.type, data: nativeStored.data };
+            nativePrepared = { type: stored.type, data: nativeStored.data };
           } catch (error) {
             // A too-large document is a size diagnosis, not a format one, and
             // the caller can act on the difference.
@@ -894,7 +896,7 @@ export class NotesnookWriteAdapter {
             if (reason === "document_too_large") {
               throw adapterError(
                 "too_large",
-                "Notesnook write adapter: native document exceeds what the write path admits",
+                "Notesnook write adapter: native document exceeds the document byte bound",
               );
             }
             throw adapterError(
@@ -902,6 +904,12 @@ export class NotesnookWriteAdapter {
               "Notesnook write adapter: unsupported content format",
             );
           }
+          // Measured after the catch, not inside it: the serializer's own bound
+          // is an allocation guard, and folding the admission refusal into that
+          // catch would re-read a size diagnosis as a format fault. Every other
+          // encoded row goes through this guard, and a versioned update must not
+          // be the one path that can store a row admission would refuse.
+          preparedContent = assertAdmittedRow(nativePrepared);
         } else {
           // The legacy codec cannot preserve native list-title metadata. Refuse
           // rather than silently flattening a titled or opaque list.

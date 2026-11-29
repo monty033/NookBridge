@@ -12,7 +12,7 @@
  * The reachable case is not one huge body. `notes.append` composes a fragment
  * onto the stored content, and while each fragment is bounded on its own, the
  * composed row was bounded only by the codec's allocation guard — four times
- * the read threshold. Repeated appends therefore crossed the read threshold
+ * the admission rule. Repeated appends therefore crossed the admission bound
  * with every individual step passing. These tests drive that path.
  */
 
@@ -154,13 +154,13 @@ function seededDocumentOf(bytes: number): string {
 }
 
 describe("write implies readable", () => {
-  it("lets the codec's bound stay looser than the read threshold, and says so", () => {
+  it("lets the codec's bound stay looser than admission, and says so", () => {
     // The codec bound is an allocation guard. If this ever inverts, the adapter
     // check below becomes dead code and this test says so.
     expect(MARKDOWN_CODEC_STORED_BYTES).toBeGreaterThan(ADMISSION_ROW_BYTES);
   });
 
-  it("refuses an append that would compose a row past the read threshold, before any mutation", async () => {
+  it("refuses an append that would compose a row past admission, before any mutation", async () => {
     const seeded = seededDocumentOf(ADMISSION_ROW_BYTES - 512);
     const { database, calls, stored } = createFakeDatabase({
       content: { id: CONTENT_ID, noteId: NOTE_ID, type: "html", data: seeded },

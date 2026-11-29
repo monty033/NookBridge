@@ -20,8 +20,12 @@
  * read threshold, so each direction's wire sizing tracks its own rule;
  * `PROJECTION_HTML_BYTES` follows `STORED_CONTENT_READ_BYTES` because both
  * measure the same stored string, so the fallback's cap cannot bind before the
- * read threshold. One entry, `BODY_RECEIVE_TIMEOUT_MS`, is a deadline rather
- * than a byte cap, and lives here because it bounds the same exchange.
+ * read threshold. `COMPOSITION_RELAY_BYTES` is the larger of the inbound cap and
+ * admission, because a composed result's byte count is the caller's text for a
+ * Markdown write but the produced row for a native one; `LARGE_BODY_SLOT_BYTES`
+ * is the larger of the two wire directions, because the shared slot holds one
+ * operation of either kind. One entry, `BODY_RECEIVE_TIMEOUT_MS`, is a deadline
+ * rather than a byte cap, and lives here because it bounds the same exchange.
  *
  * Rules for this file:
  *
@@ -179,10 +183,10 @@ export const MCP_QUERY_BYTES = 512;
  * Largest stored content the write path accepts.
  *
  * Applied to what a caller sends — an inbound Markdown body or native
- * envelope — not to what the path produces. The produced row is bounded
- * separately, and differently by codec: the native codec is bounded by
- * `NATIVE_DOCUMENT_BYTES`, the Markdown codec by
- * `MARKDOWN_CODEC_STORED_BYTES`.
+ * envelope — not to what the path produces. Each codec has its own allocation
+ * guard on the way out (`NATIVE_DOCUMENT_BYTES`, `MARKDOWN_CODEC_STORED_BYTES`),
+ * and every produced row is then measured against `ADMISSION_ROW_BYTES`, which
+ * is the rule that decides what may still be created.
  */
 export const STORED_CONTENT_BYTES = 262_144;
 
@@ -196,11 +200,10 @@ export const STORED_CONTENT_BYTES = 262_144;
  * orderings. They are stated as orderings rather than recorded as an equality
  * because the read side is allowed to rise first.
  *
- * The Markdown codec's own bound (`MARKDOWN_CODEC_STORED_BYTES`)
- * is larger, because it is an allocation guard rather than an admission rule, so
- * the adapter measures the row it produced — after encoding, on create, update
- * and the composed result of an append — and refuses it as `too_large` before
- * any mutator runs.
+ * The check on what is written is `ADMISSION_ROW_BYTES`, not this value: the
+ * adapter measures the row it produced — after encoding, on create, update and
+ * the composed result of an append — and refuses it as `too_large` before any
+ * mutator runs. This entry only describes what the reader can open.
  *
  * Where a write is bounded somewhere else instead, that bound is never looser
  * than this one, and the refusal carries that layer's own code:
@@ -208,12 +211,15 @@ export const STORED_CONTENT_BYTES = 262_144;
  *   - the native stored envelope is caller-supplied and written verbatim; the
  *     contract refuses one above this value as `invalid_input` before the
  *     adapter sees it, and the adapter's own check catches an empty one;
- *   - a native document is bounded by `NATIVE_DOCUMENT_BYTES` (equal to this
- *     value) inside the serializer; its `document_too_large` reason is reported
- *     as `too_large`, its other refusals as `unsupported_content`;
- *   - conflict keep-both refuses when either side's text is empty or exceeds the
- *     Stage 4 content cap (equal to this value), as `unsupported_content` — it
- *     refuses the whole conflict rather than diagnosing one row.
+ *   - a native document is bounded by `NATIVE_DOCUMENT_BYTES` inside the
+ *     serializer, and the row it produces is then measured against
+ *     `ADMISSION_ROW_BYTES` like any other; its `document_too_large` reason is
+ *     reported as `too_large`, its other refusals as `unsupported_content`;
+ *   - conflict keep-both bounds each side by the Stage 4 content cap, which is
+ *     this value, and refuses the whole conflict as `unsupported_content` rather
+ *     than diagnosing one row. It writes an existing side verbatim and never
+ *     passes through admission, so this is the ordering that keeps its rows
+ *     readable, not an admission rule.
  *
  * An empty row is refused on every channel except compensation, because the
  * reader rejects it and this threshold only describes the upper end. The one
@@ -223,9 +229,8 @@ export const STORED_CONTENT_BYTES = 262_144;
  * It is a refusal threshold, not an allowance: a larger row is refused
  * categorically, it is not partially read.
  *
- * It is never smaller than `ADMISSION_ROW_BYTES`: a row the write path accepted
- * must stay readable. The registry test asserts that ordering, not an equality,
- * because the two move at different times.
+ * Both orderings above are asserted by the registry test; neither is an
+ * equality, because the three bounds move at different times.
  */
 export const STORED_CONTENT_READ_BYTES = 262_144;
 
@@ -292,6 +297,16 @@ export const REQUEST_BODY_BYTES = 2 * ADMISSION_ROW_BYTES;
 export const RESPONSE_BODY_BYTES = 2 * STORED_CONTENT_READ_BYTES;
 
 /**
+ * Largest raw body the one shared body slot will hold at a time.
+ *
+ * The slot is process-wide and holds one operation of either direction, so its
+ * ceiling is whichever direction can carry more. Declared here rather than
+ * computed in the budget, because a cap defined at the point of use is a second
+ * definition site and the registry scanner does not see an inline comparison.
+ */
+export const LARGE_BODY_SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES);
+
+/**
  * Absolute deadline for receiving a declared raw body, in milliseconds.
  *
  * This is not an idle-between-chunks timeout: a peer cannot extend a body
@@ -328,9 +343,9 @@ export const CONFLICT_RESOLVE_PAYLOAD_BYTES = 65_536;
  * This is an allocation guard, not an admission rule. It exists so a runaway
  * encode cannot allocate without bound; it is not the size a note is allowed to
  * be. The codec must be able to produce a row bigger than the read threshold,
- * because the read threshold may move (and does, with the server limit) while
- * the codec's own guard stays put — and an injected codec need not honour this
- * value at all.
+ * because admission (which tracks the server limit) may move while the codec's
+ * own guard stays put — and an injected codec need not honour this value at
+ * all.
  *
  * What a note is allowed to be is decided after encoding, in the write adapter,
  * against `ADMISSION_ROW_BYTES`. That check is deliberately downstream of the
@@ -459,6 +474,7 @@ export const SIZE_LIMITS = Object.freeze({
   STORED_CONTENT_READ_BYTES,
   ADMISSION_ROW_BYTES,
   COMPOSITION_RELAY_BYTES,
+  LARGE_BODY_SLOT_BYTES,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   BODY_RECEIVE_TIMEOUT_MS,
