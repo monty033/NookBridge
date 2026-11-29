@@ -26,10 +26,20 @@ import {
   type NotesnookListKind,
 } from "./notesnook-write-list-intent.js";
 import type { NotesnookStoredContent } from "./notesnook-write-adapter.js";
-import { NATIVE_DOCUMENT_BYTES } from "./size-limits.js";
+import { NATIVE_DECODE_BYTES, NATIVE_EMIT_BYTES } from "./size-limits.js";
 
 export const NOTESNOOK_JSON_WRITER_ENABLED = false;
-export const MAX_NOTE_DOCUMENT_NATIVE_BYTES = NATIVE_DOCUMENT_BYTES;
+export const MAX_NOTE_DOCUMENT_NATIVE_BYTES = NATIVE_EMIT_BYTES;
+
+/**
+ * Largest envelope the decoder will walk.
+ *
+ * The scanner charges every string it meets against this bound and allows eight
+ * times it for the escaped envelope, so it has to be the decode bound rather
+ * than the serializer's: a document that is complete but bigger than what this
+ * module would emit is still a document the reader should be able to open.
+ */
+export const MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES = NATIVE_DECODE_BYTES;
 export interface NativeNoteBinding {
   readonly noteId: string;
   readonly revision: string;
@@ -342,7 +352,7 @@ function snapshot(value: unknown): unknown {
     if (++count > 100_000 || depth > 80) fail("envelope_too_complex");
     if (typeof v === "string") {
       bytes += Buffer.byteLength(v);
-      if (bytes > MAX_NOTE_DOCUMENT_NATIVE_BYTES * 8) fail("envelope_too_large");
+      if (bytes > MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES * 8) fail("envelope_too_large");
       return clean(v);
     }
     if (v === undefined || v === null || typeof v === "boolean" || typeof v === "number") return v;

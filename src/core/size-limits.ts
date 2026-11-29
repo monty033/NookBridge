@@ -184,7 +184,7 @@ export const MCP_QUERY_BYTES = 512;
  *
  * Applied to what a caller sends — an inbound Markdown body or native
  * envelope — not to what the path produces. Each codec has its own allocation
- * guard on the way out (`NATIVE_DOCUMENT_BYTES`, `MARKDOWN_CODEC_STORED_BYTES`),
+ * guard on the way out (`NATIVE_EMIT_BYTES`, `MARKDOWN_CODEC_STORED_BYTES`),
  * and every produced row is then measured against `ADMISSION_ROW_BYTES`, which
  * is the rule that decides what may still be created.
  */
@@ -212,7 +212,7 @@ export const STORED_CONTENT_BYTES = 262_144;
  *     above the inbound `STORED_CONTENT_BYTES` as `invalid_input` before the
  *     adapter sees it, and the adapter then measures the row it would write
  *     against `ADMISSION_ROW_BYTES` and refuses an empty one;
- *   - a native document is bounded by `NATIVE_DOCUMENT_BYTES` inside the
+ *   - a native document is bounded by `NATIVE_EMIT_BYTES` inside the
  *     serializer, and the row it produces is then measured against
  *     `ADMISSION_ROW_BYTES` like any other; its `document_too_large` reason is
  *     reported as `too_large`, its other refusals as `unsupported_content`;
@@ -333,7 +333,19 @@ export const BODY_RECEIVE_TIMEOUT_MS = 30_000;
  * way out. The decoder's own input-byte bound is derived from this value, so
  * that derivation moves with it.
  */
-export const NATIVE_DOCUMENT_BYTES = 262_144;
+export const NATIVE_DECODE_BYTES = 262_144;
+
+/**
+ * Largest native document the serializer will emit.
+ *
+ * Separate from the decode bound on purpose. They are equal today and they move
+ * at different times: the read side may be widened to open a document already
+ * written, while what the serializer is willing to produce is a write-side
+ * decision that should not follow it. One number for both would drag one along
+ * with the other.
+ */
+export const NATIVE_EMIT_BYTES = 262_144;
+
 
 /**
  * Largest payload a single conflict resolution may carry.
@@ -369,7 +381,7 @@ export const FRAGMENT_BYTES = 32_768;
  * Largest single block in a decoded document.
  *
  * A per-block bound. The whole-document byte budget is not this value and not
- * `NATIVE_DOCUMENT_BYTES`: the validator's whole-document check multiplies the
+ * `NATIVE_DECODE_BYTES`: the validator's whole-document check multiplies the
  * block count by this cap, so raising this one raises that product too.
  */
 export const DOCUMENT_BLOCK_BYTES = 65_536;
@@ -484,7 +496,8 @@ export const SIZE_LIMITS = Object.freeze({
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   BODY_RECEIVE_TIMEOUT_MS,
-  NATIVE_DOCUMENT_BYTES,
+  NATIVE_DECODE_BYTES,
+  NATIVE_EMIT_BYTES,
   STORED_TITLE_BYTES,
   FRAGMENT_BYTES,
   MARKDOWN_CODEC_STORED_BYTES,

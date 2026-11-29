@@ -7,7 +7,10 @@ import { describe, expect, it } from "vitest";
 
 import { SIZE_LIMITS } from "../src/core/size-limits.js";
 import { MAX_NOTE_DOCUMENT_MARKDOWN_BYTES } from "../src/core/note-document-markdown.js";
-import { MAX_NOTE_DOCUMENT_NATIVE_BYTES } from "../src/core/note-document-native.js";
+import {
+  MAX_NOTE_DOCUMENT_NATIVE_BYTES,
+  MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
+} from "../src/core/note-document-native.js";
 import {
   MAX_NOTE_DOCUMENT_BLOCK_BYTES,
   MAX_NOTE_DOCUMENT_INLINE_BYTES,
@@ -106,7 +109,8 @@ describe("size limit registry", () => {
       COMPOSITION_RELAY_BYTES: 262_144,
       LARGE_BODY_SLOT_BYTES: 524_288,
       BODY_RECEIVE_TIMEOUT_MS: 30_000,
-      NATIVE_DOCUMENT_BYTES: 262_144,
+      NATIVE_DECODE_BYTES: 262_144,
+      NATIVE_EMIT_BYTES: 262_144,
       STORED_TITLE_BYTES: 1_024,
       FRAGMENT_BYTES: 32_768,
       MARKDOWN_CODEC_STORED_BYTES: 1_048_576,
@@ -142,12 +146,18 @@ describe("size limit registry", () => {
     expect(STAGE5_RPC_LIMITS.maxIdentifierBytes).toBe(SIZE_LIMITS.RPC_IDENTIFIER_BYTES);
     expect(STAGE4_WRITE_LIMITS.maxContentBytes).toBe(SIZE_LIMITS.STORED_CONTENT_BYTES);
     expect(STAGE4_WRITE_LIMITS.maxFragmentBytes).toBe(SIZE_LIMITS.FRAGMENT_BYTES);
-    expect(MAX_NOTE_DOCUMENT_NATIVE_BYTES).toBe(SIZE_LIMITS.NATIVE_DOCUMENT_BYTES);
+    expect(MAX_NOTE_DOCUMENT_NATIVE_BYTES).toBe(SIZE_LIMITS.NATIVE_EMIT_BYTES);
+    expect(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES).toBe(SIZE_LIMITS.NATIVE_DECODE_BYTES);
     // The serializer measures the JSON envelope, which is always larger than the
     // row it carries, so it binds before the adapter's admission check does.
     // Stated as an ordering so that stops being true loudly if either moves.
-    expect(SIZE_LIMITS.NATIVE_DOCUMENT_BYTES).toBeLessThanOrEqual(
+    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(
       SIZE_LIMITS.ADMISSION_ROW_BYTES,
+    );
+    // The decoder is the read side and is allowed to be wider than what the
+    // serializer will produce: it exists to open documents already written.
+    expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.NATIVE_DECODE_BYTES,
     );
     expect(MAX_NOTE_DOCUMENT_BLOCK_BYTES).toBe(SIZE_LIMITS.DOCUMENT_BLOCK_BYTES);
     expect(MAX_NOTE_DOCUMENT_INLINE_BYTES).toBe(SIZE_LIMITS.DOCUMENT_INLINE_BYTES);
@@ -234,8 +244,13 @@ describe("size limit registry", () => {
     // bounded by the frame it has to fit, so the projection bound is that
     // frame. A body read is what moves content past it.
     expect(SIZE_LIMITS.PROJECTION_MARKDOWN_BYTES).toBe(SIZE_LIMITS.RPC_RESPONSE_BYTES);
-    // What the native codec produces, the read side accepts.
-    expect(SIZE_LIMITS.NATIVE_DOCUMENT_BYTES).toBeLessThanOrEqual(
+    // What the native codec produces, the read side accepts; and what the
+    // decoder walks is bounded by the read threshold rather than by what the
+    // serializer will emit, because it exists to open documents already written.
+    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(
+      SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
+    );
+    expect(SIZE_LIMITS.NATIVE_DECODE_BYTES).toBeLessThanOrEqual(
       SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
     );
     // The codec's guard is looser than the admission rule on purpose: it bounds
