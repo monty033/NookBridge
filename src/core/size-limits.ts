@@ -327,11 +327,11 @@ export const LARGE_BODY_SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_
 export const BODY_RECEIVE_TIMEOUT_MS = 30_000;
 
 /**
- * Largest native (`tiptap`) document envelope the bridge will accept or emit.
+ * Largest native (`tiptap`) document envelope the bridge will decode.
  *
- * Bounds the stored envelope on the way in and the serialized document on the
- * way out. The decoder's own input-byte bound is derived from this value, so
- * that derivation moves with it.
+ * Bounds the stored envelope walk, the binding beside it, and the whole-document
+ * check after decoding. The serializer has its own entry: reading a document
+ * that is already written and producing a new one are different decisions.
  */
 export const NATIVE_DECODE_BYTES = 262_144;
 
@@ -345,7 +345,6 @@ export const NATIVE_DECODE_BYTES = 262_144;
  * with the other.
  */
 export const NATIVE_EMIT_BYTES = 262_144;
-
 
 /**
  * Largest payload a single conflict resolution may carry.

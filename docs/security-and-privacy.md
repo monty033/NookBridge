@@ -74,7 +74,7 @@ single-frame `oversize`, so in that flow the answer is `oversize`.
 Stored HTML larger than `PROJECTION_HTML_BYTES` is refused (`unavailable`)
 rather than tokenised; that cap is the read-only Markdown fallback's own input
 bound, and on the read path it equals the stored-row threshold, so it never
-binds there. `NATIVE_DOCUMENT_BYTES` and the `DOCUMENT_*` limits bound how much
+binds there. `NATIVE_DECODE_BYTES`, `NATIVE_EMIT_BYTES` and the `DOCUMENT_*` limits bound how much
 the native decoder will attempt, and content beyond them takes the read-only
 Markdown fallback, whose own byte, token and depth caps decide whether any
 Markdown is produced.

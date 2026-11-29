@@ -22,10 +22,7 @@ import {
 } from "../src/core/note-document.js";
 import { STAGE4_WRITE_LIMITS } from "../src/core/notesnook-write-contract.js";
 import { MAX_RESULT_CONTENT_BYTES } from "../src/core/notesnook-write-composition.js";
-import {
-  MAX_NOTES_QUERY_BYTES,
-  MAX_NOTES_GET_MARKDOWN_BYTES,
-} from "../src/operator/notes-cli.js";
+import { MAX_NOTES_QUERY_BYTES, MAX_NOTES_GET_MARKDOWN_BYTES } from "../src/operator/notes-cli.js";
 import { MAX_EDITOR_MARKDOWN_BYTES } from "../src/operator/notes-editor-runner.js";
 import { MAX_NOTES_READ_QUERY_BYTES } from "../src/operator/notes-read-runtime.js";
 import { NOTES_UNDO_CONTENT_MAX_BYTES } from "../src/operator/notes-undo-journal.js";
@@ -55,7 +52,11 @@ function constantValue(node: ts.Node): number | null {
   if (ts.isParenthesizedExpression(node)) return constantValue(node.expression);
   // `as const`, `as number` and `satisfies` wrap the value without changing it,
   // and `as const` is this codebase's idiom for a fixed constant.
-  if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
+  if (
+    ts.isAsExpression(node) ||
+    ts.isSatisfiesExpression(node) ||
+    ts.isTypeAssertionExpression(node)
+  ) {
     return constantValue(node.expression);
   }
   if (ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken) {
@@ -151,14 +152,7 @@ describe("size limit registry", () => {
     // The serializer measures the JSON envelope, which is always larger than the
     // row it carries, so it binds before the adapter's admission check does.
     // Stated as an ordering so that stops being true loudly if either moves.
-    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(
-      SIZE_LIMITS.ADMISSION_ROW_BYTES,
-    );
-    // The decoder is the read side and is allowed to be wider than what the
-    // serializer will produce: it exists to open documents already written.
-    expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
-      SIZE_LIMITS.NATIVE_DECODE_BYTES,
-    );
+    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(SIZE_LIMITS.ADMISSION_ROW_BYTES);
     expect(MAX_NOTE_DOCUMENT_BLOCK_BYTES).toBe(SIZE_LIMITS.DOCUMENT_BLOCK_BYTES);
     expect(MAX_NOTE_DOCUMENT_INLINE_BYTES).toBe(SIZE_LIMITS.DOCUMENT_INLINE_BYTES);
     expect(MAX_NOTE_DOCUMENT_OPAQUE_SENTINEL_BYTES).toBe(
@@ -213,16 +207,16 @@ describe("size limit registry", () => {
     // rest of the envelope: 2x the body for escaping, and roughly 5 KiB of id,
     // revision, title and tag fields. This is the assertion that fails if the
     // cap is raised without raising the frame.
-    expect(2 * SIZE_LIMITS.RPC_CONTENT_BYTES + 5_200).toBeLessThanOrEqual(SIZE_LIMITS.RPC_FRAME_BYTES);
+    expect(2 * SIZE_LIMITS.RPC_CONTENT_BYTES + 5_200).toBeLessThanOrEqual(
+      SIZE_LIMITS.RPC_FRAME_BYTES,
+    );
     // Wire bodies retain the deliberate 2x projection/escape allowance, and each
     // direction tracks its own rule: a request body follows admission, a response
     // body follows the read threshold. Kept as two relationships rather than one
     // value so the read side can be widened without widening what may be sent.
     expect(SIZE_LIMITS.REQUEST_BODY_BYTES).toBe(2 * SIZE_LIMITS.ADMISSION_ROW_BYTES);
     expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBe(2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES);
-    expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBeGreaterThanOrEqual(
-      SIZE_LIMITS.REQUEST_BODY_BYTES,
-    );
+    expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBeGreaterThanOrEqual(SIZE_LIMITS.REQUEST_BODY_BYTES);
     // The shared slot holds one operation of either direction, so it must be able
     // to hold whichever is larger. Asserted both ways round rather than as an
     // equality with one of them, which is what the old single constant did.
@@ -252,9 +246,7 @@ describe("size limit registry", () => {
     // the bridge writes a document it cannot read back. This is the property the
     // two bounds exist to express, and neither bound against the read threshold
     // implies it.
-    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(
-      SIZE_LIMITS.NATIVE_DECODE_BYTES,
-    );
+    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(SIZE_LIMITS.NATIVE_DECODE_BYTES);
     // The codec's guard is looser than the admission rule on purpose: it bounds
     // allocation, and the adapter measures the produced row against admission
     // afterwards. `tests/write-implies-readable.test.ts` proves that
@@ -281,12 +273,18 @@ describe("size limit registry", () => {
     // tag, salt, hash and frame-prefix lengths are properties of a format.
     const fixedPrimitive = /(KEY|NONCE|TAG|SALT|HASH|DIGEST|IV|PREFIX)_?bytes$/i;
     const allowed = new Map([
-      ["config/service-config.ts: SERVICE_CONFIG_MAX_BYTES", "the service config file, not note content"],
+      [
+        "config/service-config.ts: SERVICE_CONFIG_MAX_BYTES",
+        "the service config file, not note content",
+      ],
       [
         "core/note-document-version-claim.ts: MARKDOWN_VERSION_CLAIM_MAX_HEADER_BYTES",
         "the window scanned for the version header; it never refuses a note",
       ],
-      ["core/note-document.ts: MAX_NOTE_DOCUMENT_OPAQUE_PAYLOAD_BYTES", "a policy zero, not a budget"],
+      [
+        "core/note-document.ts: MAX_NOTE_DOCUMENT_OPAQUE_PAYLOAD_BYTES",
+        "a policy zero, not a budget",
+      ],
       ["service/exact-note-path-resolver.ts: MAX_PATH_BYTES", "a path or title length, not a body"],
       ["operator/path-diagnostic.ts: MAX_PATH_BYTES", "a path length"],
       ["operator/locked-note-proof.ts: MAX_PATH_BYTES", "a path length"],

@@ -67,8 +67,8 @@ const TABLE: ReadonlyArray<Entry> = [
   {
     reason: "document_bounds_exceeded",
     failureClass: "limit",
-    // Under the native byte bound, over the validator's inline byte bound.
-    exercise: decode(`<p>${"x".repeat(200_000)}</p>`),
+    // Under the decode bound, over the validator's inline byte bound.
+    exercise: decode(`<p>${"x".repeat(Math.floor(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES / 2))}</p>`),
   },
   {
     reason: "control_character",

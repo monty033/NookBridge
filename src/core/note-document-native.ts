@@ -34,10 +34,10 @@ export const MAX_NOTE_DOCUMENT_NATIVE_BYTES = NATIVE_EMIT_BYTES;
 /**
  * Largest envelope the decoder will walk.
  *
- * The scanner charges every string it meets against this bound and allows eight
- * times it for the escaped envelope, so it has to be the decode bound rather
- * than the serializer's: a document that is complete but bigger than what this
- * module would emit is still a document the reader should be able to open.
+ * This is the bound the decode path charges: the stored envelope walk, the
+ * binding walk beside it, and the whole-document check after decoding. The
+ * serializer charges the emit bound instead, so a document that is complete but
+ * bigger than what this module would emit is still one the reader can open.
  */
 export const MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES = NATIVE_DECODE_BYTES;
 export interface NativeNoteBinding {
@@ -344,7 +344,7 @@ function clean(s: string): string {
   return s;
 }
 // Snapshot own data only; never invoke accessors, proxies, toJSON or cycles.
-function snapshot(value: unknown, limit = MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES): unknown {
+function snapshot(value: unknown, limit: number): unknown {
   const active = new Set<object>();
   let count = 0;
   let bytes = 0;
@@ -425,8 +425,8 @@ export function configureOpaquePlaceholderKey(keyMaterial: string | undefined): 
       : derivePlaceholderKey(keyMaterial);
 }
 
-function bindingKey(value: unknown): string {
-  const r = record(snapshot(value), ["noteId", "revision"]);
+function bindingKey(value: unknown, limit: number): string {
+  const r = record(snapshot(value, limit), ["noteId", "revision"]);
   const noteId = r.noteId;
   const revision = r.revision;
   // Deferred in a decode, so a bad binding never ends the scan of the content.
@@ -434,10 +434,7 @@ function bindingKey(value: unknown): string {
     defer("binding_invalid");
   return JSON.stringify([noteId, revision]);
 }
-function bounded(
-  stored: NotesnookStoredContent,
-  limit: number,
-): NotesnookStoredContent {
+function bounded(stored: NotesnookStoredContent, limit: number): NotesnookStoredContent {
   if (Buffer.byteLength(JSON.stringify(stored)) > limit) fail("document_too_large");
   return Object.freeze(stored);
 }
@@ -1514,8 +1511,8 @@ export function decodeNoteDocumentNative(
   binding: NativeNoteBinding,
 ): { readonly document: NoteDocumentV1; readonly context: NativeNoteContext } {
   return scanned(() => {
-    const key = bindingKey(binding);
-    const r = record(snapshot(envelope), ["type", "data"]);
+    const key = bindingKey(binding, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES);
+    const r = record(snapshot(envelope, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES), ["type", "data"]);
     if ((r.type !== "html" && r.type !== "tiptap") || typeof r.data !== "string")
       defer("envelope_shape");
     // A string body under an unknown type is still scanned as markup, so its
@@ -1738,7 +1735,7 @@ export function serializeNoteDocumentNative(
     closedDocument(doc);
     const context = options.context === undefined ? undefined : contexts.get(options.context);
     if (options.context !== undefined && !context) fail("context_unknown");
-    if (context && context.binding !== bindingKey(options.binding))
+    if (context && context.binding !== bindingKey(options.binding, MAX_NOTE_DOCUMENT_NATIVE_BYTES))
       fail("context_binding_mismatch");
     if (JSON.stringify(references(doc)) !== JSON.stringify(context?.refs ?? []))
       fail("context_references_mismatch");
