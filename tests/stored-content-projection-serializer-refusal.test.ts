@@ -15,6 +15,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type * as NoteDocumentMarkdownModule from "../src/core/note-document-markdown.js";
+import type * as NoteDocumentModule from "../src/core/note-document.js";
 import type * as StoredContentProjectionModule from "../src/service/stored-content-projection.js";
 
 const MARKDOWN = "../src/core/note-document-markdown.js";
@@ -22,7 +23,8 @@ const PROJECTION = "../src/service/stored-content-projection.js";
 
 const BINDING = { noteId: "note-1", revision: "rev_1" } as const;
 
-/** Two ordinary paragraphs: each is representable, the pair is not. */
+/** Two ordinary paragraphs. The real serializer renders both; the mock refuses
+ * any multi-block document, which is the only reason the pair is refused here. */
 const TWO_PARAGRAPHS = '<div data-type="document"><p>alpha</p><p>beta</p></div>';
 /** One preserved heading beside an ordinary paragraph. */
 const PRESERVED_HEADING_AND_PARAGRAPH =
@@ -35,11 +37,15 @@ afterEach(() => {
 
 /**
  * Project `data` with a serializer that refuses any document of more than one
- * block. Single blocks are let through because they are the decoder's own
- * representability probe: refusing those would turn every document into a decode
- * failure and test nothing.
+ * block, throwing whatever `refusal` builds. Single blocks are let through
+ * because they are the decoder's own representability probe: refusing those
+ * would turn every document into a decode failure and test nothing.
  */
-async function projectWithRefusingSerializer(data: string) {
+async function projectWithRefusingSerializer(
+  data: string,
+  refusal: (document: typeof NoteDocumentModule) => unknown = (document) =>
+    new document.NoteDocumentError("unsupported_node", "markdown_emission"),
+) {
   const document = await import("../src/core/note-document.js");
   vi.doMock(MARKDOWN, async (importOriginal) => {
     const actual = await importOriginal<typeof NoteDocumentMarkdownModule>();
@@ -48,9 +54,7 @@ async function projectWithRefusingSerializer(data: string) {
       serializeNoteDocumentMarkdown: ((
         input: Parameters<typeof actual.serializeNoteDocumentMarkdown>[0],
       ) => {
-        if (input.blocks.length > 1) {
-          throw new document.NoteDocumentError("unsupported_node", "markdown_emission");
-        }
+        if (input.blocks.length > 1) throw refusal(document);
         return actual.serializeNoteDocumentMarkdown(input);
       }) as typeof actual.serializeNoteDocumentMarkdown,
     };
@@ -91,37 +95,18 @@ describe("a serializer refusal inside the projection", () => {
   it("answers unavailable when the error itself cannot be read", async () => {
     // Classifying a caught error happens inside a `catch`, where nothing above it
     // can guard it: reading the code off a hostile error can throw as easily as
-    // the refusal it is being asked about. Before the extraction that produced
-    // `unavailable`, and it still does rather than inventing an unclassified
-    // serializer code — which would claim a decode that may not have happened.
-    const document = await import("../src/core/note-document.js");
-    vi.doMock(MARKDOWN, async (importOriginal) => {
-      const actual = await importOriginal<typeof NoteDocumentMarkdownModule>();
-      return {
-        ...actual,
-        serializeNoteDocumentMarkdown: ((
-          input: Parameters<typeof actual.serializeNoteDocumentMarkdown>[0],
-        ) => {
-          if (input.blocks.length > 1) {
-            const hostile = Object.create(document.NoteDocumentError.prototype) as object;
-            Object.defineProperty(hostile, "code", {
-              configurable: true,
-              get() {
-                throw new Error("hostile");
-              },
-            });
-            throw hostile;
-          }
-          return actual.serializeNoteDocumentMarkdown(input);
-        }) as typeof actual.serializeNoteDocumentMarkdown,
-      };
-    });
-    const { projectStoredContent } = (await import(
-      PROJECTION
-    )) as typeof StoredContentProjectionModule;
-    const projection = projectStoredContent({
-      envelope: { type: "tiptap", data: TWO_PARAGRAPHS },
-      binding: BINDING,
+    // the refusal it is being asked about. That answer is `unavailable`, as it was
+    // before the extraction, rather than an invented unclassified code — which
+    // would claim a decode that may not have happened.
+    const projection = await projectWithRefusingSerializer(TWO_PARAGRAPHS, (document) => {
+      const hostile = Object.create(document.NoteDocumentError.prototype) as object;
+      Object.defineProperty(hostile, "code", {
+        configurable: true,
+        get() {
+          throw new Error("hostile");
+        },
+      });
+      return hostile;
     });
     expect(projection.outcome).toBe("unavailable");
     expect(projection.markdown).toBeUndefined();

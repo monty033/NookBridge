@@ -91,7 +91,8 @@ export interface StoredContentProjection {
    * Internal reason the strict Markdown serializer refused a document that
    * decoded successfully: the validator's own closed code, or `unclassified`
    * for anything else. Present exactly when the decode succeeded and the
-   * serializer threw, so it and {@link reason} never appear together.
+   * serializer threw and the error could be read, so it and {@link reason} never
+   * appear together.
    */
   readonly serializationReason?: NoteDocumentErrorCode | "unclassified";
   /** Content-free stage of the strict serializer refusal, when known. */
@@ -179,9 +180,10 @@ interface FailureClassification {
  * This runs inside a `catch`, so nothing above it can guard it: the reader of a
  * hostile error object can throw from its getters as easily as the throw it is
  * being asked about. A failure to classify returns `undefined`, and the caller
- * answers `unavailable` — what this path produced before the extraction. It does
- * not invent `unclassified`, which would claim the decode succeeded when nothing
- * about the failure is known.
+ * answers `unavailable`, as this path did before the extraction for every shape
+ * but one: an error whose `code` reads and whose `serializationStage` then
+ * throws. That shape cannot occur with the guarded errors in use, and answering
+ * it with an invented code would claim a decode that may not have happened.
  */
 function classifyFailure(error: unknown): FailureClassification | undefined {
   try {

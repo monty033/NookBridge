@@ -72,7 +72,8 @@ export interface NoteProjectionClassification {
    * Internal reason the strict Markdown serializer refused a document that
    * decoded successfully: the validator's own closed code, or `unclassified`
    * for anything else. Present exactly when the decode succeeded and the
-   * serializer threw, so it and {@link reason} never appear together.
+   * serializer threw and the error could be read, so it and {@link reason} never
+   * appear together.
    *
    * `invalid_shape` is the serializer's catch-all: its own guard turns every
    * throw it does not recognise into that code, so it means "the serializer

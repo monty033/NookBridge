@@ -194,7 +194,21 @@ describe("the decision order around the projection", () => {
     });
     expect(fallback.outcome).toBe("unavailable");
     expect(fallback.reason).toBe("control_character");
-    expect(fallback.serializationStage).toBeUndefined();
+    // The stage assertion alone could not fail: this catch never carries one.
+    // What a wrong answer would show up as is an invented serializer code.
+    expect(fallback.serializationReason).toBeUndefined();
+
+    // The control for this fixture too: the same envelope with a plain title is a
+    // fallback, so the test above fails on the getter and not on the document.
+    expect(
+      classifyNoteContentProjection({
+        requestId: "req-1",
+        noteId: "note-1",
+        contentRefusal: undefined,
+        note: { id: "note-1", title: "plain", revision: "rev_1" },
+        envelope: { type: "html", data: "<p>a\u0001b</p>" },
+      }).outcome,
+    ).toBe("serializer_fallback");
 
     // The control: the same note with a plain title is classified normally, so
     // the test above fails on the getter and not on the fixture.
