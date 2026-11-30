@@ -8,9 +8,10 @@ release entries describe the supported boundary at the time of the release.
 ### Added
 
 - A projection worker for note reads. Decoding a stored document and serializing
-  it to Markdown now run off the daemon's main thread, one job at a time, so a
-  large read no longer blocks every other operation for the time it takes to
-  project. A worker that times out, runs out of memory or crashes does not stop
+  it to Markdown now run off the daemon's main thread, one job at a time. A read
+  whose stored document is large is projected there from its first attempt, so
+  the main thread is not held while a large note is decoded only to be retried;
+  small reads stay on the main thread, where they cost less than the handover. A worker that times out, runs out of memory or crashes does not stop
   the daemon: that read answers `unavailable` (the same categorical answer it
   already used for unreadable content), the worker is replaced, and the death is
   recorded with a closed reason — `timeout`, `heap` or `crash` — and nothing

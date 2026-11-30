@@ -55,14 +55,16 @@ export interface ProjectionWorkerHostOptions {
   readonly audit?: (event: ProjectionWorkerAuditEvent) => void;
   readonly now?: () => number;
   /**
-   * How long one job may take. It is the caller's request deadline less a
-   * margin, so the worker never outlives the request it is answering.
+   * How long one job may take. The caller derives it from the request deadline
+   * less a margin so a projection cannot consume a request's whole budget — but
+   * the clock starts when the job is queued, which is after the snapshot read,
+   * so it bounds the projection rather than the request.
    */
   readonly jobTimeoutMs?: number;
   /**
-   * V8 limits for the worker. Left unset until the measurement pass sizes them;
-   * without them the only heap bound is V8's default and a `heap` death is
-   * reported at that ceiling rather than at one this service chose.
+   * V8 limits for the worker. Left unset until issue #337's measurement pass
+   * sizes them; without them the only heap bound is V8's default and a `heap`
+   * death is reported at that ceiling rather than at one this service chose.
    */
   readonly resourceLimits?: ConstructorParameters<typeof Worker>[1] extends {
     readonly resourceLimits?: infer L;
@@ -162,7 +164,6 @@ export function createProjectionWorkerHost(
   let deaths: number[] = [];
   let unavailableUntil = 0;
   let closed = false;
-  let inFlightSeen = 0;
   const queue: ParkedJob[] = [];
 
   const emit = (reason: ProjectionWorkerExitReason): void => {
@@ -280,7 +281,6 @@ export function createProjectionWorkerHost(
     // through noteDeath instead of leaving a promise nobody can resolve, which
     // would hold the body slot until the daemon restarted.
     inFlight = job;
-    inFlightSeen += 1;
     jobDone = new Promise<void>((resolve) => {
       releaseJobDone = resolve;
     });
@@ -324,12 +324,5 @@ export function createProjectionWorkerHost(
     stopWorker();
   };
 
-  return Object.freeze({
-    project,
-    shutdown,
-    /** Test-only: how many jobs have been dispatched. */
-    get dispatched(): number {
-      return inFlightSeen;
-    },
-  });
+  return Object.freeze({ project, shutdown });
 }

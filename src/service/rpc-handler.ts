@@ -969,6 +969,26 @@ function readOwnDataField(record: Record<string, unknown>, key: string): unknown
   }
 }
 
+/**
+ * A cheap size signal for the stored document, read without trusting it.
+ *
+ * The projection is the only thing that can say whether a note fits, and finding
+ * that out costs a full decode. A read that is going to be sent to the worker
+ * anyway is sent there before decoding rather than after: this measures the
+ * stored field's length, which is an upper bound on the decode's input and needs
+ * no parsing. A hostile or unusual envelope reports 0, which keeps it on the
+ * main thread, where the existing refusal paths already handle it.
+ */
+function storedDocumentChars(envelope: unknown): number {
+  if (typeof envelope !== "object" || envelope === null) return 0;
+  try {
+    const data = readOwnDataField(envelope as Record<string, unknown>, "data");
+    return typeof data === "string" ? data.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function normaliseRpcTags(value: unknown): readonly string[] | undefined {
   try {
     if (!arrayIsArray(value)) return undefined;
@@ -2261,6 +2281,14 @@ type BoundedNoteRead = {
  * half of it is `stored-content-projection.ts`, which is the part that can run
  * off this thread.
  */
+/**
+ * The stored-document size at or above which a read is projected off this thread
+ * even without a body offer. It is a staging value: #337's measurement pass sets
+ * the real threshold from the main-thread event-loop budget, and a document that
+ * falls under it is projected inline exactly as it is today.
+ */
+const PROJECTION_WORKER_ROW_CHARS = 32_768;
+
 async function readBoundedNoteContent(
   runtime: RpcHandlerRuntimeLike,
   contentRefusal: unknown,
@@ -2283,13 +2311,18 @@ async function readBoundedNoteContent(
   if (prepared.kind === "unavailable") {
     return { contentStatus: "unavailable", contentReason: "read_failed" };
   }
-  // A read that offered to take its Markdown as a declared body already holds
-  // the one thing a large projection competes for, so it is the read that can
-  // afford to leave this thread. Everything else projects here, exactly as it
-  // did before the worker existed.
+  // Two reads go to the worker. One offered to take its Markdown as a declared
+  // body: it already holds the one thing a large projection competes for, and it
+  // is the retry a first attempt produced. The other is the first attempt of a
+  // document large enough that projecting it here would hold the event loop —
+  // without it, a large read would be decoded on this thread to discover it does
+  // not fit, and only then be retried in the worker, which would leave the main
+  // thread blocked exactly as before.
   const worker = runtime.projectionWorker;
+  const largeDocument = storedDocumentChars(envelope) >= PROJECTION_WORKER_ROW_CHARS;
+  const offLoad = worker !== undefined && (bodyMarkdownBytes !== undefined || largeDocument);
   let classification;
-  if (worker !== undefined && bodyMarkdownBytes !== undefined) {
+  if (worker !== undefined && offLoad) {
     let projection;
     try {
       projection = await worker.project(prepared.input);

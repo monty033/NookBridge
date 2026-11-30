@@ -12,6 +12,11 @@ import {
 const NOTE_ID = "note-1";
 const REVISION = `rev_${"0".repeat(32)}`;
 const ENVELOPE = { type: "tiptap", data: '<div data-type="document"><p>offloaded</p></div>' };
+/** Large enough to cross the routing threshold without needing a body offer. */
+const LARGE_ENVELOPE = {
+  type: "tiptap",
+  data: `<div data-type="document"><p>${"z".repeat(40_000)}</p></div>`,
+};
 
 type NoteMetadata = Readonly<{
   id: string;
@@ -25,13 +30,14 @@ const GET: RpcRequest = { id: "rpc-1", method: "notes.get", params: { id: NOTE_I
 function runtimeWith(
   project: (input: ProjectStoredContentInput) => StoredContentProjection | undefined,
   metadata: NoteMetadata = { id: NOTE_ID, title: "Title", revision: REVISION },
+  envelope: unknown = ENVELOPE,
 ) {
   const seen: ProjectStoredContentInput[] = [];
   const runtime: RpcHandlerRuntimeLike = {
     search: async () => [],
     noteMetadata: async () => metadata,
     readOnly: {
-      readNoteSnapshot: async () => ({ metadata, content: ENVELOPE }),
+      readNoteSnapshot: async () => ({ metadata, content: envelope }),
     },
     projectionWorker: {
       project: async (input: ProjectStoredContentInput) => {
@@ -60,7 +66,7 @@ describe("the read path's worker route", () => {
     expect(response.result.markdown).toContain("offloaded");
   });
 
-  it("keeps a read without an offer on this thread", async () => {
+  it("keeps a small read without an offer on this thread", async () => {
     // The control: same note, no accept, so no worker call and the same answer.
     const { runtime, seen } = runtimeWith((input) => projectStoredContent(input));
     const response = await handleRpcRequest(GET, runtime, createReadWriteNoDeleteServicePolicy());
@@ -68,6 +74,20 @@ describe("the read path's worker route", () => {
     expect(seen).toHaveLength(0);
     expect(response.result.contentStatus).toBe("ok");
     expect(response.result.markdown).toContain("offloaded");
+  });
+
+  it("sends a large read to the worker even without a body offer", async () => {
+    // The first attempt of a large read must not be decoded on this thread just
+    // to discover it does not fit one frame.
+    const { runtime, seen } = runtimeWith(
+      (input) => projectStoredContent(input),
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      LARGE_ENVELOPE,
+    );
+    const response = await handleRpcRequest(GET, runtime, createReadWriteNoDeleteServicePolicy());
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.envelope).toEqual(LARGE_ENVELOPE);
   });
 
   it("answers unavailable when the worker cannot answer", async () => {

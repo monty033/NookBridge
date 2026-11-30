@@ -25,6 +25,11 @@ They run in one long-lived `worker_threads` worker, created on first use, one jo
 at a time — the body slot a large read holds admits one anyway, so a pool could
 never run more than one job.
 
+A read goes to the worker from its first attempt when the stored document is at
+or above the routing threshold, or when it offered to take its Markdown as a
+declared body (which is what the retry after `oversize` does). Small reads stay on
+the main thread: the handover costs more than projecting them there.
+
 The main thread keeps everything that is a decision: the lock check, the content
 refusal, the response preflight and the write path. The worker receives the
 *derived* placeholder key (32 bytes, its own buffer) in `workerData`, never the

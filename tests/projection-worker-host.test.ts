@@ -1,4 +1,4 @@
-import { setTimeout as setTimer } from "node:timers";
+import { setImmediate, setTimeout as setTimer } from "node:timers";
 
 import { describe, expect, it } from "vitest";
 
@@ -37,8 +37,20 @@ class FakeWorker implements ProjectionWorkerLike {
   private failure: ((error: unknown) => void) | undefined;
   private ended: ((code: number) => void) | undefined;
 
+  private broken = false;
+
+  breakPostMessage(): void {
+    this.broken = true;
+  }
+
   postMessage(message: unknown): void {
+    if (this.broken) throw new Error("channel closed");
     this.sent.push(message as { id: number; input: unknown });
+  }
+
+  /** Delivers a raw message, for the cases a real worker should never send. */
+  onMessageForTest(message: unknown): void {
+    this.message?.(message);
   }
 
   onMessage(listener: (message: unknown) => void): void {
@@ -190,12 +202,13 @@ describe("the projection worker host", () => {
   });
 
   it("stops posting to a worker that exited while idle", async () => {
-    const { host, built } = harness();
+    const { host, built, audits } = harness();
     const first = host.project(INPUT);
     built[0]?.reply(ANSWER);
     await first;
 
     built[0]?.exit(0);
+    expect(audits.map((event) => event.reason)).toEqual(["crash"]);
     const second = host.project(INPUT);
     expect(built).toHaveLength(2);
     built[1]?.reply(ANSWER);
@@ -275,18 +288,61 @@ describe("the projection worker host", () => {
   });
 
   it("ignores a reply that arrives after its job was killed", async () => {
-    const { host, built } = harness({ jobTimeoutMs: 10 });
+    // A killed worker's answer can still be in the pipe. Delivering it must not
+    // answer the job that replaced it.
+    const { host, built, audits } = harness({ jobTimeoutMs: 10 });
     const first = host.project(INPUT);
     await expect(first).resolves.toBeUndefined();
     const stale = built[0];
     const staleId = stale?.sent[0]?.id ?? -1;
-    stale?.exit(1);
 
     const second = host.project(INPUT);
     expect(built).toHaveLength(2);
-    built[1]?.reply(ANSWER);
+    const replacement = built[1];
+    stale?.reply(ANSWER);
+    expect(audits.map((event) => event.reason)).toEqual(["timeout"]);
+
+    replacement?.reply(ANSWER);
     await expect(second).resolves.toEqual(ANSWER);
     expect(staleId).toBeGreaterThan(0);
+  });
+
+  it("ignores a reply that is not an object", async () => {
+    const { host, built } = harness();
+    const settling = host.project(INPUT);
+    built[0]?.onMessageForTest("not a reply");
+    built[0]?.onMessageForTest(null);
+    built[0]?.reply(ANSWER);
+    await expect(settling).resolves.toEqual(ANSWER);
+  });
+
+  it("ignores a late error from a worker it already buried", async () => {
+    const { host, built, audits } = harness();
+    const first = host.project(INPUT);
+    const dying = built[0];
+    dying?.die(new Error("boom"));
+    await expect(first).resolves.toBeUndefined();
+    const second = host.project(INPUT);
+    dying?.die(new Error("second bloom"));
+    expect(audits.map((event) => event.reason)).toEqual(["crash"]);
+    built[1]?.reply(ANSWER);
+    await expect(second).resolves.toEqual(ANSWER);
+  });
+
+  it("settles the job when posting to the worker throws", async () => {
+    // The worker dies between creation and the post; the read must not hang.
+    const audits: ProjectionWorkerAuditEvent[] = [];
+    const host = createProjectionWorkerHost({
+      keyBytes: new Uint8Array(32),
+      createWorker: () => {
+        const worker = new FakeWorker();
+        worker.breakPostMessage();
+        return worker;
+      },
+      audit: (event) => audits.push(event),
+    });
+    await expect(host.project(INPUT)).resolves.toBeUndefined();
+    expect(audits.map((event) => event.reason)).toEqual(["crash"]);
   });
 
   it("settles queued jobs and waits for the running one on shutdown", async () => {
@@ -299,6 +355,8 @@ describe("the projection worker host", () => {
       closed = true;
     });
     await expect(queued).resolves.toBeUndefined();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(closed).toBe(false);
 
     built[0]?.reply(ANSWER);
     await expect(running).resolves.toEqual(ANSWER);
@@ -333,15 +391,35 @@ describe("the projection worker host", () => {
   });
 
   it("refuses a key that is not 32 bytes instead of minting one", async () => {
+    const audits: ProjectionWorkerAuditEvent[] = [];
+    let started = 0;
     const host = createProjectionWorkerHost({
       keyBytes: new Uint8Array(31),
-      createWorker: () => new FakeWorker(),
+      createWorker: () => {
+        started += 1;
+        return new FakeWorker();
+      },
+      audit: (event) => audits.push(event),
     });
     const answer = await Promise.race([
       host.project(INPUT),
       new Promise((resolve) => setTimer(() => resolve("still pending"), 100)),
     ]);
     expect(answer).toBeUndefined();
+    expect(started).toBe(0);
+    expect(audits.map((event) => event.reason)).toEqual(["crash"]);
+  });
+
+  it("opens the breaker when timing out repeatedly", async () => {
+    const { host, built, audits } = harness({ jobTimeoutMs: 5, maxDeaths: 2 });
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(host.project(INPUT)).resolves.toBeUndefined();
+    }
+    expect(audits.map((event) => event.reason)).toEqual(["timeout", "timeout"]);
+
+    const refused = host.project(INPUT);
+    await expect(refused).resolves.toBeUndefined();
+    expect(built).toHaveLength(2);
   });
 
   it("survives an audit sink that throws", async () => {
