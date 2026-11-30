@@ -88,7 +88,12 @@ import {
   type ExactNotePathInput,
   type ExactNotePathResolution,
 } from "./exact-note-path-resolver.js";
-import { classifyNoteContentProjection } from "./note-content-projection.js";
+import { finishNoteProjection, prepareNoteProjection } from "./note-content-projection.js";
+import {
+  projectStoredContent,
+  type ProjectStoredContentInput,
+  type StoredContentProjection,
+} from "./stored-content-projection.js";
 import {
   authorizeServiceMethod,
   createReadOnlyServicePolicy,
@@ -176,6 +181,17 @@ export interface RpcHandlerRuntimeLike {
    */
   readonly readOnly?: Readonly<{
     readonly readNoteSnapshot?: (id: string) => Promise<unknown>;
+  }>;
+  /**
+   * Runs the stored-content projection off this thread. Present only when the
+   * daemon started a projection worker; absent means "project here", which is
+   * what every embedding test runtime does.
+   */
+  readonly projectionWorker?: Readonly<{
+    project(
+      input: ProjectStoredContentInput,
+      timeoutMs: number,
+    ): Promise<StoredContentProjection | undefined>;
   }>;
   /** Refresh resolver backed by the daemon's full notebook hierarchy projection. */
   readonly resolveNotebookPath?: (notebookId: string) => Promise<string | undefined>;
@@ -2173,7 +2189,8 @@ async function runNotesGet(
       }
     }
     note = snapshotNote;
-    read = readBoundedNoteContent(
+    read = await readBoundedNoteContent(
+      runtime,
       readOwnDataField(record, "contentRefusal"),
       readOwnDataField(record, "content"),
       noteId,
@@ -2247,22 +2264,52 @@ type BoundedNoteRead = {
  * half of it is `stored-content-projection.ts`, which is the part that can run
  * off this thread.
  */
-function readBoundedNoteContent(
+/**
+ * How long a worker job may take. It is the default request deadline less a
+ * margin for framing and the reply, because a job that outlives the request it
+ * belongs to has already cost the caller its answer.
+ */
+const PROJECTION_WORKER_TIMEOUT_MS = 8_000;
+
+async function readBoundedNoteContent(
+  runtime: RpcHandlerRuntimeLike,
   contentRefusal: unknown,
   envelope: unknown,
   noteId: string,
   note: Record<string, unknown>,
   requestId: string,
   bodyMarkdownBytes?: number,
-): BoundedNoteRead {
-  const classification = classifyNoteContentProjection({
+): Promise<BoundedNoteRead> {
+  const classifyInput = {
     contentRefusal,
     envelope,
     noteId,
     note,
     requestId,
     ...(bodyMarkdownBytes === undefined ? {} : { bodyMarkdownBytes }),
-  });
+  };
+  const prepared = prepareNoteProjection(classifyInput);
+  if (prepared.kind === "locked") return { contentStatus: "locked" };
+  if (prepared.kind === "unavailable") {
+    return { contentStatus: "unavailable", contentReason: "read_failed" };
+  }
+  // A read that offered to take its Markdown as a declared body already holds
+  // the one thing a large projection competes for, so it is the read that can
+  // afford to leave this thread. Everything else projects here, exactly as it
+  // did before the worker existed.
+  const worker = runtime.projectionWorker;
+  let classification;
+  if (worker !== undefined && bodyMarkdownBytes !== undefined) {
+    const projection = await worker.project(prepared.input, PROJECTION_WORKER_TIMEOUT_MS);
+    if (projection === undefined) {
+      // The worker timed out, died, or the breaker is open. The read is
+      // unavailable; it is not an error the caller can retry into a fault.
+      return { contentStatus: "unavailable", contentReason: "read_failed" };
+    }
+    classification = finishNoteProjection(classifyInput, projection);
+  } else {
+    classification = finishNoteProjection(classifyInput, projectStoredContent(prepared.input));
+  }
   if (classification.outcome === "locked") return { contentStatus: "locked" };
   if (classification.outcome === "oversize") return { contentStatus: "oversize" };
   if (classification.outcome === "unavailable") {

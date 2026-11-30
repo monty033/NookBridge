@@ -36,6 +36,7 @@ import type {
 } from "../core/note-document.js";
 import type { NativeFailureReason } from "../core/note-document-native.js";
 import { canCarryMarkdownAsBody, projectStoredContent } from "./stored-content-projection.js";
+import type { ProjectStoredContentInput, StoredContentProjection } from "./stored-content-projection.js";
 import { fitsResponsePreflight } from "./rpc-protocol.js";
 import { PROJECTION_MARKDOWN_BYTES } from "../core/size-limits.js";
 
@@ -172,31 +173,49 @@ export function fitsSingleFrameNoteProjection(
   return fitsResponsePreflight(charged);
 }
 
-export function classifyNoteContentProjection(
-  input: ClassifyNoteContentInput,
-): NoteProjectionClassification {
-  const nothing = { preservedBlocks: 0, preservedTaskLists: 0 } as const;
-  // Steps 1-2: policy, answered before the expensive part runs. A locked note
-  // never reaches the projection, and neither does one the snapshot refused.
+/**
+ * Steps 1-2, and the arguments for steps 3-6.
+ *
+ * Split out so that the expensive half can run somewhere other than this thread
+ * without moving any policy with it: a locked note, and one the snapshot refused,
+ * are answered here and never reach the projection.
+ */
+export type PreparedNoteProjection =
+  | { readonly kind: "locked" }
+  | { readonly kind: "unavailable" }
+  | { readonly kind: "project"; readonly input: ProjectStoredContentInput };
+
+export function prepareNoteProjection(input: ClassifyNoteContentInput): PreparedNoteProjection {
   if (readOwnBooleanField(input.note, "locked") === true || input.contentRefusal === "locked") {
-    return { outcome: "locked", ...nothing };
+    return { kind: "locked" };
   }
   if (input.contentRefusal !== undefined || input.envelope === undefined) {
-    return { outcome: "unavailable", ...nothing };
+    return { kind: "unavailable" };
   }
   const revision = readOwnStringField(input.note, "revision") ?? `rev_${"0".repeat(32)}`;
-  // Steps 3-6 leave the main thread's decision order here: decode, preserved
-  // count, strict Markdown or the read-only fallback, the refusal reasons, and
-  // the Markdown byte bound. Everything it needs is an argument, so the same
-  // function can run in a worker and hand back a value that survives a
-  // structuredClone.
-  const projection = projectStoredContent({
-    envelope: input.envelope,
-    binding: { noteId: input.noteId, revision },
-    ...(input.bodyMarkdownBytes === undefined
-      ? {}
-      : { bodyMarkdownBytes: input.bodyMarkdownBytes }),
-  });
+  return {
+    kind: "project",
+    input: {
+      envelope: input.envelope,
+      binding: { noteId: input.noteId, revision },
+      ...(input.bodyMarkdownBytes === undefined
+        ? {}
+        : { bodyMarkdownBytes: input.bodyMarkdownBytes }),
+    },
+  };
+}
+
+/**
+ * Step 7's response half, over a projection produced anywhere: the header's own
+ * fields are charged alongside the Markdown, so this stays where the request is
+ * known. The predicate that decided which bound applied travelled with the
+ * projection, so it is not run a second time over the whole Markdown here.
+ */
+export function finishNoteProjection(
+  input: ClassifyNoteContentInput,
+  projection: StoredContentProjection,
+): NoteProjectionClassification {
+  const nothing = { preservedBlocks: 0, preservedTaskLists: 0 } as const;
   const result = {
     outcome: projection.outcome,
     ...(projection.reason === undefined ? {} : { reason: projection.reason }),
@@ -209,10 +228,6 @@ export function classifyNoteContentProjection(
     preservedBlocks: projection.preservedBlocks,
     preservedTaskLists: projection.preservedTaskLists,
   } as const;
-  // Step 7's response half: the header's own fields are charged alongside the
-  // Markdown, so it stays where the request is known. The predicate that decided
-  // which bound applied travelled with the projection, so it is not run a second
-  // time over the whole Markdown here.
   if (projection.markdown === undefined) return result;
   const markdown = projection.markdown;
   try {
@@ -237,4 +252,19 @@ export function classifyNoteContentProjection(
     };
   }
   return { ...result, markdown, markdownBytes: projection.markdownBytes ?? 0 };
+}
+
+/**
+ * The whole order in one call, for the callers that own the thread it runs on.
+ * `notes.get` uses the three steps separately so the projection can be handed to
+ * a worker; the census, which decodes in bulk on its own thread, uses this.
+ */
+export function classifyNoteContentProjection(
+  input: ClassifyNoteContentInput,
+): NoteProjectionClassification {
+  const nothing = { preservedBlocks: 0, preservedTaskLists: 0 } as const;
+  const prepared = prepareNoteProjection(input);
+  if (prepared.kind === "locked") return { outcome: "locked", ...nothing };
+  if (prepared.kind === "unavailable") return { outcome: "unavailable", ...nothing };
+  return finishNoteProjection(input, projectStoredContent(prepared.input));
 }

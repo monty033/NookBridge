@@ -46,6 +46,11 @@ import {
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "./service/service-abuse-bounds.js";
 import { resolveGroupId } from "./service/socket-group-resolver.js";
 import { createLogger } from "./logging/logger.js";
+import { createProjectionWorkerHost } from "./service/projection-worker.js";
+import type {
+  ProjectStoredContentInput,
+  StoredContentProjection,
+} from "./service/stored-content-projection.js";
 import type { RpcMethod } from "./service/rpc-protocol.js";
 import { asRevisionToken } from "./core/notesnook-write-contract.js";
 import { NotesnookReadOnlyProjectionError } from "./core/notesnook-readonly-projection.js";
@@ -681,7 +686,22 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   }
 
   if (runtimeCleanup === undefined) throw startupError("runtime", "nookd runtime startup failed");
-  const cleanup = onceAsync(runtimeCleanup);
+
+  // One long-lived worker for the stored-content projection. It is created here
+  // rather than at the first large read so the derived key handover happens
+  // while startup can still fail loudly; the worker itself starts lazily on its
+  // first job. Its death is categorical: the reason, never a message.
+  const projectionWorkerLogger = createLogger({ bindings: { component: "nookd" } });
+  const projectionWorker = createProjectionWorkerHost({
+    audit: (event) => projectionWorkerLogger.info("projection worker exited", { ...event }),
+  });
+  const cleanup = onceAsync(async () => {
+    try {
+      await projectionWorker.shutdown();
+    } finally {
+      await runtimeCleanup();
+    }
+  });
 
   // One visibility filter decides every discovery title: ordinary MCP
   // notes.search / notes.list_notebooks and operator browse / search.  Notebook
@@ -731,6 +751,12 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
           }),
         }),
     listNotebooksForSettings,
+    projectionWorker: freeze({
+      project: (
+        input: ProjectStoredContentInput,
+        timeoutMs: number,
+      ): Promise<StoredContentProjection | undefined> => projectionWorker.project(input, timeoutMs),
+    }),
     cleanup,
   });
 
