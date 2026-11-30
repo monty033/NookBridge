@@ -52,14 +52,18 @@ export interface ProjectionWorkerHostOptions {
   /** Overrides the entry point. Defaults to the built sibling of this module. */
   readonly entryUrl?: URL;
   /** Injected by tests; the default starts a real `worker_threads` Worker. */
-  readonly createWorker?: (entryUrl: URL, keyBytes: Uint8Array) => ProjectionWorkerLike;
+  readonly createWorker?: (
+    entryUrl: URL,
+    keyBytes: Uint8Array,
+    options: { resourceLimits?: ProjectionWorkerHostOptions["resourceLimits"] },
+  ) => ProjectionWorkerLike;
   readonly audit?: (event: ProjectionWorkerAuditEvent) => void;
   readonly now?: () => number;
   /**
-   * How long one job may take. The caller derives it from the request deadline
-   * less a margin so a projection cannot consume a request's whole budget — but
-   * the clock starts when the job is queued, which is after the snapshot read,
-   * so it bounds the projection rather than the request.
+   * How long one job may take, measured from its dispatch. The caller derives it
+   * from the request deadline less a margin, so it keeps one projection from
+   * consuming a request's whole budget; it bounds the projection, not the
+   * request, and time spent waiting in the queue is not charged to it.
    */
   readonly jobTimeoutMs?: number;
   /**
@@ -67,11 +71,11 @@ export interface ProjectionWorkerHostOptions {
    * sizes them; without them the only heap bound is V8's default and a `heap`
    * death is reported at that ceiling rather than at one this service chose.
    */
-  readonly resourceLimits?: ConstructorParameters<typeof Worker>[1] extends {
-    readonly resourceLimits?: infer L;
-  }
-    ? L
-    : never;
+  readonly resourceLimits?: {
+    readonly maxOldGenerationSizeMb?: number;
+    readonly maxYoungGenerationSizeMb?: number;
+    readonly stackSizeMb?: number;
+  };
   /** Deaths inside the window that open the breaker. */
   readonly maxDeaths?: number;
   readonly deathWindowMs?: number;
@@ -241,7 +245,9 @@ export function createProjectionWorkerHost(
     // The copy happens here, before the worker exists, so a key that does not
     // fit fails as a start failure rather than as a worker minting tokens the
     // main thread will reject.
-    const started = createWorker(entryUrl, ownKeyBytes(keyBytes));
+    const started = createWorker(entryUrl, ownKeyBytes(keyBytes), {
+      ...(options.resourceLimits === undefined ? {} : { resourceLimits: options.resourceLimits }),
+    });
     // Every listener below checks that its worker is still the current one. A
     // dead worker's `exit` arrives after `error` and its replacement may already
     // be running; without the check that late event would end a healthy job and

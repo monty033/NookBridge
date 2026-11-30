@@ -41,13 +41,16 @@ database key.
 A worker that times out, runs out of memory or crashes does not take the daemon
 with it. A read that offered a body — the retry of a read that did not fit one
 frame — answers `unavailable`, the same categorical answer an unreadable note
-already got. A read that made no offer falls back to projecting inline, so a caller
-that did not negotiate never sees a different answer because the daemon grew a
-worker. The
-death is recorded with a closed reason (`timeout`, `heap`, `crash`), never with a
-message or a row, and the worker is replaced. After three deaths inside a minute
-the worker path answers `unavailable` for thirty seconds while reads that do not
-use it are unaffected.
+already got. A read that made no offer falls back to projecting inline, so a
+caller that did not negotiate never sees a different answer because the daemon
+grew a worker. The death is recorded with a closed reason (`timeout`, `heap`,
+`crash`), never with a message or a row, and the worker is replaced. After three
+deaths inside a minute the worker path answers `unavailable` for thirty seconds
+while reads that do not use it are unaffected.
+
+One job runs at a time and each job's deadline starts when it is dispatched, so a
+job that waits behind earlier ones keeps its whole budget. The queue is bounded by
+the service's own connection and operation caps rather than by this host.
 
 The bounds the worker runs at are still staging values; issue #337 replaces them
 with Notesnook's own limits.

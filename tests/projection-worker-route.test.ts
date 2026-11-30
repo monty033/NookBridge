@@ -155,6 +155,20 @@ describe("the read path's worker route", () => {
     expect(response.result.contentReason).toBe("read_failed");
   });
 
+  it("falls back when the worker throws on a read that made no offer", async () => {
+    const { runtime } = runtimeWith(
+      () => {
+        throw new Error("worker exploded");
+      },
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      LARGE_ENVELOPE,
+    );
+    const response = await handleRpcRequest(GET, runtime, createReadWriteNoDeleteServicePolicy());
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("ok");
+    expect(response.result.markdown).toContain("zzz");
+  });
+
   it("answers unavailable when the worker throws", async () => {
     const { runtime } = runtimeWith(
       () => {

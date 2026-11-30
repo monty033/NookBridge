@@ -321,13 +321,18 @@ describe("the projection worker host", () => {
     built[0]?.reply(ANSWER);
     await expect(first).resolves.toEqual(ANSWER);
     // The second job is dispatched with a deadline of its own, not the one it
-    // would have had at queue time — which passed long ago.
+    // would have had at queue time.
     expect(built[0]?.sent).toHaveLength(2);
 
-    clock = 60_900;
+    // Real time now passes. Under the old formula the second job's deadline was
+    // already 59 s in the past, so its timer was clamped to 1 ms and would fire
+    // as a timeout death inside this wait.
+    await new Promise((resolve) => setTimer(resolve, 40));
+    expect(audits).toEqual([]);
+    expect(built[0]?.terminations).toBe(0);
+
     built[0]?.reply(ANSWER);
     await expect(second).resolves.toEqual(ANSWER);
-    expect(audits).toEqual([]);
   });
 
   it("ignores a reply that arrives after its job was killed", async () => {
@@ -371,6 +376,23 @@ describe("the projection worker host", () => {
     expect(audits.map((event) => event.reason)).toEqual(["crash"]);
     built[1]?.reply(ANSWER);
     await expect(second).resolves.toEqual(ANSWER);
+  });
+
+  it("hands the V8 limits it was given to the worker it starts", () => {
+    // The measured caps must reach the thread, or a heap death happens at V8's
+    // default and #337's memory envelope is a comment.
+    const limits = { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 32, stackSizeMb: 4 };
+    let seen: unknown;
+    const host = createProjectionWorkerHost({
+      keyBytes: new Uint8Array(32),
+      resourceLimits: limits,
+      createWorker: (_entry, keyBytes, options) => {
+        seen = { keyBytes: keyBytes.length, options };
+        return new FakeWorker();
+      },
+    });
+    void host.project(INPUT);
+    expect(seen).toEqual({ keyBytes: 32, options: { resourceLimits: limits } });
   });
 
   it("settles the job when posting to the worker throws", async () => {

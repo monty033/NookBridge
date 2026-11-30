@@ -2314,7 +2314,13 @@ async function readBoundedNoteContent(
   // without it, a large read would be decoded on this thread to discover it does
   // not fit, and only then be retried in the worker, which would leave the main
   // thread blocked exactly as before.
-  const worker = runtime.projectionWorker;
+  let worker;
+  try {
+    worker = runtime.projectionWorker;
+  } catch {
+    // A host that cannot even be read is no host: the read takes the inline path.
+    worker = undefined;
+  }
   const largeDocument = storedDocumentChars(envelope) >= PROJECTION_WORKER_ROUTING_CHARS;
   let classification;
   if (worker !== undefined && (bodyMarkdownBytes !== undefined || largeDocument)) {

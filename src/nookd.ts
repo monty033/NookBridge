@@ -698,8 +698,9 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   const projectionWorkerLogger = createLogger({ bindings: { component: "nookd" } });
   const projectionWorker = createProjectionWorkerHost({
     audit: (event) => projectionWorkerLogger.info("projection worker exited", { ...event }),
-    // A job may not outlive the request it answers; the margin covers framing
-    // and the reply that has to travel back after the projection finishes.
+    // This bounds one projection, not the request: the margin covers framing and
+    // the reply that travels back after it. A job can also wait in the queue
+    // behind earlier jobs, and that wait is not charged to its own clock.
     jobTimeoutMs: Math.max(
       1_000,
       DEFAULT_SERVICE_ABUSE_BOUNDS.requestTimeoutMs - PROJECTION_WORKER_DEADLINE_MARGIN_MS,
