@@ -22,8 +22,11 @@ MCP client → nook-mcp → Unix socket → nookd → @notesnook/core → Notesn
 Decoding a stored document and serializing it to Markdown are the two parts of a
 note read that spend the event loop, and they need nothing but their arguments.
 They run in one long-lived `worker_threads` worker, created on first use, one job
-at a time — the body slot a large read holds admits one anyway, so a pool could
-never run more than one job.
+at a time. Concurrency is one because the work is the daemon's heaviest and the
+point is to keep the main thread free, not to add throughput; the surface that
+feeds it is bounded by the service's own request budget, so a second worker would
+compete for the same CPU and the same file descriptors without answering more
+reads.
 
 A read goes to the worker from its first attempt when the stored document is at
 or above the routing threshold, or when it offered to take its Markdown as a
@@ -36,7 +39,11 @@ refusal, the response preflight and the write path. The worker receives the
 database key.
 
 A worker that times out, runs out of memory or crashes does not take the daemon
-with it. The job resolves to nothing and the read answers `unavailable`; the
+with it. A read that offered a body — the retry of a read that did not fit one
+frame — answers `unavailable`, the same categorical answer an unreadable note
+already got. A read that made no offer falls back to projecting inline, so a caller
+that did not negotiate never sees a different answer because the daemon grew a
+worker. The
 death is recorded with a closed reason (`timeout`, `heap`, `crash`), never with a
 message or a row, and the worker is replaced. After three deaths inside a minute
 the worker path answers `unavailable` for thirty seconds while reads that do not

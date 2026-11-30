@@ -61,10 +61,6 @@ beforeAll(() => {
 }, 320_000);
 
 describe("the projection worker entry", () => {
-  it("builds the file the default entry URL names", () => {
-    expect(existsSync(ENTRY)).toBe(true);
-  });
-
   it("produces byte-identical answers to the main thread, through the default entry", async () => {
     // Imported from the build, and with no entryUrl: this is the resolution the
     // daemon actually uses. A build that stopped emitting the entry, or that
@@ -107,8 +103,8 @@ describe("the projection worker entry", () => {
           binding: BINDING,
         }),
       ).resolves.toBeUndefined();
-      // A killed job does not poison the host: the next job runs on a fresh
-      // worker and answers normally.
+      // A starved host is not left broken: another host answers normally, and
+      // the host tests cover the fresh-worker-after-timeout path.
       const answer = await healthy.project({
         envelope: { type: "tiptap", data: '<div data-type="document"><p>after</p></div>' },
         binding: BINDING,

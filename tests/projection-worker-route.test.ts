@@ -12,7 +12,18 @@ import {
 const NOTE_ID = "note-1";
 const REVISION = `rev_${"0".repeat(32)}`;
 const ENVELOPE = { type: "tiptap", data: '<div data-type="document"><p>offloaded</p></div>' };
-/** Large enough to cross the routing threshold without needing a body offer. */
+/** Just under the routing threshold: stays on the main thread. */
+const BELOW_THRESHOLD_ENVELOPE = {
+  type: "tiptap",
+  data: `<div data-type="document"><p>${"b".repeat(32_700)}</p></div>`,
+};
+/** Just at the routing threshold: crosses it without needing a body offer. */
+const AT_THRESHOLD_ENVELOPE = {
+  type: "tiptap",
+  // Exactly the routing threshold: the boundary is `>=`, not `>`.
+  data: `<div data-type="document"><p>${"z".repeat(32_768 - 39)}</p></div>`,
+};
+/** Comfortably above it. */
 const LARGE_ENVELOPE = {
   type: "tiptap",
   data: `<div data-type="document"><p>${"z".repeat(40_000)}</p></div>`,
@@ -88,6 +99,75 @@ describe("the read path's worker route", () => {
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(seen).toHaveLength(1);
     expect(seen[0]?.envelope).toEqual(LARGE_ENVELOPE);
+    expect(response.result.contentStatus).toBe("ok");
+    expect(response.result.markdown).toContain("zzz");
+  });
+
+  it("routes at the threshold, not just above it", async () => {
+    // Pins the boundary: `>` instead of `>=` would leave the AT case inline.
+    const below = runtimeWith(
+      (input) => projectStoredContent(input),
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      BELOW_THRESHOLD_ENVELOPE,
+    );
+    await handleRpcRequest(GET, below.runtime, createReadWriteNoDeleteServicePolicy());
+    expect(below.seen).toHaveLength(0);
+
+    const at = runtimeWith(
+      (input) => projectStoredContent(input),
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      AT_THRESHOLD_ENVELOPE,
+    );
+    const response = await handleRpcRequest(GET, at.runtime, createReadWriteNoDeleteServicePolicy());
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(at.seen).toHaveLength(1);
+    expect(response.result.contentStatus).toBe("ok");
+  });
+
+  it("falls back to the inline path when a read that made no offer loses the worker", async () => {
+    // A caller that did not negotiate must not see a different answer because
+    // the daemon grew a worker.
+    const { runtime, seen } = runtimeWith(
+      () => undefined,
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      LARGE_ENVELOPE,
+    );
+    const response = await handleRpcRequest(GET, runtime, createReadWriteNoDeleteServicePolicy());
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(seen).toHaveLength(1);
+    expect(response.result.contentStatus).toBe("ok");
+    expect(response.result.markdown).toContain("zzz");
+  });
+
+  it("does not fall back for a read that offered a body", async () => {
+    // The accept path is the retry of a read that already did not fit a frame;
+    // it has no second inline path, so a lost worker is a categorical miss.
+    const { runtime } = runtimeWith(
+      () => undefined,
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      LARGE_ENVELOPE,
+    );
+    const response = await handleRpcRequest(GET, runtime, createReadWriteNoDeleteServicePolicy(), {
+      markdownBodyBytes: 200_000,
+    });
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("unavailable");
+    expect(response.result.contentReason).toBe("read_failed");
+  });
+
+  it("answers unavailable when the worker throws", async () => {
+    const { runtime } = runtimeWith(
+      () => {
+        throw new Error("worker exploded");
+      },
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      LARGE_ENVELOPE,
+    );
+    const response = await handleRpcRequest(GET, runtime, createReadWriteNoDeleteServicePolicy(), {
+      markdownBodyBytes: 200_000,
+    });
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("unavailable");
   });
 
   it("answers unavailable when the worker cannot answer", async () => {

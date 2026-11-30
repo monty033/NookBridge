@@ -63,7 +63,11 @@ import {
   type RpcSuccessEnvelope,
   RPC_ERROR_MESSAGES,
 } from "./rpc-protocol.js";
-import { REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES } from "../core/size-limits.js";
+import {
+  PROJECTION_WORKER_ROUTING_CHARS,
+  REQUEST_BODY_BYTES,
+  RESPONSE_BODY_BYTES,
+} from "../core/size-limits.js";
 import type {
   CreateNoteCommand,
   AppendNoteCommand,
@@ -2281,14 +2285,6 @@ type BoundedNoteRead = {
  * half of it is `stored-content-projection.ts`, which is the part that can run
  * off this thread.
  */
-/**
- * The stored-document size at or above which a read is projected off this thread
- * even without a body offer. It is a staging value: #337's measurement pass sets
- * the real threshold from the main-thread event-loop budget, and a document that
- * falls under it is projected inline exactly as it is today.
- */
-const PROJECTION_WORKER_ROW_CHARS = 32_768;
-
 async function readBoundedNoteContent(
   runtime: RpcHandlerRuntimeLike,
   contentRefusal: unknown,
@@ -2319,25 +2315,31 @@ async function readBoundedNoteContent(
   // not fit, and only then be retried in the worker, which would leave the main
   // thread blocked exactly as before.
   const worker = runtime.projectionWorker;
-  const largeDocument = storedDocumentChars(envelope) >= PROJECTION_WORKER_ROW_CHARS;
-  const offLoad = worker !== undefined && (bodyMarkdownBytes !== undefined || largeDocument);
+  const largeDocument = storedDocumentChars(envelope) >= PROJECTION_WORKER_ROUTING_CHARS;
   let classification;
-  if (worker !== undefined && offLoad) {
+  if (worker !== undefined && (bodyMarkdownBytes !== undefined || largeDocument)) {
     let projection;
     try {
       projection = await worker.project(prepared.input);
     } catch {
       // The host promises not to reject, but a replacement host could. A worker
-      // that throws is the same categorical miss as one that dies: the read has
-      // no answer, and it is not a request fault.
+      // that throws is the same categorical miss as one that dies.
       projection = undefined;
     }
-    if (projection === undefined) {
-      // The worker timed out, died, or the breaker is open. The read is
-      // unavailable; it is not an error the caller can retry into a fault.
+    if (projection !== undefined) {
+      classification = finishNoteProjection(classifyInput, projection);
+    } else if (bodyMarkdownBytes !== undefined) {
+      // A read that offered a body is the retry of a read that already did not
+      // fit one frame. It has no cheap second path, and the worker has no
+      // answer: the read is unavailable, not a request fault.
       return { contentStatus: "unavailable", contentReason: "read_failed" };
+    } else {
+      // A caller that did not negotiate must not see a different answer because
+      // this daemon grew a worker. The worker is a way to keep the event loop
+      // free, not a new way for a read to fail: on any miss the read takes the
+      // path it had before the worker existed.
+      classification = finishNoteProjection(classifyInput, projectStoredContent(prepared.input));
     }
-    classification = finishNoteProjection(classifyInput, projection);
   } else {
     classification = finishNoteProjection(classifyInput, projectStoredContent(prepared.input));
   }

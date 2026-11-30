@@ -314,6 +314,19 @@ export const RESPONSE_BODY_BYTES = 2 * STORED_CONTENT_READ_BYTES;
 export const LARGE_BODY_SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES);
 
 /**
+ * Stored-document size at or above which a note read is projected in the
+ * projection worker even when the caller made no body offer.
+ *
+ * Counted in UTF-16 code units of the stored `data` field. That is an upper
+ * bound on what the decoder is handed and needs no parsing, so the routing
+ * decision stays cheap. It is a staging value: it exists so a large read does
+ * not hold the event loop while it is decoded, and issue #337's measurement pass
+ * replaces it with a value derived from the measured main-thread budget. Reads
+ * below it are projected inline, exactly as they were before the worker existed.
+ */
+export const PROJECTION_WORKER_ROUTING_CHARS = 32_768;
+
+/**
  * Absolute deadline for receiving a declared raw body, in milliseconds.
  *
  * This is not an idle-between-chunks timeout: a peer cannot extend a body
@@ -492,6 +505,7 @@ export const SIZE_LIMITS = Object.freeze({
   ADMISSION_ROW_BYTES,
   COMPOSITION_RELAY_BYTES,
   LARGE_BODY_SLOT_BYTES,
+  PROJECTION_WORKER_ROUTING_CHARS,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   BODY_RECEIVE_TIMEOUT_MS,

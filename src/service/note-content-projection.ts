@@ -255,9 +255,10 @@ export function finishNoteProjection(
 }
 
 /**
- * The whole order in one call, for the callers that own the thread it runs on.
+ * The whole order in one call, for a caller that projects where it stands.
  * `notes.get` uses the three steps separately so the projection can be handed to
- * a worker; the census, which decodes in bulk on its own thread, uses this.
+ * a worker; the edit census projects each note inline, in the same process and on
+ * the same thread it always has, and uses this.
  */
 export function classifyNoteContentProjection(
   input: ClassifyNoteContentInput,

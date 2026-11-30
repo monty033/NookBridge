@@ -3,10 +3,11 @@
  * at a time, and the supervision that keeps a bad job from taking the daemon
  * with it.
  *
- * Concurrency is one because the thing being projected holds the same single
- * resource every large read holds — the body slot — so a pool could never run
- * more than one job. The worker is created on first use and lives until
- * shutdown, unless it dies.
+ * Concurrency is one because this is the daemon's heaviest work and the point is
+ * to keep the main thread free rather than to add throughput: the surface that
+ * feeds it is already bounded by the service's request budget, so a pool would
+ * compete for the same CPU and answer no more reads. The worker is created on
+ * first use and lives until shutdown, unless it dies.
  *
  * Nothing here reads the note, the request or the settings: a job is the
  * projection input. Policy stays with the caller, which is also why nothing here
@@ -137,7 +138,8 @@ function startRealWorker(
 interface ParkedJob {
   readonly id: number;
   readonly input: ProjectStoredContentInput;
-  readonly deadline: number;
+  /** Set when the job is dispatched: waiting in the queue must not spend it. */
+  deadline: number;
   settle(projection: StoredContentProjection | undefined): void;
 }
 
@@ -266,12 +268,6 @@ export function createProjectionWorkerHost(
     if (closed || inFlight !== undefined) return;
     const job = queue.shift();
     if (job === undefined) return;
-    if (now() >= job.deadline) {
-      // Waited too long behind another job; its request deadline has passed.
-      job.settle(undefined);
-      dispatch();
-      return;
-    }
     if (now() < unavailableUntil) {
       job.settle(undefined);
       dispatch();
@@ -280,6 +276,10 @@ export function createProjectionWorkerHost(
     // In flight before the worker starts: a start failure settles this job
     // through noteDeath instead of leaving a promise nobody can resolve, which
     // would hold the body slot until the daemon restarted.
+    // The clock starts here. A job that waited behind another one did not spend
+    // its budget waiting, and a queue must not turn into a death that punishes
+    // the worker the queued jobs are about to use.
+    job.deadline = now() + jobTimeoutMs;
     inFlight = job;
     jobDone = new Promise<void>((resolve) => {
       releaseJobDone = resolve;
@@ -311,7 +311,7 @@ export function createProjectionWorkerHost(
     if (closed) return Promise.resolve(undefined);
     if (now() < unavailableUntil) return Promise.resolve(undefined);
     return new Promise((resolve) => {
-      queue.push({ id: nextId++, input, deadline: now() + jobTimeoutMs, settle: resolve });
+      queue.push({ id: nextId++, input, deadline: 0, settle: resolve });
       dispatch();
     });
   };

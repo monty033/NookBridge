@@ -201,6 +201,41 @@ describe("the projection worker host", () => {
     expect(audits.map((event) => event.reason)).toEqual(["crash"]);
   });
 
+  it("counts a bare exit while a job is in flight as a crash", async () => {
+    const { host, built, audits } = harness();
+    const settling = host.project(INPUT);
+    built[0]?.exit(0);
+    await expect(settling).resolves.toBeUndefined();
+    expect(audits.map((event) => event.reason)).toEqual(["crash"]);
+    expect(built[0]?.terminations).toBe(1);
+  });
+
+  it("settles every queued job when the worker cannot be started", async () => {
+    // The queue must drain even when starting never succeeds, or every read
+    // queued behind it holds its slot until the daemon restarts.
+    const audits: ProjectionWorkerAuditEvent[] = [];
+    let refused = 0;
+    const host = createProjectionWorkerHost({
+      keyBytes: new Uint8Array(32),
+      createWorker: () => {
+        refused += 1;
+        throw Object.assign(new Error("init failed"), { code: "ERR_WORKER_INIT_FAILED" });
+      },
+      audit: (event) => audits.push(event),
+    });
+    const answers = await Promise.all([
+      host.project(INPUT),
+      host.project(INPUT),
+      host.project(INPUT),
+      host.project(INPUT),
+      host.project(INPUT),
+    ]);
+    expect(answers).toEqual([undefined, undefined, undefined, undefined, undefined]);
+    // Three attempts open the breaker; the rest are answered without starting.
+    expect(refused).toBe(3);
+    expect(audits.map((event) => event.reason)).toEqual(["crash", "crash", "crash"]);
+  });
+
   it("stops posting to a worker that exited while idle", async () => {
     const { host, built, audits } = harness();
     const first = host.project(INPUT);
@@ -275,16 +310,24 @@ describe("the projection worker host", () => {
     await expect(third).resolves.toEqual(ANSWER);
   });
 
-  it("expires a job that waited past its deadline behind another job", async () => {
+  it("gives a queued job its whole budget when it is finally dispatched", async () => {
+    // Waiting behind another job must not be charged to the job's deadline: a
+    // busy queue would otherwise kill a healthy worker and count a death.
     let clock = 0;
-    const { host, built } = harness({ now: () => clock, jobTimeoutMs: 1_000 });
+    const { host, built, audits } = harness({ now: () => clock, jobTimeoutMs: 1_000 });
     const first = host.project(INPUT);
     const second = host.project(INPUT);
-    clock = 5_000;
+    clock = 60_000;
     built[0]?.reply(ANSWER);
     await expect(first).resolves.toEqual(ANSWER);
-    await expect(second).resolves.toBeUndefined();
-    expect(built[0]?.sent).toHaveLength(1);
+    // The second job is dispatched with a deadline of its own, not the one it
+    // would have had at queue time — which passed long ago.
+    expect(built[0]?.sent).toHaveLength(2);
+
+    clock = 60_900;
+    built[0]?.reply(ANSWER);
+    await expect(second).resolves.toEqual(ANSWER);
+    expect(audits).toEqual([]);
   });
 
   it("ignores a reply that arrives after its job was killed", async () => {
@@ -299,7 +342,8 @@ describe("the projection worker host", () => {
     const second = host.project(INPUT);
     expect(built).toHaveLength(2);
     const replacement = built[1];
-    stale?.reply(ANSWER);
+    // A different answer from the dead worker, so answering with it would show.
+    stale?.reply({ ...ANSWER, markdown: "stale\n" });
     expect(audits.map((event) => event.reason)).toEqual(["timeout"]);
 
     replacement?.reply(ANSWER);
