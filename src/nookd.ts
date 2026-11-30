@@ -46,7 +46,10 @@ import {
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "./service/service-abuse-bounds.js";
 import { resolveGroupId } from "./service/socket-group-resolver.js";
 import { createLogger } from "./logging/logger.js";
-import { createProjectionWorkerHost } from "./service/projection-worker.js";
+import {
+  assertProjectionWorkerEntry,
+  createProjectionWorkerHost,
+} from "./service/projection-worker.js";
 import type {
   ProjectStoredContentInput,
   StoredContentProjection,
@@ -696,6 +699,9 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   // cannot be made fails that job rather than minting a key of its own. Its death
   // is recorded categorically: the reason, never a message.
   const projectionWorkerLogger = createLogger({ bindings: { component: "nookd" } });
+  // Fail here rather than one read at a time: a package that omits the entry
+  // would otherwise fall back inline for every large read with nothing saying why.
+  assertProjectionWorkerEntry();
   const projectionWorker = createProjectionWorkerHost({
     audit: (event) => projectionWorkerLogger.info("projection worker exited", { ...event }),
     // This bounds one projection, not the request: the margin covers framing and

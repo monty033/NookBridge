@@ -16,6 +16,8 @@
 
 import { clearTimeout as clearTimerHandle, setTimeout as setTimer } from "node:timers";
 import { URL } from "node:url";
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { opaquePlaceholderKeyBytes } from "../core/note-document-native.js";
@@ -95,7 +97,7 @@ export interface ProjectionWorkerHost {
   shutdown(): Promise<void>;
 }
 
-const DEFAULT_ENTRY_URL = new URL("./projection-worker-entry.js", import.meta.url);
+const DEFAULT_ENTRY_URL = projectionWorkerEntryUrl();
 const DEFAULT_JOB_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_DEATHS = 3;
 const DEFAULT_DEATH_WINDOW_MS = 60_000;
@@ -119,6 +121,28 @@ function isOutOfMemory(error: unknown): boolean {
 function ownKeyBytes(keyBytes: Uint8Array): Uint8Array {
   if (keyBytes.length !== 32) throw new RangeError("placeholder key must be 32 bytes");
   return Uint8Array.from(keyBytes);
+}
+
+const PROJECTION_WORKER_ENTRY_MISSING = "projection worker entry is missing from the build output";
+
+/**
+ * The entry the daemon will spawn, resolved beside this module: `.js` when this
+ * file is the built output, `.ts` when the suite runs the sources.
+ */
+export function projectionWorkerEntryUrl(moduleUrl: string = import.meta.url): URL {
+  return new URL(`./projection-worker-entry${moduleUrl.endsWith(".ts") ? ".ts" : ".js"}`, moduleUrl);
+}
+
+/**
+ * Proves the entry is where the host will look for it. A package that omits the
+ * file would otherwise fail one read at a time, each falling back inline, with
+ * nothing saying why — so startup refuses instead.
+ */
+export function assertProjectionWorkerEntry(
+  url: URL = projectionWorkerEntryUrl(),
+  exists: (path: string) => boolean = existsSync,
+): void {
+  if (!exists(fileURLToPath(url))) throw new Error(PROJECTION_WORKER_ENTRY_MISSING);
 }
 
 function startRealWorker(

@@ -122,6 +122,11 @@ render_unit() {
     '' \
     '[Service]' \
     'Type=simple' \
+    '# The projection worker is a second V8 heap inside this service. Until issue' \
+    '# #337 measures the envelope, this is a staging ceiling that bounds the pair;' \
+    '# it is replaced by main heap + worker cap + slot buffers once measured.' \
+    'MemoryAccounting=yes' \
+    'MemoryMax=4G' \
     "ExecStart=${package_root}/bin/nookd --config /etc/nookbridge/service.json" \
     'User=nookbridge' \
     'Group=nookbridge-clients' \

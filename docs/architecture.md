@@ -48,6 +48,13 @@ grew a worker. The death is recorded with a closed reason (`timeout`, `heap`,
 deaths inside a minute the worker path answers `unavailable` for thirty seconds
 while reads that do not use it are unaffected.
 
+Worker deaths are recorded by the host itself as a closed
+`{ event: "projection.worker.exit", reason }` record, which `nookd` logs. They are
+deliberately not service-audit records: that vocabulary is shaped around an RPC
+method, an outcome and peer credentials, and a worker death has none of the three.
+The host's own record is closed for the same reason the audit vocabulary is —
+there is nowhere in it to put a message, a path or a note.
+
 One job runs at a time and each job's deadline starts when it is dispatched, so a
 job that waits behind earlier ones keeps its whole budget. The queue is bounded by
 the service's own connection and operation caps rather than by this host.

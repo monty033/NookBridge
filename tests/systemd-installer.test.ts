@@ -161,6 +161,23 @@ describe("generic systemd installer — corrected Linux artifact contract (RED)"
     expect(source).not.toMatch(/die .*required command is unavailable: nix/);
   });
 
+  it("bounds the service's memory, since the projection worker is a second heap", () => {
+    const output = runInstaller(
+      "--print-units",
+      "--package-root",
+      "/nix/store/nookbridge-test",
+      "--settings-file",
+      "/etc/nookbridge/settings.json",
+      "--db-key-file",
+      "/etc/nookbridge/db-key",
+    );
+
+    // Without a ceiling the only bound on the worker is V8's default, which is
+    // not a number this service chose. The value is staging until #337 measures.
+    expect(output).toContain("MemoryAccounting=yes");
+    expect(output).toContain("MemoryMax=");
+  });
+
   it("renders a unit whose ExecStart goes through /opt/nookbridge/current", () => {
     // Under the new contract the unit's ExecStart is fixed against the
     // activated `/opt/nookbridge/current` symlink and never references

@@ -1,9 +1,12 @@
 import { setImmediate, setTimeout as setTimer } from "node:timers";
+import { URL } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
 import {
+  assertProjectionWorkerEntry,
   createProjectionWorkerHost,
+  projectionWorkerEntryUrl,
   type ProjectionWorkerAuditEvent,
   type ProjectionWorkerLike,
 } from "../src/service/projection-worker.js";
@@ -376,6 +379,25 @@ describe("the projection worker host", () => {
     expect(audits.map((event) => event.reason)).toEqual(["crash"]);
     built[1]?.reply(ANSWER);
     await expect(second).resolves.toEqual(ANSWER);
+  });
+
+  it("resolves the entry beside itself and proves it exists", () => {
+    // Run from source the entry is a .ts file; built, it is a .js file. A host
+    // that looked for the wrong one would fall back inline for every large read.
+    expect(projectionWorkerEntryUrl("file:///x/dist/service/projection-worker.js").pathname).toBe(
+      "/x/dist/service/projection-worker-entry.js",
+    );
+    expect(projectionWorkerEntryUrl("file:///x/src/service/projection-worker.ts").pathname).toBe(
+      "/x/src/service/projection-worker-entry.ts",
+    );
+    // The real one is in this tree, so this does not throw.
+    expect(() => assertProjectionWorkerEntry()).not.toThrow();
+  });
+
+  it("refuses to start when the entry is not in the build", () => {
+    expect(() =>
+      assertProjectionWorkerEntry(new URL("file:///x/missing-entry.js"), () => false),
+    ).toThrow("projection worker entry is missing from the build output");
   });
 
   it("hands the V8 limits it was given to the worker it starts", () => {
