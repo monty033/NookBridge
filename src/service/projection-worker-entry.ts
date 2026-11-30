@@ -9,8 +9,11 @@
  * The placeholder key is module state in `note-document-native.ts`, and a
  * worker's copy of a module starts empty. The host therefore passes the
  * *derived* 32-byte key in `workerData` — never the database key it came from —
- * and a handover that does not fit fails loudly here rather than minting tokens
- * with a random key that the main thread would reject as a projection defect.
+ * and a handover that does not fit throws before the port is read, so the worker
+ * dies rather than minting tokens with a random key the main thread would reject
+ * as a projection defect. That death is reported as an ordinary `crash`: it is
+ * the same categorical fact as any other, and the host does not try to tell them
+ * apart.
  */
 
 import { parentPort, workerData } from "node:worker_threads";

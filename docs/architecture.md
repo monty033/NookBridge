@@ -17,5 +17,28 @@ MCP client → nook-mcp → Unix socket → nookd → @notesnook/core → Notesn
 - The deployment injects the database key as a systemd credential; the key does
   not belong in the code repository, Nix store, or MCP configuration.
 
+## Projection worker
+
+Decoding a stored document and serializing it to Markdown are the two parts of a
+note read that spend the event loop, and they need nothing but their arguments.
+They run in one long-lived `worker_threads` worker, created on first use, one job
+at a time — the body slot a large read holds admits one anyway, so a pool could
+never run more than one job.
+
+The main thread keeps everything that is a decision: the lock check, the content
+refusal, the response preflight and the write path. The worker receives the
+*derived* placeholder key (32 bytes, its own buffer) in `workerData`, never the
+database key.
+
+A worker that times out, runs out of memory or crashes does not take the daemon
+with it. The job resolves to nothing and the read answers `unavailable`; the
+death is recorded with a closed reason (`timeout`, `heap`, `crash`), never with a
+message or a row, and the worker is replaced. After three deaths inside a minute
+the worker path answers `unavailable` for thirty seconds while reads that do not
+use it are unaffected.
+
+The bounds the worker runs at are still staging values; issue #337 replaces them
+with Notesnook's own limits.
+
 The full design, including package/deployment targets and non-goals, is in the
 [implementation plan](implementation-plan-v1.5.md#3-proposed-architecture).

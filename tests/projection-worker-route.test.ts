@@ -27,7 +27,6 @@ function runtimeWith(
   metadata: NoteMetadata = { id: NOTE_ID, title: "Title", revision: REVISION },
 ) {
   const seen: ProjectStoredContentInput[] = [];
-  const timeouts: number[] = [];
   const runtime: RpcHandlerRuntimeLike = {
     search: async () => [],
     noteMetadata: async () => metadata,
@@ -35,14 +34,13 @@ function runtimeWith(
       readNoteSnapshot: async () => ({ metadata, content: ENVELOPE }),
     },
     projectionWorker: {
-      project: async (input, timeoutMs) => {
+      project: async (input: ProjectStoredContentInput) => {
         seen.push(input);
-        timeouts.push(timeoutMs);
         return project(input);
       },
     },
   };
-  return { runtime, seen, timeouts };
+  return { runtime, seen };
 }
 
 describe("the read path's worker route", () => {
@@ -50,7 +48,7 @@ describe("the read path's worker route", () => {
     // Reaching a size threshold is not reaching the path: this asserts the
     // worker was handed the job at all, and that what it returned is what the
     // read reports.
-    const { runtime, seen, timeouts } = runtimeWith((input) => projectStoredContent(input));
+    const { runtime, seen } = runtimeWith((input) => projectStoredContent(input));
     const response = await handleRpcRequest(GET, runtime, createReadWriteNoDeleteServicePolicy(), {
       markdownBodyBytes: 200_000,
     });
@@ -58,7 +56,6 @@ describe("the read path's worker route", () => {
     expect(seen).toHaveLength(1);
     expect(seen[0]?.envelope).toEqual(ENVELOPE);
     expect(seen[0]?.binding).toEqual({ noteId: NOTE_ID, revision: REVISION });
-    expect(timeouts[0]).toBeGreaterThan(0);
     expect(response.result.contentStatus).toBe("ok");
     expect(response.result.markdown).toContain("offloaded");
   });

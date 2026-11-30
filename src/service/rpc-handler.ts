@@ -188,10 +188,7 @@ export interface RpcHandlerRuntimeLike {
    * what every embedding test runtime does.
    */
   readonly projectionWorker?: Readonly<{
-    project(
-      input: ProjectStoredContentInput,
-      timeoutMs: number,
-    ): Promise<StoredContentProjection | undefined>;
+    project(input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined>;
   }>;
   /** Refresh resolver backed by the daemon's full notebook hierarchy projection. */
   readonly resolveNotebookPath?: (notebookId: string) => Promise<string | undefined>;
@@ -2264,13 +2261,6 @@ type BoundedNoteRead = {
  * half of it is `stored-content-projection.ts`, which is the part that can run
  * off this thread.
  */
-/**
- * How long a worker job may take. It is the default request deadline less a
- * margin for framing and the reply, because a job that outlives the request it
- * belongs to has already cost the caller its answer.
- */
-const PROJECTION_WORKER_TIMEOUT_MS = 8_000;
-
 async function readBoundedNoteContent(
   runtime: RpcHandlerRuntimeLike,
   contentRefusal: unknown,
@@ -2300,7 +2290,15 @@ async function readBoundedNoteContent(
   const worker = runtime.projectionWorker;
   let classification;
   if (worker !== undefined && bodyMarkdownBytes !== undefined) {
-    const projection = await worker.project(prepared.input, PROJECTION_WORKER_TIMEOUT_MS);
+    let projection;
+    try {
+      projection = await worker.project(prepared.input);
+    } catch {
+      // The host promises not to reject, but a replacement host could. A worker
+      // that throws is the same categorical miss as one that dies: the read has
+      // no answer, and it is not a request fault.
+      projection = undefined;
+    }
     if (projection === undefined) {
       // The worker timed out, died, or the breaker is open. The read is
       // unavailable; it is not an error the caller can retry into a fault.

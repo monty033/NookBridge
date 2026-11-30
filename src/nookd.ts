@@ -108,6 +108,9 @@ import { createSettingsEvaluator } from "./settings/settings-evaluator.js";
 import { loadSettings } from "./settings/settings-loader.js";
 
 const freeze = Object.freeze;
+
+/** Leave this much of the request deadline for framing and the reply. */
+const PROJECTION_WORKER_DEADLINE_MARGIN_MS = 2_000;
 const defineProperty = Object.defineProperty;
 const isArray = Array.isArray;
 const reflectApply = Reflect.apply;
@@ -687,13 +690,20 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
 
   if (runtimeCleanup === undefined) throw startupError("runtime", "nookd runtime startup failed");
 
-  // One long-lived worker for the stored-content projection. It is created here
-  // rather than at the first large read so the derived key handover happens
-  // while startup can still fail loudly; the worker itself starts lazily on its
-  // first job. Its death is categorical: the reason, never a message.
+  // One long-lived worker for the stored-content projection, owned here so its
+  // lifetime and its audit sink belong to the daemon. The worker itself starts at
+  // the first job, which is also when the derived key is read; a handover that
+  // cannot be made fails that job rather than minting a key of its own. Its death
+  // is recorded categorically: the reason, never a message.
   const projectionWorkerLogger = createLogger({ bindings: { component: "nookd" } });
   const projectionWorker = createProjectionWorkerHost({
     audit: (event) => projectionWorkerLogger.info("projection worker exited", { ...event }),
+    // A job may not outlive the request it answers; the margin covers framing
+    // and the reply that has to travel back after the projection finishes.
+    jobTimeoutMs: Math.max(
+      1_000,
+      DEFAULT_SERVICE_ABUSE_BOUNDS.requestTimeoutMs - PROJECTION_WORKER_DEADLINE_MARGIN_MS,
+    ),
   });
   const cleanup = onceAsync(async () => {
     try {
@@ -752,10 +762,8 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
         }),
     listNotebooksForSettings,
     projectionWorker: freeze({
-      project: (
-        input: ProjectStoredContentInput,
-        timeoutMs: number,
-      ): Promise<StoredContentProjection | undefined> => projectionWorker.project(input, timeoutMs),
+      project: (input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined> =>
+        projectionWorker.project(input),
     }),
     cleanup,
   });

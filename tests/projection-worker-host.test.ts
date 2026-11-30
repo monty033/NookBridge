@@ -1,20 +1,22 @@
-import { Buffer } from "node:buffer";
+import { setTimeout as setTimer } from "node:timers";
 
 import { describe, expect, it } from "vitest";
 
 import {
-  configureOpaquePlaceholderKeyBytes,
-  opaquePlaceholderKeyBytes,
-} from "../src/core/note-document-native.js";
-import type { StoredContentProjection } from "../src/service/stored-content-projection.js";
-import type {
-  ProjectionWorkerAuditEvent,
-  ProjectionWorkerLike,
+  createProjectionWorkerHost,
+  type ProjectionWorkerAuditEvent,
+  type ProjectionWorkerLike,
 } from "../src/service/projection-worker.js";
-import { createProjectionWorkerHost } from "../src/service/projection-worker.js";
+import type {
+  ProjectStoredContentInput,
+  StoredContentProjection,
+} from "../src/service/stored-content-projection.js";
 
-const BINDING = { noteId: "note-1", revision: "rev_1" } as const;
-const INPUT = { envelope: { type: "tiptap", data: "<p>x</p>" }, binding: BINDING } as const;
+const INPUT: ProjectStoredContentInput = {
+  envelope: { type: "tiptap", data: "<p>x</p>" },
+  binding: { noteId: "note-1", revision: "rev_1" },
+};
+
 const ANSWER: StoredContentProjection = {
   outcome: "strict",
   markdown: "x\n",
@@ -23,61 +25,96 @@ const ANSWER: StoredContentProjection = {
   carriesBody: false,
 };
 
-/** A worker whose replies the test drives by hand. */
-function fakeWorker() {
-  const sent: { id: number; input: unknown }[] = [];
-  let onMessage: ((message: unknown) => void) | undefined;
-  let onError: ((error: unknown) => void) | undefined;
-  let onExit: ((code: number) => void) | undefined;
-  let terminated = 0;
-  const worker: ProjectionWorkerLike = {
-    postMessage: (message) => sent.push(message as { id: number; input: unknown }),
-    onMessage: (listener) => {
-      onMessage = listener;
-    },
-    onError: (listener) => {
-      onError = listener;
-    },
-    onExit: (listener) => {
-      onExit = listener;
-    },
-    terminate: () => {
-      terminated += 1;
-      // The real worker exits when terminated; model that so the host's own
-      // exit bookkeeping is exercised rather than skipped.
-      onExit?.(1);
-    },
-  };
-  return {
-    worker,
-    sent,
-    reply: (projection: StoredContentProjection) =>
-      onMessage?.({ id: sent[sent.length - 1]?.id ?? -1, ok: true, projection }),
-    fail: () => onMessage?.({ id: sent[sent.length - 1]?.id ?? -1, ok: false }),
-    die: (error: unknown) => onError?.(error),
-    exited: () => terminated,
-  };
+/**
+ * A worker the test drives by hand. It does not exit when terminated: a real
+ * worker's `exit` arrives as its own later event, and a fake that exits inside
+ * `terminate()` hides the race this host has to survive.
+ */
+class FakeWorker implements ProjectionWorkerLike {
+  readonly sent: { id: number; input: unknown }[] = [];
+  terminations = 0;
+  private message: ((message: unknown) => void) | undefined;
+  private failure: ((error: unknown) => void) | undefined;
+  private ended: ((code: number) => void) | undefined;
+
+  postMessage(message: unknown): void {
+    this.sent.push(message as { id: number; input: unknown });
+  }
+
+  onMessage(listener: (message: unknown) => void): void {
+    this.message = listener;
+  }
+
+  onError(listener: (error: unknown) => void): void {
+    this.failure = listener;
+  }
+
+  onExit(listener: (code: number) => void): void {
+    this.ended = listener;
+  }
+
+  terminate(): void {
+    this.terminations += 1;
+  }
+
+  reply(projection: StoredContentProjection): void {
+    this.message?.({ id: this.lastId, ok: true, projection });
+  }
+
+  refuse(): void {
+    this.message?.({ id: this.lastId, ok: false });
+  }
+
+  die(error: unknown): void {
+    this.failure?.(error);
+  }
+
+  exit(code = 0): void {
+    this.ended?.(code);
+  }
+
+  private get lastId(): number {
+    return this.sent.at(-1)?.id ?? -1;
+  }
 }
 
-function hostWith(factory: () => ReturnType<typeof fakeWorker>) {
+function harness(
+  options: {
+    readonly now?: () => number;
+    readonly jobTimeoutMs?: number;
+    readonly maxDeaths?: number;
+    readonly deathWindowMs?: number;
+    readonly cooldownMs?: number;
+    readonly audit?: (event: ProjectionWorkerAuditEvent) => void;
+    readonly keyBytes?: Uint8Array;
+  } = {},
+) {
+  const built: FakeWorker[] = [];
   const audits: ProjectionWorkerAuditEvent[] = [];
-  const built: ReturnType<typeof fakeWorker>[] = [];
   const host = createProjectionWorkerHost({
-    keyBytes: new Uint8Array(32),
+    keyBytes: options.keyBytes ?? new Uint8Array(32),
     createWorker: () => {
-      const made = factory();
-      built.push(made);
-      return made.worker;
+      const worker = new FakeWorker();
+      built.push(worker);
+      return worker;
     },
-    audit: (event) => audits.push(event),
+    audit: (event) => {
+      audits.push(event);
+      options.audit?.(event);
+    },
+    ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.jobTimeoutMs === undefined ? {} : { jobTimeoutMs: options.jobTimeoutMs }),
+    ...(options.maxDeaths === undefined ? {} : { maxDeaths: options.maxDeaths }),
+    ...(options.deathWindowMs === undefined ? {} : { deathWindowMs: options.deathWindowMs }),
+    ...(options.cooldownMs === undefined ? {} : { cooldownMs: options.cooldownMs }),
   });
-  return { host, audits, built };
+  return { host, built, audits };
 }
 
 describe("the projection worker host", () => {
   it("returns the worker's answer for a job", async () => {
-    const { host, built } = hostWith(fakeWorker);
-    const settling = host.project(INPUT, 1_000);
+    const { host, built } = harness();
+    const settling = host.project(INPUT);
     built[0]?.reply(ANSWER);
     await expect(settling).resolves.toEqual(ANSWER);
     expect(built[0]?.sent).toHaveLength(1);
@@ -85,125 +122,236 @@ describe("the projection worker host", () => {
   });
 
   it("answers undefined and starts a fresh worker after a timeout", async () => {
-    const { host, audits, built } = hostWith(fakeWorker);
-    await expect(host.project(INPUT, 10)).resolves.toBeUndefined();
-    expect(built[0]?.exited()).toBe(1);
+    const { host, audits, built } = harness({ jobTimeoutMs: 10 });
+    await expect(host.project(INPUT)).resolves.toBeUndefined();
+    expect(built[0]?.terminations).toBe(1);
     expect(audits).toEqual([{ event: "projection.worker.exit", reason: "timeout" }]);
 
-    // The next job must not be poisoned by the death: a new worker is created
-    // and its answer is used.
-    const next = host.project(INPUT, 1_000);
+    const next = host.project(INPUT);
+    expect(built).toHaveLength(2);
     built[1]?.reply(ANSWER);
     await expect(next).resolves.toEqual(ANSWER);
-    expect(built).toHaveLength(2);
   });
 
   it("calls an out-of-memory death a heap death", async () => {
-    const { host, audits, built } = hostWith(fakeWorker);
-    const settling = host.project(INPUT, 1_000);
+    const { host, audits, built } = harness();
+    const settling = host.project(INPUT);
     built[0]?.die(Object.assign(new Error("boom"), { code: "ERR_WORKER_OUT_OF_MEMORY" }));
     await expect(settling).resolves.toBeUndefined();
     expect(audits).toEqual([{ event: "projection.worker.exit", reason: "heap" }]);
   });
 
   it("calls any other death a crash", async () => {
-    const { host, audits, built } = hostWith(fakeWorker);
-    const settling = host.project(INPUT, 1_000);
+    const { host, audits, built } = harness();
+    const settling = host.project(INPUT);
     built[0]?.die(new Error("boom"));
     await expect(settling).resolves.toBeUndefined();
     expect(audits).toEqual([{ event: "projection.worker.exit", reason: "crash" }]);
   });
 
+  it("ignores the late exit of a worker it already buried", async () => {
+    // The regression: a dead worker's exit arrives after its replacement already
+    // holds the next job. Counting it would end a healthy job and turn one death
+    // into two.
+    const { host, audits, built } = harness();
+    const first = host.project(INPUT);
+    const second = host.project(INPUT);
+    const dying = built[0];
+    dying?.die(new Error("boom"));
+    await expect(first).resolves.toBeUndefined();
+    expect(built).toHaveLength(2);
+    const replacement = built[1];
+
+    dying?.exit(1);
+    expect(audits.map((event) => event.reason)).toEqual(["crash"]);
+    replacement?.reply(ANSWER);
+    await expect(second).resolves.toEqual(ANSWER);
+  });
+
+  it("settles the job when the worker cannot even be started", async () => {
+    // A refused thread must not hold the body slot until a restart.
+    let refused = 0;
+    const audits: ProjectionWorkerAuditEvent[] = [];
+    const host = createProjectionWorkerHost({
+      keyBytes: new Uint8Array(32),
+      createWorker: () => {
+        refused += 1;
+        throw Object.assign(new Error("init failed"), { code: "ERR_WORKER_INIT_FAILED" });
+      },
+      audit: (event) => audits.push(event),
+    });
+    const answer = await Promise.race([
+      host.project(INPUT),
+      new Promise((resolve) => setTimer(() => resolve("still pending"), 100)),
+    ]);
+    expect(answer).toBeUndefined();
+    expect(refused).toBe(1);
+    expect(audits.map((event) => event.reason)).toEqual(["crash"]);
+  });
+
+  it("stops posting to a worker that exited while idle", async () => {
+    const { host, built } = harness();
+    const first = host.project(INPUT);
+    built[0]?.reply(ANSWER);
+    await first;
+
+    built[0]?.exit(0);
+    const second = host.project(INPUT);
+    expect(built).toHaveLength(2);
+    built[1]?.reply(ANSWER);
+    await expect(second).resolves.toEqual(ANSWER);
+  });
+
   it("treats an unusable answer as unavailable without killing the worker", async () => {
-    const { host, audits, built } = hostWith(fakeWorker);
-    const settling = host.project(INPUT, 1_000);
-    built[0]?.fail();
+    const { host, audits, built } = harness();
+    const settling = host.project(INPUT);
+    built[0]?.refuse();
     await expect(settling).resolves.toBeUndefined();
     expect(audits).toEqual([]);
-    expect(built[0]?.exited()).toBe(0);
+    expect(built[0]?.terminations).toBe(0);
   });
 
   it("opens a breaker after repeated deaths and closes it after the cooldown", async () => {
     let clock = 0;
-    const audits: ProjectionWorkerAuditEvent[] = [];
-    const built: ReturnType<typeof fakeWorker>[] = [];
-    const host = createProjectionWorkerHost({
-      keyBytes: new Uint8Array(32),
+    const { host, audits, built } = harness({
       now: () => clock,
       maxDeaths: 2,
       deathWindowMs: 1_000,
       cooldownMs: 500,
-      createWorker: () => {
-        const made = fakeWorker();
-        built.push(made);
-        return made.worker;
-      },
-      audit: (event) => audits.push(event),
     });
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const settling = host.project(INPUT, 5_000);
+      const settling = host.project(INPUT);
       built[attempt]?.die(new Error("boom"));
       await expect(settling).resolves.toBeUndefined();
     }
     expect(audits).toHaveLength(2);
 
-    // Open: no worker is started, and the caller learns nothing but "unavailable".
-    await expect(host.project(INPUT, 5_000)).resolves.toBeUndefined();
+    await expect(host.project(INPUT)).resolves.toBeUndefined();
     expect(built).toHaveLength(2);
 
     clock = 600;
-    const recovered = host.project(INPUT, 5_000);
+    const recovered = host.project(INPUT);
     built[2]?.reply(ANSWER);
     await expect(recovered).resolves.toEqual(ANSWER);
     expect(built).toHaveLength(3);
   });
 
+  it("forgets deaths that fall outside the window", async () => {
+    // Two deaths far apart are not a crash loop; the breaker has to age out.
+    let clock = 0;
+    const { host, built, audits } = harness({
+      now: () => clock,
+      maxDeaths: 2,
+      deathWindowMs: 1_000,
+      cooldownMs: 500,
+    });
+    const first = host.project(INPUT);
+    built[0]?.die(new Error("boom"));
+    await first;
+
+    clock = 5_000;
+    const second = host.project(INPUT);
+    built[1]?.die(new Error("boom"));
+    await second;
+
+    expect(audits).toHaveLength(2);
+    const third = host.project(INPUT);
+    expect(built).toHaveLength(3);
+    built[2]?.reply(ANSWER);
+    await expect(third).resolves.toEqual(ANSWER);
+  });
+
   it("expires a job that waited past its deadline behind another job", async () => {
     let clock = 0;
-    const { host, built } = (() => {
-      const audits: ProjectionWorkerAuditEvent[] = [];
-      const builtWorkers: ReturnType<typeof fakeWorker>[] = [];
-      const instance = createProjectionWorkerHost({
-        keyBytes: new Uint8Array(32),
-        now: () => clock,
-        createWorker: () => {
-          const made = fakeWorker();
-          builtWorkers.push(made);
-          return made.worker;
-        },
-        audit: (event) => audits.push(event),
-      });
-      return { host: instance, built: builtWorkers };
-    })();
-
-    const first = host.project(INPUT, 1_000);
-    const second = host.project(INPUT, 100);
-    clock = 200;
+    const { host, built } = harness({ now: () => clock, jobTimeoutMs: 1_000 });
+    const first = host.project(INPUT);
+    const second = host.project(INPUT);
+    clock = 5_000;
     built[0]?.reply(ANSWER);
     await expect(first).resolves.toEqual(ANSWER);
-    // The second job's deadline passed while the first was running.
     await expect(second).resolves.toBeUndefined();
     expect(built[0]?.sent).toHaveLength(1);
   });
 
-  it("hands the derived key over as a copy of 32 bytes", async () => {
-    configureOpaquePlaceholderKeyBytes(Buffer.alloc(32, 7));
-    const seen: Uint8Array[] = [];
+  it("ignores a reply that arrives after its job was killed", async () => {
+    const { host, built } = harness({ jobTimeoutMs: 10 });
+    const first = host.project(INPUT);
+    await expect(first).resolves.toBeUndefined();
+    const stale = built[0];
+    const staleId = stale?.sent[0]?.id ?? -1;
+    stale?.exit(1);
+
+    const second = host.project(INPUT);
+    expect(built).toHaveLength(2);
+    built[1]?.reply(ANSWER);
+    await expect(second).resolves.toEqual(ANSWER);
+    expect(staleId).toBeGreaterThan(0);
+  });
+
+  it("settles queued jobs and waits for the running one on shutdown", async () => {
+    const { host, built } = harness();
+    const running = host.project(INPUT);
+    const queued = host.project(INPUT);
+
+    let closed = false;
+    const closing = host.shutdown().then(() => {
+      closed = true;
+    });
+    await expect(queued).resolves.toBeUndefined();
+
+    built[0]?.reply(ANSWER);
+    await expect(running).resolves.toEqual(ANSWER);
+    await closing;
+    expect(closed).toBe(true);
+    expect(built[0]?.terminations).toBe(1);
+  });
+
+  it("answers nothing after shutdown", async () => {
+    const { host } = harness();
+    await host.shutdown();
+    await expect(host.project(INPUT)).resolves.toBeUndefined();
+  });
+
+  it("hands the worker a key that owns exactly its own bytes", async () => {
+    // Node pools small Buffers, and structured cloning copies the whole
+    // underlying ArrayBuffer. A 32-byte view over a 64 KiB block would ship
+    // whatever else shares that block to the worker.
+    const handed: Uint8Array[] = [];
     const host = createProjectionWorkerHost({
+      keyBytes: new Uint8Array(64 * 1024).subarray(120, 152),
       createWorker: (_entry, keyBytes) => {
-        seen.push(keyBytes);
-        return fakeWorker().worker;
+        handed.push(keyBytes);
+        return new FakeWorker();
       },
     });
-    const settling = host.project(INPUT, 1_000);
-    // Mutating what the factory was given must not reach the live key.
-    const handed = seen[0];
-    if (handed === undefined) throw new Error("expected a key handover");
-    handed[0] = 9;
-    expect(opaquePlaceholderKeyBytes()[0]).toBe(7);
-    await host.shutdown();
-    await settling;
-    expect(seen[0]).toHaveLength(32);
+    host.project(INPUT);
+    const key = handed[0];
+    expect(key?.byteLength).toBe(32);
+    expect(key?.buffer.byteLength).toBe(32);
+    expect((key as { byteOffset?: number } | undefined)?.byteOffset).toBe(0);
+  });
+
+  it("refuses a key that is not 32 bytes instead of minting one", async () => {
+    const host = createProjectionWorkerHost({
+      keyBytes: new Uint8Array(31),
+      createWorker: () => new FakeWorker(),
+    });
+    const answer = await Promise.race([
+      host.project(INPUT),
+      new Promise((resolve) => setTimer(() => resolve("still pending"), 100)),
+    ]);
+    expect(answer).toBeUndefined();
+  });
+
+  it("survives an audit sink that throws", async () => {
+    const { host, built } = harness({
+      audit: () => {
+        throw new Error("sink is broken");
+      },
+    });
+    const settling = host.project(INPUT);
+    built[0]?.die(new Error("boom"));
+    await expect(settling).resolves.toBeUndefined();
   });
 });

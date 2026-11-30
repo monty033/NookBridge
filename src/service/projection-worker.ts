@@ -9,12 +9,11 @@
  * shutdown, unless it dies.
  *
  * Nothing here reads the note, the request or the settings: a job is the
- * projection input and a deadline. Policy stays with the caller, which is also
- * why nothing here can move work in front of a lock check.
+ * projection input. Policy stays with the caller, which is also why nothing here
+ * can move work in front of a lock check.
  */
 
-import { Buffer } from "node:buffer";
-import { clearTimeout as clearTimerHandle, setImmediate, setTimeout as setTimer } from "node:timers";
+import { clearTimeout as clearTimerHandle, setTimeout as setTimer } from "node:timers";
 import { URL } from "node:url";
 import { Worker } from "node:worker_threads";
 
@@ -55,6 +54,21 @@ export interface ProjectionWorkerHostOptions {
   readonly createWorker?: (entryUrl: URL, keyBytes: Uint8Array) => ProjectionWorkerLike;
   readonly audit?: (event: ProjectionWorkerAuditEvent) => void;
   readonly now?: () => number;
+  /**
+   * How long one job may take. It is the caller's request deadline less a
+   * margin, so the worker never outlives the request it is answering.
+   */
+  readonly jobTimeoutMs?: number;
+  /**
+   * V8 limits for the worker. Left unset until the measurement pass sizes them;
+   * without them the only heap bound is V8's default and a `heap` death is
+   * reported at that ceiling rather than at one this service chose.
+   */
+  readonly resourceLimits?: ConstructorParameters<typeof Worker>[1] extends {
+    readonly resourceLimits?: infer L;
+  }
+    ? L
+    : never;
   /** Deaths inside the window that open the breaker. */
   readonly maxDeaths?: number;
   readonly deathWindowMs?: number;
@@ -66,17 +80,16 @@ export interface ProjectionWorkerHost {
   /**
    * Project one row. Resolves to `undefined` when the worker could not answer —
    * timed out, died, or the breaker is open — which the caller reports as
-   * `unavailable`. It never rejects: a worker problem is not a request fault.
+   * `unavailable`. It never rejects, and it always settles: a worker problem is
+   * not a request fault.
    */
-  project(
-    input: ProjectStoredContentInput,
-    timeoutMs: number,
-  ): Promise<StoredContentProjection | undefined>;
+  project(input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined>;
   /** Drain the in-flight job, then stop the worker. */
   shutdown(): Promise<void>;
 }
 
 const DEFAULT_ENTRY_URL = new URL("./projection-worker-entry.js", import.meta.url);
+const DEFAULT_JOB_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_DEATHS = 3;
 const DEFAULT_DEATH_WINDOW_MS = 60_000;
 const DEFAULT_COOLDOWN_MS = 30_000;
@@ -89,9 +102,26 @@ function isOutOfMemory(error: unknown): boolean {
   }
 }
 
-function startRealWorker(entryUrl: URL, keyBytes: Uint8Array): ProjectionWorkerLike {
+/**
+ * A key that owns exactly its own bytes. Node allocates small Buffers out of a
+ * shared pool, and structured cloning copies the whole underlying ArrayBuffer —
+ * handing a pooled 32-byte view to the worker would ship whatever else shares
+ * that 64 KiB block. Copying through `Uint8Array.from` gives the worker a buffer
+ * that contains the key and nothing else.
+ */
+function ownKeyBytes(keyBytes: Uint8Array): Uint8Array {
+  if (keyBytes.length !== 32) throw new RangeError("placeholder key must be 32 bytes");
+  return Uint8Array.from(keyBytes);
+}
+
+function startRealWorker(
+  entryUrl: URL,
+  keyBytes: Uint8Array,
+  resourceLimits: ProjectionWorkerHostOptions["resourceLimits"],
+): ProjectionWorkerLike {
   const worker = new Worker(entryUrl, {
-    workerData: Object.freeze({ placeholderKeyBytes: Buffer.from(keyBytes) }),
+    workerData: Object.freeze({ placeholderKeyBytes: ownKeyBytes(keyBytes) }),
+    ...(resourceLimits === undefined ? {} : { resourceLimits }),
   });
   return {
     postMessage: (message) => worker.postMessage(message),
@@ -112,9 +142,13 @@ interface ParkedJob {
 export function createProjectionWorkerHost(
   options: ProjectionWorkerHostOptions = {},
 ): ProjectionWorkerHost {
-  const createWorker = options.createWorker ?? startRealWorker;
-  const now = options.now ?? (() => Date.now());
   const entryUrl = options.entryUrl ?? DEFAULT_ENTRY_URL;
+  const createWorker =
+    options.createWorker ??
+    ((url: URL, keyBytes: Uint8Array) =>
+      startRealWorker(url, keyBytes, options.resourceLimits));
+  const now = options.now ?? (() => Date.now());
+  const jobTimeoutMs = options.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
   const maxDeaths = options.maxDeaths ?? DEFAULT_MAX_DEATHS;
   const deathWindowMs = options.deathWindowMs ?? DEFAULT_DEATH_WINDOW_MS;
   const cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
@@ -123,11 +157,12 @@ export function createProjectionWorkerHost(
   let nextId = 1;
   let inFlight: ParkedJob | undefined;
   let timer: ReturnType<typeof setTimer> | undefined;
-  /** Set when this side killed the worker, so its exit is not called a crash. */
-  let killedForTimeout = false;
+  let jobDone: Promise<void> | undefined;
+  let releaseJobDone: (() => void) | undefined;
   let deaths: number[] = [];
   let unavailableUntil = 0;
   let closed = false;
+  let inFlightSeen = 0;
   const queue: ParkedJob[] = [];
 
   const emit = (reason: ProjectionWorkerExitReason): void => {
@@ -160,15 +195,13 @@ export function createProjectionWorkerHost(
     const job = inFlight;
     inFlight = undefined;
     clearTimer();
+    const release = releaseJobDone;
+    releaseJobDone = undefined;
     job?.settle(projection);
+    release?.();
   };
 
-  const noteDeath = (reason: ProjectionWorkerExitReason): void => {
-    // Settle before stopping: terminating a worker raises its exit, and an exit
-    // that still sees a job in flight would count the same death twice.
-    settleCurrent(undefined);
-    stopWorker();
-    emit(reason);
+  const recordDeath = (): void => {
     const at = now();
     deaths = deaths.filter((when) => at - when < deathWindowMs);
     deaths.push(at);
@@ -176,29 +209,54 @@ export function createProjectionWorkerHost(
       unavailableUntil = at + cooldownMs;
       deaths = [];
     }
+  };
+
+  /**
+   * End the current worker and the job it is holding. Every reason — a timeout,
+   * a heap death, an unhandled crash — goes through here, so the breaker counts
+   * all three and no path leaves a job unsettled.
+   */
+  const noteDeath = (reason: ProjectionWorkerExitReason): void => {
+    settleCurrent(undefined);
+    stopWorker();
+    emit(reason);
+    recordDeath();
     dispatch();
   };
 
   const onReply = (message: unknown): void => {
-    const reply = message as ProjectionWorkerReply;
+    if (typeof message !== "object" || message === null) return;
+    const reply = message as Partial<ProjectionWorkerReply>;
     const job = inFlight;
     if (job === undefined || reply.id !== job.id) return;
-    settleCurrent(reply.ok ? reply.projection : undefined);
+    settleCurrent(reply.ok === true ? reply.projection : undefined);
     dispatch();
   };
 
   const startWorker = (): ProjectionWorkerLike => {
-    const started = createWorker(entryUrl, options.keyBytes ?? opaquePlaceholderKeyBytes());
-    started.onMessage(onReply);
+    const keyBytes = options.keyBytes ?? opaquePlaceholderKeyBytes();
+    // The copy happens here, before the worker exists, so a key that does not
+    // fit fails as a start failure rather than as a worker minting tokens the
+    // main thread will reject.
+    const started = createWorker(entryUrl, ownKeyBytes(keyBytes));
+    // Every listener below checks that its worker is still the current one. A
+    // dead worker's `exit` arrives after `error` and its replacement may already
+    // be running; without the check that late event would end a healthy job and
+    // count one death twice.
+    started.onMessage((message: unknown) => {
+      if (worker !== started) return;
+      onReply(message);
+    });
     started.onError((error: unknown) => {
+      if (worker !== started) return;
       noteDeath(isOutOfMemory(error) ? "heap" : "crash");
     });
     started.onExit(() => {
-      if (killedForTimeout) {
-        killedForTimeout = false;
-        return;
-      }
-      if (inFlight !== undefined) noteDeath("crash");
+      if (worker !== started) return;
+      // An exit nobody asked for: the worker ended without an error event and
+      // without a job of ours to blame. It is still a death, and the next job
+      // must not be posted to a corpse.
+      noteDeath("crash");
     });
     return started;
   };
@@ -218,6 +276,14 @@ export function createProjectionWorkerHost(
       dispatch();
       return;
     }
+    // In flight before the worker starts: a start failure settles this job
+    // through noteDeath instead of leaving a promise nobody can resolve, which
+    // would hold the body slot until the daemon restarted.
+    inFlight = job;
+    inFlightSeen += 1;
+    jobDone = new Promise<void>((resolve) => {
+      releaseJobDone = resolve;
+    });
     if (worker === undefined) {
       try {
         worker = startWorker();
@@ -227,15 +293,13 @@ export function createProjectionWorkerHost(
       }
     }
     const started = worker;
-    inFlight = job;
-    timer = setTimer(() => {
-      if (inFlight !== job) return;
-      killedForTimeout = true;
-      stopWorker();
-      settleCurrent(undefined);
-      emit("timeout");
-      dispatch();
-    }, Math.max(1, job.deadline - now()));
+    timer = setTimer(
+      () => {
+        if (inFlight !== job) return;
+        noteDeath("timeout");
+      },
+      Math.max(1, job.deadline - now()),
+    );
     try {
       started.postMessage({ id: job.id, input: job.input });
     } catch {
@@ -243,15 +307,11 @@ export function createProjectionWorkerHost(
     }
   }
 
-  const project = (
-    input: ProjectStoredContentInput,
-    timeoutMs: number,
-  ): Promise<StoredContentProjection | undefined> => {
+  const project = (input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined> => {
     if (closed) return Promise.resolve(undefined);
     if (now() < unavailableUntil) return Promise.resolve(undefined);
-    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1) return Promise.resolve(undefined);
     return new Promise((resolve) => {
-      queue.push({ id: nextId++, input, deadline: now() + timeoutMs, settle: resolve });
+      queue.push({ id: nextId++, input, deadline: now() + jobTimeoutMs, settle: resolve });
       dispatch();
     });
   };
@@ -259,11 +319,17 @@ export function createProjectionWorkerHost(
   const shutdown = async (): Promise<void> => {
     closed = true;
     for (const job of queue.splice(0)) job.settle(undefined);
-    while (inFlight !== undefined) {
-      await new Promise<void>((resolve) => setImmediate(resolve));
-    }
+    const pending = jobDone;
+    if (pending !== undefined) await pending;
     stopWorker();
   };
 
-  return Object.freeze({ project, shutdown });
+  return Object.freeze({
+    project,
+    shutdown,
+    /** Test-only: how many jobs have been dispatched. */
+    get dispatched(): number {
+      return inFlightSeen;
+    },
+  });
 }
