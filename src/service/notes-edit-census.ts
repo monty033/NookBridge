@@ -46,9 +46,16 @@ import {
 import type { RpcNotesEditCensusResult } from "./rpc-protocol.js";
 import {
   classifyNoteContentProjection,
+  finishNoteProjection,
+  prepareNoteProjection,
   type NoteProjectionClassification,
   type NoteProjectionOutcome,
 } from "./note-content-projection.js";
+import {
+  projectStoredContent,
+  type ProjectStoredContentInput,
+  type StoredContentProjection,
+} from "./stored-content-projection.js";
 
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const bufferByteLength = Buffer.byteLength;
@@ -65,6 +72,14 @@ export interface NotesEditCensusSource {
    * list. `undefined` means the filter could not be established.
    */
   readonly listVisibleNotes: () => Promise<ReadonlyArray<Readonly<{ id: string }>> | undefined>;
+  /**
+   * The read route's projector: the worker for a large row, inline otherwise.
+   * Optional so a census can run without a worker, in which case every note is
+   * classified on this thread exactly as before.
+   */
+  readonly projectStored?: (
+    input: ProjectStoredContentInput,
+  ) => Promise<StoredContentProjection | undefined>;
   /**
    * Visibility of ONE named note.
    *
@@ -185,12 +200,13 @@ function record(acc: Accumulator, classification: NoteProjectionClassification):
   else acc.reasons[failureClass] += 1;
 }
 
-function classify(
+async function classify(
   noteId: string,
   metadata: Record<string, unknown> | undefined,
   snapshot: unknown,
   requestId: string,
-): NoteProjectionClassification {
+  projectStored: NotesEditCensusSource["projectStored"],
+): Promise<NoteProjectionClassification> {
   const snapshotRecord = ownRecord(snapshot);
   if (snapshotRecord === undefined) {
     // The note was listed but its consistent pair could not be read. Mirror the
@@ -198,13 +214,21 @@ function classify(
     return { outcome: "unavailable", preservedBlocks: 0, preservedTaskLists: 0 };
   }
   const snapshotMetadata = ownRecord(ownField(snapshotRecord, "metadata")) ?? metadata ?? {};
-  return classifyNoteContentProjection({
+  const input = {
     contentRefusal: ownField(snapshotRecord, "contentRefusal"),
     envelope: ownField(snapshotRecord, "content"),
     noteId,
     note: snapshotMetadata,
     requestId,
-  });
+  };
+  if (projectStored === undefined) return classifyNoteContentProjection(input);
+  // Steps 1–2 are policy and stay here; only the decode and Markdown travel.
+  const prepared = prepareNoteProjection(input);
+  if (prepared.kind !== "project") return classifyNoteContentProjection(input);
+  const projection = await projectStored(prepared.input);
+  // A route that could not produce a projection falls back to the inline one,
+  // so the census reports the corpus it can read rather than a hole in it.
+  return finishNoteProjection(input, projection ?? projectStoredContent(prepared.input));
 }
 
 function result(
@@ -242,6 +266,7 @@ function result(
 
 export function createNotesEditCensus(source: NotesEditCensusSource): NotesEditCensus {
   const readSnapshot = source.readNoteSnapshot;
+  const projectStored = source.projectStored;
   const listVisibleNotes = source.listVisibleNotes;
   const isNoteVisible = source.isNoteVisible;
 
@@ -270,7 +295,7 @@ export function createNotesEditCensus(source: NotesEditCensusSource): NotesEditC
       const counted = visible.slice(0, MAX_EDIT_CENSUS_NOTES_PER_RUN);
       for (const [noteId, metadata] of counted) {
         const snapshot = await readSnapshot(noteId);
-        record(acc, classify(noteId, metadata, snapshot, CENSUS_REQUEST_ID));
+        record(acc, await classify(noteId, metadata, snapshot, CENSUS_REQUEST_ID, projectStored));
       }
       return result(acc, undefined, visible.length - counted.length);
     },
@@ -293,7 +318,10 @@ export function createNotesEditCensus(source: NotesEditCensusSource): NotesEditC
         snapshotRecord === undefined ? undefined : ownRecord(ownField(snapshotRecord, "metadata"));
       if (snapshotRecord === undefined && metadata === undefined) return undefined;
       const acc = emptyAccumulator();
-      record(acc, classify(noteId, metadata ?? undefined, snapshot, CENSUS_REQUEST_ID));
+      record(
+        acc,
+        await classify(noteId, metadata ?? undefined, snapshot, CENSUS_REQUEST_ID, projectStored),
+      );
       return result(acc, handle, 0);
     },
   });

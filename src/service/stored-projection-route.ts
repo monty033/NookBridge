@@ -1,0 +1,84 @@
+/**
+ * The census's view of the read route: the same budget, the same slot, the same
+ * worker, applied to a stored row the census has already fetched.
+ *
+ * The read path keeps its own copy of this decision because it owns something
+ * this cannot: a snapshot it can drop and retake. The census reads one note at a
+ * time and holds no answer across the wait, so it waits for the slot and then
+ * projects — either way one large row is resident, which is what the slot is for.
+ */
+
+import { performance as nodePerformance } from "node:perf_hooks";
+
+import { MAIN_THREAD_ROW_BYTES } from "../core/size-limits.js";
+import type { LargeRowGate, LargeRowPermit } from "./large-row-gate.js";
+import type {
+  ProjectStoredContentInput,
+  StoredContentProjection,
+} from "./stored-content-projection.js";
+
+export interface ProjectionWorkerPort {
+  project(input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined>;
+}
+
+export interface StoredProjectionRouteDeps {
+  /** Absent: every row is projected inline, as it was before the worker. */
+  readonly worker?: ProjectionWorkerPort;
+  /** Absent: no gate, so nothing bounds concurrent large rows here. */
+  readonly slot?: LargeRowGate;
+  /** Routing budget in UTF-16 code units of the stored `data` field. */
+  readonly rowBudget?: number;
+  /** How long a projection may wait for the slot before it gives up. */
+  readonly waitMs?: number;
+  readonly now?: () => number;
+}
+
+/** Length of the envelope's own `data` field, or 0 when it has none. */
+function storedChars(envelope: unknown): number {
+  if (envelope === null || typeof envelope !== "object") return 0;
+  const descriptor = Object.getOwnPropertyDescriptor(envelope, "data");
+  if (descriptor === undefined || !("value" in descriptor)) return 0;
+  const value = descriptor.value as unknown;
+  return typeof value === "string" ? value.length : 0;
+}
+
+export type StoredProjectionRoute = (
+  input: ProjectStoredContentInput,
+) => Promise<StoredContentProjection | undefined>;
+
+/**
+ * Build the routed projector.
+ *
+ * Inline is the answer whenever the worker cannot be used: a caller that never
+ * negotiated a body must not see a different answer because the daemon grew a
+ * worker, and the census must not report a corpus as unreadable for the same
+ * reason. `undefined` is returned only when the slot could not be taken in time,
+ * which the caller reports the way it reports any other projection it could not
+ * produce.
+ */
+export function createStoredProjectionRoute(
+  deps: StoredProjectionRouteDeps,
+  inline: (input: ProjectStoredContentInput) => StoredContentProjection,
+): StoredProjectionRoute {
+  const now = deps.now ?? (() => nodePerformance.now());
+  const rowBudget = deps.rowBudget ?? MAIN_THREAD_ROW_BYTES;
+  const waitMs = deps.waitMs ?? 8_000;
+
+  return async (input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined> => {
+    if (deps.worker === undefined || storedChars(input.envelope) <= rowBudget) return inline(input);
+    let permit: LargeRowPermit | undefined;
+    if (deps.slot !== undefined) {
+      permit = deps.slot.tryAcquire() ?? (await deps.slot.wait(now() + waitMs, now()));
+      if (permit === undefined) return undefined;
+    }
+    try {
+      return (await deps.worker.project(input)) ?? inline(input);
+    } catch {
+      // A worker that throws is the same categorical miss as one that dies, and
+      // the caller's inline path is still truthful.
+      return inline(input);
+    } finally {
+      permit?.release();
+    }
+  };
+}

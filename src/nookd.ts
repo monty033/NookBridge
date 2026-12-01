@@ -56,6 +56,8 @@ import type {
 } from "./service/stored-content-projection.js";
 import type { RpcMethod } from "./service/rpc-protocol.js";
 import { createLargeRowGate } from "./service/large-row-gate.js";
+import { createStoredProjectionRoute } from "./service/stored-projection-route.js";
+import { projectStoredContent } from "./service/stored-content-projection.js";
 import { performance as nodePerformance } from "node:perf_hooks";
 import { asRevisionToken } from "./core/notesnook-write-contract.js";
 import { NotesnookReadOnlyProjectionError } from "./core/notesnook-readonly-projection.js";
@@ -745,6 +747,17 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
     1_000,
     DEFAULT_SERVICE_ABUSE_BOUNDS.requestTimeoutMs - PROJECTION_WORKER_DEADLINE_MARGIN_MS,
   );
+  // The same route the read path takes, for the paths that hold no snapshot of
+  // their own to retake: the edit census classifies each visible note the way a
+  // read would, under the same slot and the same budget.
+  const storedProjectionRoute = createStoredProjectionRoute(
+    {
+      worker: { project: (input) => projectionWorker.project(input) },
+      slot: largeRowSlot,
+      waitMs: largeRowWaitMs,
+    },
+    projectStoredContent,
+  );
   const cleanup = onceAsync(async () => {
     try {
       await projectionWorker.shutdown();
@@ -1005,6 +1018,7 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
               { readOnly } as ServiceRuntime,
               operatorHandles,
               discoveryVisibility,
+              storedProjectionRoute,
             );
             const { create: _untrackedCreate, ...discoveryMethods } = discoveryRuntime;
             return createOperatorDiscoveryHandler(
