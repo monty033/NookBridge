@@ -17,5 +17,50 @@ MCP client → nook-mcp → Unix socket → nookd → @notesnook/core → Notesn
 - The deployment injects the database key as a systemd credential; the key does
   not belong in the code repository, Nix store, or MCP configuration.
 
+## Projection worker
+
+Decoding a stored document and serializing it to Markdown are the two parts of a
+note read that spend the event loop, and they need nothing but their arguments.
+They run in one long-lived `worker_threads` worker, created on first use, one job
+at a time. Concurrency is one because the work is the daemon's heaviest and the
+point is to keep the main thread free, not to add throughput; the surface that
+feeds it is bounded by the service's own request budget, so a second worker would
+compete for the same CPU and the same file descriptors without answering more
+reads.
+
+A read goes to the worker from its first attempt when the stored document is at
+or above the routing threshold, or when it offered to take its Markdown as a
+declared body (which is what the retry after `oversize` does). Small reads stay on
+the main thread: the handover costs more than projecting them there.
+
+The main thread keeps everything that is a decision: the lock check, the content
+refusal, the response preflight and the write path. The worker receives the
+*derived* placeholder key (32 bytes, its own buffer) in `workerData`, never the
+database key.
+
+A worker that times out, runs out of memory or crashes does not take the daemon
+with it. A read that offered a body — the retry of a read that did not fit one
+frame — answers `unavailable`, the same categorical answer an unreadable note
+already got. A read that made no offer falls back to projecting inline, so a
+caller that did not negotiate never sees a different answer because the daemon
+grew a worker. The death is recorded with a closed reason (`timeout`, `heap`,
+`crash`), never with a message or a row, and the worker is replaced. After three
+deaths inside a minute the worker path answers `unavailable` for thirty seconds
+while reads that do not use it are unaffected.
+
+Worker deaths are recorded by the host itself as a closed
+`{ event: "projection.worker.exit", reason }` record, which `nookd` logs. They are
+deliberately not service-audit records: that vocabulary is shaped around an RPC
+method, an outcome and peer credentials, and a worker death has none of the three.
+The host's own record is closed for the same reason the audit vocabulary is —
+there is nowhere in it to put a message, a path or a note.
+
+One job runs at a time and each job's deadline starts when it is dispatched, so a
+job that waits behind earlier ones keeps its whole budget. The queue is bounded by
+the service's own connection and operation caps rather than by this host.
+
+The bounds the worker runs at are still staging values; issue #337 replaces them
+with Notesnook's own limits.
+
 The full design, including package/deployment targets and non-goals, is in the
 [implementation plan](implementation-plan-v1.5.md#3-proposed-architecture).

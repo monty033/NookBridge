@@ -7,6 +7,22 @@ release entries describe the supported boundary at the time of the release.
 
 ### Added
 
+- A projection worker for note reads. Decoding a stored document and serializing
+  it to Markdown now run off the daemon's main thread, one job at a time. A read
+  whose stored document is large is projected there from its first attempt, so
+  the main thread is not held while a large note is decoded only to be retried;
+  small reads stay on the main thread, where they cost less than the handover.
+  A worker that times out, runs out of memory or crashes does not stop the daemon:
+  the worker is replaced, and the death is recorded with a closed reason —
+  `timeout`, `heap` or `crash` — and nothing else. A read that offered to take its
+  Markdown as a body answers `unavailable` in that case, the same categorical
+  answer it already used for unreadable content; a read that made no offer falls
+  back to projecting inline, so callers that do not negotiate see byte-identical
+  results. Three deaths inside a minute make the worker path unavailable for
+  thirty seconds; reads that do not use it are unaffected. The daemon now refuses
+  to start if the worker entry is missing from the build, rather than failing one
+  read at a time. The worker runs at today's staging bounds; issue #337 replaces
+  them with Notesnook's own limits.
 - Protocol-2 response bodies for note reads. A daemon that advertises protocol 2
   can return note Markdown as a declared body when the caller offers to accept
   one, so a read that answered `oversize` only because the Markdown did not fit

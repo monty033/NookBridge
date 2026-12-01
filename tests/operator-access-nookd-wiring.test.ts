@@ -190,6 +190,41 @@ describe("nookd operatorAccess wiring", () => {
     expect(factories.startServer).not.toHaveBeenCalled();
   });
 
+  it("refuses startup when the projection worker entry is missing, before opening anything", async () => {
+    // A package that omits the worker entry must fail here: nothing is open yet,
+    // so there is no store to close and no socket to unbind behind the failure.
+    vi.stubEnv("CREDENTIALS_DIRECTORY", CREDENTIALS_DIRECTORY);
+    const factories = {
+      ...factoriesFor(configWith(undefined)),
+      assertProjectionWorkerEntry: () => {
+        throw new Error("entry missing");
+      },
+    };
+    await expect(startNookd({ configPath: CONFIG_PATH, factories })).rejects.toMatchObject({
+      category: "runtime",
+    });
+    // Nothing that opens something may have run: not the config, not the key
+    // store, not the store, not the server.
+    expect(factories.loadConfig).not.toHaveBeenCalled();
+    expect(factories.createKeyStore).not.toHaveBeenCalled();
+    expect(factories.createRuntime).not.toHaveBeenCalled();
+    expect(factories.startServer).not.toHaveBeenCalled();
+  });
+
+  it("refuses startup when the entry check answers asynchronously", async () => {
+    // An async seam would otherwise pass while doing its work later, so the
+    // refusal would arrive after startup had continued.
+    vi.stubEnv("CREDENTIALS_DIRECTORY", CREDENTIALS_DIRECTORY);
+    const factories = {
+      ...factoriesFor(configWith(undefined)),
+      assertProjectionWorkerEntry: (async () => {}) as unknown as () => void,
+    };
+    await expect(startNookd({ configPath: CONFIG_PATH, factories })).rejects.toMatchObject({
+      category: "runtime",
+    });
+    expect(factories.createRuntime).not.toHaveBeenCalled();
+  });
+
   it("refuses startup for a principal that does not resolve, without echoing it", async () => {
     vi.stubEnv("CREDENTIALS_DIRECTORY", CREDENTIALS_DIRECTORY);
     const factories = factoriesFor(configWith([{ user: "canary-ghost-7f3a", families: ["read"] }]));

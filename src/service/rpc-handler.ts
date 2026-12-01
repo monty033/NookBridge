@@ -63,7 +63,11 @@ import {
   type RpcSuccessEnvelope,
   RPC_ERROR_MESSAGES,
 } from "./rpc-protocol.js";
-import { REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES } from "../core/size-limits.js";
+import {
+  PROJECTION_WORKER_ROUTING_CHARS,
+  REQUEST_BODY_BYTES,
+  RESPONSE_BODY_BYTES,
+} from "../core/size-limits.js";
 import type {
   CreateNoteCommand,
   AppendNoteCommand,
@@ -88,7 +92,12 @@ import {
   type ExactNotePathInput,
   type ExactNotePathResolution,
 } from "./exact-note-path-resolver.js";
-import { classifyNoteContentProjection } from "./note-content-projection.js";
+import { finishNoteProjection, prepareNoteProjection } from "./note-content-projection.js";
+import {
+  projectStoredContent,
+  type ProjectStoredContentInput,
+  type StoredContentProjection,
+} from "./stored-content-projection.js";
 import {
   authorizeServiceMethod,
   createReadOnlyServicePolicy,
@@ -176,6 +185,14 @@ export interface RpcHandlerRuntimeLike {
    */
   readonly readOnly?: Readonly<{
     readonly readNoteSnapshot?: (id: string) => Promise<unknown>;
+  }>;
+  /**
+   * Runs the stored-content projection off this thread. Present only when the
+   * daemon started a projection worker; absent means "project here", which is
+   * what every embedding test runtime does.
+   */
+  readonly projectionWorker?: Readonly<{
+    project(input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined>;
   }>;
   /** Refresh resolver backed by the daemon's full notebook hierarchy projection. */
   readonly resolveNotebookPath?: (notebookId: string) => Promise<string | undefined>;
@@ -953,6 +970,26 @@ function readOwnDataField(record: Record<string, unknown>, key: string): unknown
     return descriptor.value;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * A cheap size signal for the stored document, read without trusting it.
+ *
+ * The projection is the only thing that can say whether a note fits, and finding
+ * that out costs a full decode. A read that is going to be sent to the worker
+ * anyway is sent there before decoding rather than after: this measures the
+ * stored field's length, which is an upper bound on the decode's input and needs
+ * no parsing. A hostile or unusual envelope reports 0, which keeps it on the
+ * main thread, where the existing refusal paths already handle it.
+ */
+function storedDocumentChars(envelope: unknown): number {
+  if (typeof envelope !== "object" || envelope === null) return 0;
+  try {
+    const data = readOwnDataField(envelope as Record<string, unknown>, "data");
+    return typeof data === "string" ? data.length : 0;
+  } catch {
+    return 0;
   }
 }
 
@@ -2173,7 +2210,8 @@ async function runNotesGet(
       }
     }
     note = snapshotNote;
-    read = readBoundedNoteContent(
+    read = await readBoundedNoteContent(
+      runtime,
       readOwnDataField(record, "contentRefusal"),
       readOwnDataField(record, "content"),
       noteId,
@@ -2247,22 +2285,70 @@ type BoundedNoteRead = {
  * half of it is `stored-content-projection.ts`, which is the part that can run
  * off this thread.
  */
-function readBoundedNoteContent(
+async function readBoundedNoteContent(
+  runtime: RpcHandlerRuntimeLike,
   contentRefusal: unknown,
   envelope: unknown,
   noteId: string,
   note: Record<string, unknown>,
   requestId: string,
   bodyMarkdownBytes?: number,
-): BoundedNoteRead {
-  const classification = classifyNoteContentProjection({
+): Promise<BoundedNoteRead> {
+  const classifyInput = {
     contentRefusal,
     envelope,
     noteId,
     note,
     requestId,
     ...(bodyMarkdownBytes === undefined ? {} : { bodyMarkdownBytes }),
-  });
+  };
+  const prepared = prepareNoteProjection(classifyInput);
+  if (prepared.kind === "locked") return { contentStatus: "locked" };
+  if (prepared.kind === "unavailable") {
+    return { contentStatus: "unavailable", contentReason: "read_failed" };
+  }
+  // Two reads go to the worker. One offered to take its Markdown as a declared
+  // body: it already holds the one thing a large projection competes for, and it
+  // is the retry a first attempt produced. The other is the first attempt of a
+  // document large enough that projecting it here would hold the event loop —
+  // without it, a large read would be decoded on this thread to discover it does
+  // not fit, and only then be retried in the worker, which would leave the main
+  // thread blocked exactly as before.
+  let worker;
+  try {
+    worker = runtime.projectionWorker;
+  } catch {
+    // A host that cannot even be read is no host: the read takes the inline path.
+    worker = undefined;
+  }
+  const largeDocument = storedDocumentChars(envelope) >= PROJECTION_WORKER_ROUTING_CHARS;
+  let classification;
+  if (worker !== undefined && (bodyMarkdownBytes !== undefined || largeDocument)) {
+    let projection;
+    try {
+      projection = await worker.project(prepared.input);
+    } catch {
+      // The host promises not to reject, but a replacement host could. A worker
+      // that throws is the same categorical miss as one that dies.
+      projection = undefined;
+    }
+    if (projection !== undefined) {
+      classification = finishNoteProjection(classifyInput, projection);
+    } else if (bodyMarkdownBytes !== undefined) {
+      // A read that offered a body is the retry of a read that already did not
+      // fit one frame. It has no cheap second path, and the worker has no
+      // answer: the read is unavailable, not a request fault.
+      return { contentStatus: "unavailable", contentReason: "read_failed" };
+    } else {
+      // A caller that did not negotiate must not see a different answer because
+      // this daemon grew a worker. The worker is a way to keep the event loop
+      // free, not a new way for a read to fail: on any miss the read takes the
+      // path it had before the worker existed.
+      classification = finishNoteProjection(classifyInput, projectStoredContent(prepared.input));
+    }
+  } else {
+    classification = finishNoteProjection(classifyInput, projectStoredContent(prepared.input));
+  }
   if (classification.outcome === "locked") return { contentStatus: "locked" };
   if (classification.outcome === "oversize") return { contentStatus: "oversize" };
   if (classification.outcome === "unavailable") {

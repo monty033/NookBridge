@@ -46,6 +46,14 @@ import {
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "./service/service-abuse-bounds.js";
 import { resolveGroupId } from "./service/socket-group-resolver.js";
 import { createLogger } from "./logging/logger.js";
+import {
+  assertProjectionWorkerEntry,
+  createProjectionWorkerHost,
+} from "./service/projection-worker.js";
+import type {
+  ProjectStoredContentInput,
+  StoredContentProjection,
+} from "./service/stored-content-projection.js";
 import type { RpcMethod } from "./service/rpc-protocol.js";
 import { asRevisionToken } from "./core/notesnook-write-contract.js";
 import { NotesnookReadOnlyProjectionError } from "./core/notesnook-readonly-projection.js";
@@ -103,6 +111,9 @@ import { createSettingsEvaluator } from "./settings/settings-evaluator.js";
 import { loadSettings } from "./settings/settings-loader.js";
 
 const freeze = Object.freeze;
+
+/** Leave this much of the request deadline for framing and the reply. */
+const PROJECTION_WORKER_DEADLINE_MARGIN_MS = 2_000;
 const defineProperty = Object.defineProperty;
 const isArray = Array.isArray;
 const reflectApply = Reflect.apply;
@@ -257,6 +268,11 @@ export type NookdStartupFactories = Readonly<{
    * Production omits it and reads the system passwd and group files.
    */
   createPrincipalDirectory?: () => PrincipalDirectory;
+  /**
+   * Offline test seam for the projection worker entry check. Production omits it
+   * and looks for the entry beside this module.
+   */
+  assertProjectionWorkerEntry?: () => void;
 }>;
 
 /**
@@ -390,6 +406,7 @@ const PRODUCTION_STARTUP_FACTORIES: NookdStartupFactories = freeze({
   loadConfig: (path, options) => loadServiceConfig(path, options),
   createKeyStore: (options) => createSystemdCredentialKeyStore(options),
   createRuntime: (options) => createProductionServiceRuntime(options),
+  assertProjectionWorkerEntry: () => assertProjectionWorkerEntry(),
   readSettingsFile: (path) => readFileSync(path, "utf8"),
   startServer: (options) => startNookdServer(options),
 });
@@ -449,6 +466,21 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   } catch (error) {
     const category = getSafeStartupCategory(error);
     throw startupError(category ?? "invalid_arguments");
+  }
+
+  // Before a store, socket or credential is opened: a package that omits the
+  // worker entry fails here, where a failure leaves nothing behind, rather than
+  // one read at a time falling back inline later. Nothing else has run yet, so
+  // the store never has to be closed behind it.
+  try {
+    const refused = (factories.assertProjectionWorkerEntry ?? assertProjectionWorkerEntry)() as unknown;
+    // A seam that returns a promise would otherwise pass this check while doing
+    // its work later, so a refusal that arrives asynchronously escapes startup.
+    if (typeof (refused as { then?: unknown } | undefined)?.then === "function") {
+      throw new Error("projection worker entry check must be synchronous");
+    }
+  } catch {
+    throw startupError("runtime");
   }
 
   let config: ServiceConfig;
@@ -681,7 +713,30 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   }
 
   if (runtimeCleanup === undefined) throw startupError("runtime", "nookd runtime startup failed");
-  const cleanup = onceAsync(runtimeCleanup);
+
+  // One long-lived worker for the stored-content projection, owned here so its
+  // lifetime and its audit sink belong to the daemon. The worker itself starts at
+  // the first job, which is also when the derived key is read; a handover that
+  // cannot be made fails that job rather than minting a key of its own. Its death
+  // is recorded categorically: the reason, never a message.
+  const projectionWorkerLogger = createLogger({ bindings: { component: "nookd" } });
+  const projectionWorker = createProjectionWorkerHost({
+    audit: (event) => projectionWorkerLogger.info("projection worker exited", { ...event }),
+    // This bounds one projection, not the request: the margin covers framing and
+    // the reply that travels back after it. A job can also wait in the queue
+    // behind earlier jobs, and that wait is not charged to its own clock.
+    jobTimeoutMs: Math.max(
+      1_000,
+      DEFAULT_SERVICE_ABUSE_BOUNDS.requestTimeoutMs - PROJECTION_WORKER_DEADLINE_MARGIN_MS,
+    ),
+  });
+  const cleanup = onceAsync(async () => {
+    try {
+      await projectionWorker.shutdown();
+    } finally {
+      await runtimeCleanup();
+    }
+  });
 
   // One visibility filter decides every discovery title: ordinary MCP
   // notes.search / notes.list_notebooks and operator browse / search.  Notebook
@@ -731,6 +786,10 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
           }),
         }),
     listNotebooksForSettings,
+    projectionWorker: freeze({
+      project: (input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined> =>
+        projectionWorker.project(input),
+    }),
     cleanup,
   });
 
