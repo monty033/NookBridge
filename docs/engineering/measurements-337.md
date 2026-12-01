@@ -1,8 +1,7 @@
 # Issue #337 — measurement pass (slice 4)
 
-Status: **in progress.** M1 and M2 are recorded below. M3–M6 are not yet run.
-Nothing in this document changes a production value; the numbers choose the
-values that slice 5 will set.
+Status: **in progress.** M2 is recorded below and has changed the shape of the
+flip. M1 and M3–M6 are not yet run. Nothing here changes a production value.
 
 ## How these were produced
 
@@ -11,88 +10,73 @@ row at the target size can reach the decoder. `src/` is untouched, so no test an
 no committed value moves.
 
 ```bash
-bash /tmp/m337/prepare.sh          # npm run build, then lift caps in dist
-node --max-old-space-size=6144 /tmp/m337/run.mjs     # one shape per M_SHAPES
-node --max-old-space-size=6144 /tmp/m337/scale.mjs   # block-count ladder
+bash /tmp/m337/prepare.sh                              # npm run build + lift caps in dist
+node --max-old-space-size=8192 /tmp/m337/attrib.mjs    # parse vs serialize, block-dense
+node --max-old-space-size=8192 /tmp/m337/oneblock.mjs  # parse vs serialize, one block
 ```
 
-Node `22.23.4`. Target size `11,794,672` bytes of the stored `data` string in
-UTF-8 — the less conservative of the two candidates.
+Node `22.23.4`. Target `11,794,672` bytes of the stored `data` string in UTF-8 —
+the less conservative of the two candidates.
 
-The caps that had to be lifted to get any measurement at all are themselves
-findings. In the order a single read meets them:
+### The caps that sit below Notesnook's ceiling
 
-| # | Cap | Where | Fires at |
+Every one of these refuses a note that Notesnook itself accepts. They are listed
+in the order a single read meets them, with the value in the current build:
+
+| # | Cap | Value | Where |
 |---|---|---|---|
-| 1 | envelope bytes, `limit * 8` | `note-document-native.ts:355` | ~2.1 MB |
-| 2 | walk count `100_000`, depth `80` | `note-document-native.ts:754` | 100k values |
-| 3 | whole-document bytes | `note-document-native.ts:336` | the read bound |
-| 4 | validator bounds (incl. `DOCUMENT_BLOCK_BYTES`) | `note-document-native.ts:189` | per block |
-| 5 | document walk `30_000` nodes, depth `64` | `note-document-native.ts:758` | 30k nodes |
-| 6 | read-only fallback's own inline cap | `oversize_inline` | at the limit |
+| 1 | envelope bytes, `limit * 8` | ~2.1 MB | `note-document-native.ts:355` |
+| 2 | decoder walk count / depth | 100,000 / 80 | `note-document-native.ts:754` |
+| 3 | whole-document bytes | the read bound | `note-document-native.ts:336` |
+| 4 | per-block / inline bytes | 65,536 / **8,192** | `size-limits.ts:391,393` |
+| 5 | document blocks / depth / list items | **4,096 / 16 / 2,048** | `note-document.ts:292-298` |
+| 6 | serializer walk / markdown bytes | 200,000 / 4 MiB | `note-document-markdown.ts` |
+| 7 | decoder document walk | 30,000 nodes / 64 | `note-document-native.ts:758` |
 
-A note at Notesnook's ceiling meets all six. Every one of them is below
-Notesnook's limit, and each is a separate refusal in the current build.
+Cap 4's 8 KiB inline bound refuses a single paragraph holding one long pasted
+line. Cap 5's 4,096 blocks refuses a note of a few hundred pages even when every
+block is tiny. Neither of those is a Notesnook limit.
 
-## M1. Main-thread baseline at today's bound (262,144)
+## M2. Cost at the target size
 
-Not yet recorded separately; the M2 table below carries the main-thread figure
-for the same shapes at the target size, which is the harder case.
+Produced with the caps lifted, so these are the cost of the work rather than the
+cost of refusing it.
 
-## M2. Worker at 11,794,672
-
-Measured with all six caps lifted. "main" is `projectStoredContent` on the main
-thread in the same process; "worker" is a real `worker_threads` worker running
-the same function with no `resourceLimits`.
-
-| Shape | data | main | worker | worker heap | outcome |
+| Shape | data | parse | serialize | total | markdown |
 |---|---|---|---|---|---|
-| one huge code block | 11.79 MB | 1,046 ms | 880 ms | 41 MiB | `unavailable` (`oversize_inline`) |
-| deep nesting (40 levels) | 11.79 MB | 279 ms | 281 ms | 25 MiB | `unavailable` (`document_too_complex`) |
-| many tiny blocks | 11.79 MB | > 300 s (did not finish) | — | — | — |
-| escape-dense text | 11.79 MB | > 300 s (did not finish) | — | — | — |
-| tables | 11.79 MB | > 420 s (did not finish) | — | — | — |
-| opaque-heavy | 11.79 MB | > 600 s (did not finish) | — | — | — |
+| one document block | 11.79 MB | 1,263 ms | 830 ms | **2.1 s** | 11.2 MiB |
+| block-dense, 1 MiB | 1.05 MB | 3,246 ms | 1,975 ms | 5.2 s | 628 KiB |
+| block-dense, 2 MiB | 2.10 MB | 6,019 ms | 3,636 ms | 9.7 s | 1.28 MiB |
 
-**The shape decides everything.** One 11.79 MB code block projects in under a
-second. The same bytes as hundreds of thousands of small blocks does not finish.
+**Cost tracks node count, not bytes.** One 11.79 MB block costs 2.1 s; 81,000
+small blocks in a 1 MiB note cost 5.2 s. Both stages scale linearly in block
+count — doubling 1 MiB to 2 MiB exactly doubles both timings — at roughly
+**62 µs per block** for parse and serialize together.
 
-### Block-count ladder (fixed shape, growing size)
+Extrapolated to an 11.79 MB note of ~850,000 small blocks: about **53 seconds**
+of CPU. Linear, not exponential, so it is a budget problem rather than an
+impossible one — but it is five times a 10-second request.
 
-| data | blocks | main-thread time | outcome |
-|---|---|---|---|
-| 32 KiB | 2,480 | 215 ms | `strict` |
-| 64 KiB | 5,211 | 250 ms | `serializer_fallback` |
-| 128 KiB | 10,620 | 483 ms | `unavailable` |
-| 256 KiB | 20,703 | 905 ms | `unavailable` |
-| 512 KiB | 40,868 | 1,892 ms | `unavailable` |
-| 1 MiB | 81,198 | 3,667 ms | `unavailable` |
-| 2 MiB | 157,439 | 13,985 ms | `unavailable` |
-
-Cost is close to linear in block count up to about half a megabyte and turns
-clearly superlinear after it: doubling from 1 MiB to 2 MiB costs 3.8×. Extending
-the ladder to 11.79 MB — roughly 850,000 blocks — is not a matter of waiting a
-little longer.
-
-This is the finding that blocks slice 5 as currently scoped: **a note at
-Notesnook's byte ceiling made of many small blocks cannot be projected inside a
-10-second request budget, on the main thread or in the worker.** Moving it off
-the main thread protects the event loop; it does not make the work finish.
+Earlier in this pass I wrote that the block-dense shapes "did not finish". That
+was wrong: those runs were being refused at validation and I was timing the
+refusal path. With the caps lifted the work completes and scales linearly. The
+correction is recorded here rather than quietly replaced.
 
 ## What this means for the flip
 
-- Raising the byte bound alone is not enough: for the block-heavy shapes, the
-  time to project, not the size, is the binding constraint.
-- The 30,000-node cap and the 64-level depth cap are structural refusals that a
-  large real note can exceed, so they cannot simply stay.
-- Two shapes that hurt are the ones a person actually produces by pasting a long
-  document into the editor, which is exactly the case #337 exists to stop
-  refusing.
+- The byte bound is not the binding constraint for block-heavy notes; **the node
+  count is**. Raising `STORED_CONTENT_READ_BYTES` alone lifts caps 1–3 and leaves
+  4–7 refusing the same notes.
+- Caps 4 and 5 are what a real pasted document meets first, and both are far
+  below anything Notesnook imposes.
+- A note is only projectable inside a request budget when it is text-dense. A
+  block-dense note at the byte ceiling needs a different execution strategy —
+  chunking across jobs, an incremental serializer, or a resumable projection —
+  none of which slice 5 currently contains.
 
 ## Still to run
 
-- M3 transfer cost, M4 residual main-thread cost, M5 RSS peak (one large read,
-  32 concurrent, background small reads), M6 small-read p99 while one job runs.
-- Whether the superlinear term is the parser or the Markdown serializer. Until
-  that is known, the fix could be anywhere from a different serializer to
-  chunking a document across jobs.
+- M1 (main-thread baseline at 262,144), M3 (transfer cost), M4 (residual
+  main-thread cost), M5 (RSS peak), M6 (small-read p99 under load).
+- Whether the ~62 µs per block can be reduced enough to fit a block-dense note at
+  the ceiling inside a request budget, or whether it needs the chunking design.
