@@ -2510,7 +2510,7 @@ type SnapshotView = {
   readonly kind: "view";
   readonly note: Record<string, unknown>;
   readonly contentRefusal: unknown;
-  /** Dropped before a wait, so nothing holds a large row across it. */
+  /** Dropped before a wait, so this read holds no large row across it. */
   content?: unknown;
   readonly large: boolean;
 };

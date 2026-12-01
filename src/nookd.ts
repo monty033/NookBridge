@@ -744,8 +744,9 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   // the rows in flight — every read fetches and measures its row before it can take
   // the permit, and reads fetch in parallel, so any number of rows can be mid-fetch.
   // What keeps a row out of the wait is the read's own drop before it parks; the
-  // census keeps its row instead, because it has no snapshot to retake, and the
-  // worker keeps the copy it was handed.
+  // census keeps its row instead, because it has no snapshot to retake. The one
+  // copy that can outlive a permit is a worker's: a timed-out projection settles
+  // before `terminate()` finishes, so the dying worker still holds it for a while.
   //
   // The deadline a read's wait uses is the one the server derived for that specific
   // request, so the wait cannot outlast the request that is waiting for it; failing

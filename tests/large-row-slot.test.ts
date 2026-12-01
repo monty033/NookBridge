@@ -444,9 +444,11 @@ describe("a second snapshot that cannot be read", () => {
 describe("the row a parked read fetched", () => {
   it("is not reachable once the wait begins", async () => {
     // The re-read test pins that a parked read takes a second snapshot. This pins
-    // the reason it has to: the row it fetched is gone before the wait starts.
-    // Key the re-read on `waited` instead and the drop could be deleted with this
-    // still failing to notice — the row would be resident for the whole wait.
+    // the reason it has to: the row it fetched is gone before the wait starts. Key
+    // the re-read on `waited` instead and this is the only test that notices the
+    // drop being deleted — the row would be resident for the whole wait.
+    //
+    // The flag sticks for the rest of the run, because the suite shares one process.
     setFlagsFromString("--expose-gc");
     const collect = runInNewContext("gc") as () => void;
 

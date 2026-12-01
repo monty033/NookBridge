@@ -1,10 +1,11 @@
 /**
  * One-permit gate for materializing a large stored row on the main thread.
  *
- * A read that keeps a large row holds the permit until its answer is ready — from
- * just before its projection if it got the permit straight away, from just before
- * its second snapshot if it had to park first — and gives it back early if the row
- * shrank under that wait and no longer needs the slot.
+ * A read whose large row reaches the projection holds the permit until its answer
+ * is ready — from just before that projection if it got the permit straight away,
+ * from just before its second snapshot if it had to park first, since that snapshot
+ * is taken under the permit too. A read that finds the row shrank under its wait
+ * gives the permit back before the projection runs.
  *
  * The gate bounds the rows held *under the permit*, which is one. It does not bound
  * the rows in flight: every read fetches and measures its row before it can take
