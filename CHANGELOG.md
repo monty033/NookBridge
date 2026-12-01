@@ -7,7 +7,7 @@ release entries describe the supported boundary at the time of the release.
 
 ### Added
 
-- At most one large row is held on the main thread at a time. A read whose
+- At most one large row is held under the main-thread slot at a time. A read whose
   stored row is over the main-thread budget takes a process-wide slot and holds it
   until its answer is built: from just before its projection if it got the slot
   straight away, from just before its second snapshot if it had to park first. The

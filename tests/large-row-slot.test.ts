@@ -150,12 +150,20 @@ describe("the large row slot on notes.get", () => {
   });
 
   it("drops the row, waits, and answers from a re-taken snapshot", async () => {
-    // The point of the re-read: the answer must describe the revision the
-    // snapshot was taken at, not a body from before the wait.
+    // The point of the re-read: the answer must describe the second snapshot —
+    // its body *and* its revision. The two snapshots carry different revisions so
+    // that answering from the first one cannot pass.
     const taken = permit();
     let waited = 0;
     const { runtime: r, reads } = runtime({
-      snapshots: [snapshot(envelope("before")), snapshot(envelope("after"))],
+      snapshots: [
+        snapshot(envelope("before")),
+        snapshot(envelope("after"), {
+          ...METADATA,
+          title: "Title after the wait",
+          revision: `rev_${"1".repeat(32)}`,
+        }),
+      ],
       slot: {
         tryAcquire: () => undefined,
         wait: async () => {
@@ -170,6 +178,8 @@ describe("the large row slot on notes.get", () => {
     expect(reads).toHaveLength(2);
     expect(response.result.contentStatus).toBe("ok");
     expect(response.result.markdown).toContain("after");
+    expect(response.result.note.title).toBe("Title after the wait");
+    expect(response.result.note.revision).toBe(`rev_${"1".repeat(32)}`);
     expect(taken.state.released).toBe(1);
   });
 

@@ -14,9 +14,11 @@
  * own drop before it parks; the census keeps its row instead, because it has no
  * snapshot to retake.
  *
- * Reads at or below `MAIN_THREAD_ROW_CHARS` never take it, and neither does a read
- * that stops on a locked or refused note: the gate is there to bound the rows whose
- * size is what makes concurrency dangerous, not to serialize work.
+ * A read whose first snapshot is at or below `MAIN_THREAD_ROW_CHARS` never takes it,
+ * and neither does one whose first snapshot is locked or refused: the gate is there
+ * to bound the rows whose size is what makes concurrency dangerous, not to serialize
+ * work. A read that parked takes the permit before its second snapshot, and holds it
+ * through a locked or refused answer unless the row shrank and it released early.
  *
  * Waiting gives up at a deadline rather than blocking: a read that cannot get
  * the permit before its request deadline answers `unavailable`, which is a
