@@ -225,9 +225,11 @@ export interface RpcHandlerRuntimeLike {
    */
   readonly requestDeadline?: number;
   /**
-   * The one-permit slot a large stored row holds while it is projected. Absent
-   * means no gate: a read takes no permit and behaves as it did before the slot
-   * existed, which is what an embedder that never projects large rows wants.
+   * The one-permit slot a large stored row holds while it is on the main thread:
+   * from just before its projection, or from just before the second snapshot of a
+   * read that had to park. Absent means no gate: a read takes no permit and
+   * behaves as it did before the slot existed, which is what an embedder that
+   * never projects large rows wants.
    */
   readonly largeRowSlot?: Readonly<{
     tryAcquire(): LargeRowPermit | undefined;
@@ -2352,11 +2354,10 @@ async function runNotesGet(
       // and `inspect` re-checks both. A read that took the permit straight away
       // still has its row and does not pay for a second one.
       let view = first;
-      // Keyed on the row being gone, not on `waited`. This is what makes the drop
-      // load-bearing: delete `dropSnapshotRow` and the read serves the row it
-      // parked with, which fails a test. Key it on `waited` as well and the drop
-      // becomes decorative again — the row would stay resident for the whole wait
-      // with every test still green.
+      // Keyed on the row being gone, not on `waited`. Keyed on `waited` alone the
+      // drop could be deleted and only one test would notice — the one that watches
+      // whether the row is still reachable once the wait begins. Keyed like this,
+      // deleting the drop also serves the parked snapshot, which several tests see.
       if (first.content === undefined) {
         const second = await inspect();
         if (!isSnapshotView(second)) return second;
@@ -2504,7 +2505,7 @@ function readMainThreadRowBudget(runtime: RpcHandlerRuntimeLike): number {
   return MAIN_THREAD_ROW_CHARS;
 }
 
-/** A snapshot reduced to what may still be reachable after the read returns. */
+/** A snapshot reduced to what the read still uses — across its wait, the row is not one of them. */
 type SnapshotView = {
   readonly kind: "view";
   readonly note: Record<string, unknown>;

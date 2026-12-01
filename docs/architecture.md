@@ -47,32 +47,35 @@ row large enough to need the slot is refused before it gets here. The gate is
 therefore exercised only by tests and by a host that injects a smaller budget
 until #337 raises that refusal.
 
-A row over that budget also takes the process-wide large row slot. The gate limits
-how many large rows are *kept* across the wait and through the projection, not how
-many are fetched: every read fetches and measures its row first, reads run in
-parallel under the shared read lock, and a read carries its row from that fetch
-until it either becomes the holder or drops it to park. So the heap holds the
-holder's row plus whatever each still-arriving read is carrying — bounded by
-request admission, not by one. The census is the documented exception: it has no
-snapshot to retake, so it keeps its row for as long as it waits, alongside the
-holder's. A read that finds the slot held cannotanswer `busy` — that answer belongs to the wire body protocol, and a caller that
-made no offer never entered it. It drops the row it fetched, waits for the slot
-under the request budget it already has, and re-takes the snapshot, which re-checks
-the revision and the lock; a row that shrank while it waited is projected from the
-row it re-took and the slot is given back before that projection runs, because a
-row under the budget must not keep the next read waiting. If the request budget runs out first, the read
-answers `unavailable`, which is true: this daemon could not produce the body in
-time.
+A row over that budget also takes the process-wide large row slot. The gate bounds
+the rows held *under the permit*, which is one. It does not bound the rows in
+flight: every read fetches and measures its row before it can take the permit,
+reads run in parallel under the shared read lock, and nothing here limits how many
+are being fetched. What keeps a row out of the wait is the read's own drop before
+it parks. The census is the documented exception — it has no snapshot to retake, so
+it keeps its row for as long as it waits, alongside the permit holder's.
+
+A read that finds the slot held cannot answer `busy`: that answer belongs to the
+wire body protocol, and a caller that made no offer never entered it. It drops the
+row it fetched, waits for the slot under the request budget it already has, and
+takes the permit when it arrives. Only then does it re-take the snapshot, which
+re-checks the revision and the lock; a row that shrank while it waited is projected
+from the row it re-took, and the permit is given back before that projection runs,
+because a row under the budget must not keep the next read waiting. If the request
+budget runs out first, the read answers `unavailable`, which is true: this daemon
+could not produce the body in time.
 
 Whether a read waits is decided by the row it fetched. A read that takes the
 permit straight away keeps that row and does not re-read. A read that has to wait
-drops its row before parking, takes the permit when it arrives, and only then takes
-a second snapshot — so the permit is never held across the wait, and the row it
-drops is gone before the wait begins. If the row shrank by then, the permit goes
-back before the projection runs. The slot bounds that wait;
-it does not bound the projection that follows it, so a granted read can still run
-past its request — its worker has its own deadline, and the server's timeout drops
-the response either way.
+drops its row before parking and waits; the permit it is later given covers its
+second snapshot, which re-checks the revision and the lock before the projection
+runs. So the permit is never held across the wait, and the row it drops is gone
+before that wait begins. If the row shrank by then, the permit goes back before the
+projection runs.
+
+The slot bounds that wait; it does not bound the projection that follows it, so a
+granted read can still run past its request — its worker has its own deadline, and
+the server's timeout drops the response either way.
 
 The main thread keeps everything that is a decision: the lock check, the content
 refusal, the response preflight and the write path. The worker receives the

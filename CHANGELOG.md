@@ -7,22 +7,24 @@ release entries describe the supported boundary at the time of the release.
 
 ### Added
 
-- One large row kept at a time on the main thread. A read whose stored row is over
-  the main-thread budget holds a process-wide slot from just before its projection
-  until its answer is built. The gate limits rows _kept_ across the wait and the
-  projection, not rows fetched: every read fetches and measures its row first,
-  reads run in parallel, and a read carries its row from that fetch until it either
-  takes the slot or drops the row to park. A read that has to wait drops its row
-  before parking, waits against that request's own deadline, and takes a second
-  snapshot once the permit arrives — which re-checks the revision and the lock —
-  instead of queueing with the row in memory; a permit that arrives after the
-  request was abandoned is released without re-reading. A read that takes the slot
-  straight away keeps the row it already has and does not re-read, and one whose
-  row shrank under the wait gives the slot back before its projection runs. The
-  census keeps its own row while it waits, because it has no snapshot to retake.
-  Callers that did not negotiate a body still never see
-  `busy`. The lock and refusal decisions run before the gate, so a locked note
-  never waits for a permit and is never reported as a failed read.
+- At most one large row is projected on the main thread at a time. A read whose
+  stored row is over the main-thread budget takes a process-wide slot and holds it
+  until its answer is built: from just before its projection if it got the slot
+  straight away, from just before its second snapshot if it had to park first. The
+  gate bounds the rows held under the slot, which is one; it does not bound the rows
+  in flight, because every read fetches and measures its row before it can take the
+  slot and reads run in parallel. What keeps a row out of the wait is the read's own
+  drop before it parks.
+- A read that has to wait drops its row before parking, waits against that request's
+  own deadline, and takes a second snapshot once the slot arrives — which re-checks
+  the revision and the lock — instead of queueing with the row in memory. A slot that
+  arrives after the request was abandoned is released without re-reading. A read that
+  takes it straight away keeps the row it already has and does not re-read, and one
+  whose row shrank under the wait gives the slot back before its projection runs.
+- The census keeps its own row while it waits, because it has no snapshot to retake.
+  Callers that did not negotiate a body still never see `busy`. The lock and refusal
+  decisions run before the gate, so a locked note never waits for a permit and is
+  never reported as a failed read.
 - Two routing numbers instead of one: `WORKER_ROUTING_CHARS` (32,768) decides when
   a row is worth handing to the worker, `MAIN_THREAD_ROW_CHARS` (262,144) decides
   when a row projected here must hold the slot. The second is inert until the read

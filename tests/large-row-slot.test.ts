@@ -1,5 +1,8 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as yieldMacrotask } from "node:timers/promises";
 import { performance as nodePerformance } from "node:perf_hooks";
+import { runInNewContext } from "node:vm";
+import { setFlagsFromString } from "node:v8";
 
 import { describe, expect, it } from "vitest";
 
@@ -435,5 +438,49 @@ describe("a second snapshot that cannot be read", () => {
     expect((response as { error?: { code?: string } }).error?.code).toBe("not_found");
     expect(reads).toHaveLength(2);
     expect(taken.state.released).toBe(1);
+  });
+});
+
+describe("the row a parked read fetched", () => {
+  it("is not reachable once the wait begins", async () => {
+    // The re-read test pins that a parked read takes a second snapshot. This pins
+    // the reason it has to: the row it fetched is gone before the wait starts.
+    // Key the re-read on `waited` instead and the drop could be deleted with this
+    // still failing to notice — the row would be resident for the whole wait.
+    setFlagsFromString("--expose-gc");
+    const collect = runInNewContext("gc") as () => void;
+
+    const taken = permit();
+    let firstRow: WeakRef<object> | undefined;
+    let reachableInWait: boolean | undefined;
+    const r = {
+      search: async () => [],
+      mainThreadRowChars: 10,
+      workerRoutingChars: 10,
+      readOnly: {
+        readNoteSnapshot: async () => {
+          // Built here, so no other reference outlives this call.
+          const content = { type: "tiptap", data: `<p>${"x".repeat(400)}</p>` };
+          firstRow ??= new WeakRef(content);
+          return { metadata: METADATA, content };
+        },
+      },
+      largeRowSlot: {
+        tryAcquire: () => undefined,
+        wait: async () => {
+          // A WeakRef keeps its target alive for the rest of the job that created
+          // it, so let that job end before asking the collector.
+          await yieldMacrotask();
+          collect();
+          reachableInWait = firstRow?.deref() !== undefined;
+          return taken.value;
+        },
+      },
+    } as unknown as RpcHandlerRuntimeLike;
+
+    const response = await handleRpcRequest(GET, r, createReadWriteNoDeleteServicePolicy());
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(reachableInWait).toBe(false);
+    expect(response.result.contentStatus).toBe("ok");
   });
 });

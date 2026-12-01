@@ -736,22 +736,21 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
       DEFAULT_SERVICE_ABUSE_BOUNDS.requestTimeoutMs - PROJECTION_WORKER_DEADLINE_MARGIN_MS,
     ),
   });
-  // One permit for a large stored row, process-wide: a read that materialises a
-  // row over MAIN_THREAD_ROW_CHARS holds it from just before its projection until
-  // its answer is built. The gate bounds the rows *kept* across the wait and the
-  // projection, not the rows fetched — every read fetches and measures its row
-  // before it can take the permit, and reads fetch in parallel, so what is in the
-  // heap at any moment is the holder's row plus whatever each still-arriving read
-  // is carrying towards its own drop.
+  // One permit for a large stored row, process-wide. A read holds it until its
+  // answer is built: from just before its projection if it got the permit straight
+  // away, from just before its second snapshot if it had to park first.
   //
-  // A read that cannot take the permit has already dropped its row by then, so it
-  // waits here holding metadata and nothing else. The census is the exception: it
-  // has no snapshot to retake, so it keeps its row for as long as it waits, and
-  // the worker keeps the copy it was handed.
+  // The gate bounds the rows held under the permit, which is one. It does not bound
+  // the rows in flight — every read fetches and measures its row before it can take
+  // the permit, and reads fetch in parallel, so any number of rows can be mid-fetch.
+  // What keeps a row out of the wait is the read's own drop before it parks; the
+  // census keeps its row instead, because it has no snapshot to retake, and the
+  // worker keeps the copy it was handed.
   //
-  // The deadline a wait uses is the one the server derived for that specific
-  // request, so the wait cannot outlast the request that is waiting for it; the
-  // budget below is only the fallback for an embedder that sets no deadline.
+  // The deadline a read's wait uses is the one the server derived for that specific
+  // request, so the wait cannot outlast the request that is waiting for it; failing
+  // that, `DEFAULT_LARGE_ROW_WAIT_MS`. `largeRowWaitMs` below goes only to the census
+  // route, where it is the only budget there is.
   //
   // The slot bounds the wait, not the work after it: once a read has the permit
   // its projection runs under the worker's own deadline, and its answer can still

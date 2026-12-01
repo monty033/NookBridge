@@ -1,16 +1,21 @@
 /**
  * One-permit gate for materializing a large stored row on the main thread.
  *
- * A read that keeps a large row holds the permit from just before its projection
- * until its answer is ready — or until it finds the row shrank under a wait and
- * no longer needs the slot. The row is fetched and measured before the permit can
- * be taken, so a read holds a row of its own from that fetch until it either
- * becomes the holder or drops it to park, and reads fetch in parallel under the
- * shared read lock. What the gate bounds is how many large rows are *kept* across
- * the wait and through the projection: the holder's, plus any row a read is still
- * carrying towards its own drop. Reads below
- * `MAIN_THREAD_ROW_CHARS` never take it: the gate is there to bound the rows
- * whose size is what makes concurrency dangerous, not to serialize work.
+ * A read that keeps a large row holds the permit until its answer is ready — from
+ * just before its projection if it got the permit straight away, from just before
+ * its second snapshot if it had to park first — and gives it back early if the row
+ * shrank under that wait and no longer needs the slot.
+ *
+ * The gate bounds the rows held *under the permit*, which is one. It does not bound
+ * the rows in flight: every read fetches and measures its row before it can take
+ * the permit, reads fetch in parallel under the shared read lock, and nothing here
+ * limits how many are being fetched. What keeps rows out of the wait is the read's
+ * own drop before it parks; the census keeps its row instead, because it has no
+ * snapshot to retake.
+ *
+ * Reads at or below `MAIN_THREAD_ROW_CHARS` never take it, and neither does a read
+ * that stops on a locked or refused note: the gate is there to bound the rows whose
+ * size is what makes concurrency dangerous, not to serialize work.
  *
  * Waiting gives up at a deadline rather than blocking: a read that cannot get
  * the permit before its request deadline answers `unavailable`, which is a
