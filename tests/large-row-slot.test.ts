@@ -98,7 +98,7 @@ describe("the large row slot on notes.get", () => {
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(acquired).toBe(1);
     expect(response.result.contentStatus).toBe("ok");
-    // Exactly once: the permit is not also released on the way out of the wait.
+    // Released exactly once, by the `finally` on the way out of the read.
     expect(taken.state.released).toBe(1);
   });
 
@@ -399,9 +399,11 @@ describe("a throw after the permit is taken", () => {
       worker: { project: async () => null as never },
     });
     const response = await handleRpcRequest(GET, r, createReadWriteNoDeleteServicePolicy());
-    // The handler's outer catch turns it into a refusal rather than a rejection;
-    // what matters here is that the permit came back on the way out.
+    // The throw reaches the handler's outer catch, which answers `invalid_request`
+    // — the wrong category for a failed port, and not this slice's problem. The
+    // point here is that the permit came back on the way out.
     expect(response.ok).toBe(false);
+    expect((response as { error?: { code?: string } }).error?.code).toBe("invalid_request");
     expect(taken.state.released).toBe(1);
   });
 });
@@ -428,7 +430,9 @@ describe("a second snapshot that cannot be read", () => {
       slot: { tryAcquire: () => undefined, wait: async () => taken.value },
     });
     const response = await handleRpcRequest(GET, r, createReadWriteNoDeleteServicePolicy());
+    // An unreadable snapshot is refused like a missing note, from inside the `try`.
     expect(response.ok).toBe(false);
+    expect((response as { error?: { code?: string } }).error?.code).toBe("not_found");
     expect(reads).toHaveLength(2);
     expect(taken.state.released).toBe(1);
   });

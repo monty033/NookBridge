@@ -1,10 +1,14 @@
 /**
  * One-permit gate for materializing a large stored row on the main thread.
  *
- * A read that keeps a large row holds the permit from just after the snapshot —
- * which it has already fetched and measured, so a contended read holds two rows
- * for as long as its `tryAcquire` takes — through the projection to the moment the
- * answer is ready. Reads below
+ * A read that keeps a large row holds the permit from just before its projection
+ * until its answer is ready — or until it finds the row shrank under a wait and
+ * no longer needs the slot. The row is fetched and measured before the permit can
+ * be taken, so a read holds a row of its own from that fetch until it either
+ * becomes the holder or drops it to park, and reads fetch in parallel under the
+ * shared read lock. What the gate bounds is how many large rows are *kept* across
+ * the wait and through the projection: the holder's, plus any row a read is still
+ * carrying towards its own drop. Reads below
  * `MAIN_THREAD_ROW_CHARS` never take it: the gate is there to bound the rows
  * whose size is what makes concurrency dangerous, not to serialize work.
  *

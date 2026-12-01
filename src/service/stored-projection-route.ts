@@ -4,8 +4,9 @@
  *
  * The read path keeps its own copy of this decision because it owns something
  * this cannot: a snapshot it can drop and retake. A caller here holds the row it
- * already fetched while it waits, so two rows are briefly resident — the holder's
- * and the waiter's. That is why a caller with no snapshot to retake must treat
+ * already fetched for as long as it waits — up to the wait budget, not briefly —
+ * alongside the holder's row, because it has nothing to re-take and so cannot let
+ * the row go. That is why a caller with no snapshot to retake must treat
  * `undefined` as "could not project" rather than decoding the row inline, which
  * would put the row back on this thread with no permit at all.
  */

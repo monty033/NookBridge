@@ -737,14 +737,19 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
     ),
   });
   // One permit for a large stored row, process-wide: a read that materialises a
-  // row over MAIN_THREAD_ROW_CHARS holds it until its answer is built. The row is
-  // fetched and measured before the permit can be taken, so a read that has to
-  // wait holds two rows briefly and drops its own before parking; after that one
-  // row of that size is held for the main thread.
-  // The census holds its own row while it waits for this one; the worker keeps
-  // the copy it was handed. A read that
-  // cannot take it drops its row and waits here rather than queueing with it. The
-  // deadline it waits against is the one the server derived for that specific
+  // row over MAIN_THREAD_ROW_CHARS holds it from just before its projection until
+  // its answer is built. The gate bounds the rows *kept* across the wait and the
+  // projection, not the rows fetched — every read fetches and measures its row
+  // before it can take the permit, and reads fetch in parallel, so what is in the
+  // heap at any moment is the holder's row plus whatever each still-arriving read
+  // is carrying towards its own drop.
+  //
+  // A read that cannot take the permit has already dropped its row by then, so it
+  // waits here holding metadata and nothing else. The census is the exception: it
+  // has no snapshot to retake, so it keeps its row for as long as it waits, and
+  // the worker keeps the copy it was handed.
+  //
+  // The deadline a wait uses is the one the server derived for that specific
   // request, so the wait cannot outlast the request that is waiting for it; the
   // budget below is only the fallback for an embedder that sets no deadline.
   //

@@ -47,14 +47,15 @@ row large enough to need the slot is refused before it gets here. The gate is
 therefore exercised only by tests and by a host that injects a smaller budget
 until #337 raises that refusal.
 
-A row over that budget also holds the process-wide large row slot until its answer
-is built. The read fetches and measures the row before it can take the permit, so
-a read that finds the slot held holds its own row until it learns that — briefly
-two rows of that size are in the heap, and it is the second one that is dropped
-before the wait. After that only the permit holder's row remains. The census is
-the documented exception: it holds no snapshot to retake, so its row and the
-permit holder's can be resident together. A read that finds the slot held cannot
-answer `busy` — that answer belongs to the wire body protocol, and a caller that
+A row over that budget also takes the process-wide large row slot. The gate limits
+how many large rows are *kept* across the wait and through the projection, not how
+many are fetched: every read fetches and measures its row first, reads run in
+parallel under the shared read lock, and a read carries its row from that fetch
+until it either becomes the holder or drops it to park. So the heap holds the
+holder's row plus whatever each still-arriving read is carrying — bounded by
+request admission, not by one. The census is the documented exception: it has no
+snapshot to retake, so it keeps its row for as long as it waits, alongside the
+holder's. A read that finds the slot held cannotanswer `busy` — that answer belongs to the wire body protocol, and a caller that
 made no offer never entered it. It drops the row it fetched, waits for the slot
 under the request budget it already has, and re-takes the snapshot, which re-checks
 the revision and the lock; a row that shrank while it waited is projected from the
@@ -63,10 +64,12 @@ row under the budget must not keep the next read waiting. If the request budget 
 answers `unavailable`, which is true: this daemon could not produce the body in
 time.
 
-Whether a read waits is decided by the row this read fetched: over the budget, it
-holds the permit from that snapshot until its answer. A read that takes the permit
-straight away keeps the row it already has and does not re-read; only a read that
-has to wait drops its row and takes a second snapshot. The slot bounds that wait;
+Whether a read waits is decided by the row it fetched. A read that takes the
+permit straight away keeps that row and does not re-read. A read that has to wait
+drops its row before parking, takes the permit when it arrives, and only then takes
+a second snapshot — so the permit is never held across the wait, and the row it
+drops is gone before the wait begins. If the row shrank by then, the permit goes
+back before the projection runs. The slot bounds that wait;
 it does not bound the projection that follows it, so a granted read can still run
 past its request — its worker has its own deadline, and the server's timeout drops
 the response either way.

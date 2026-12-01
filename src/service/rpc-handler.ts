@@ -2320,6 +2320,7 @@ async function runNotesGet(
     if (permit === undefined) {
       // Park without the row. A read that gets the permit straight away keeps
       // it: dropping it there would cost a second snapshot on every large read.
+      // The re-read is keyed on this drop, so removing it cannot pass unnoticed.
       dropSnapshotRow(first);
       permit = await slot.wait(deadline);
       if (permit === undefined) {
@@ -2351,9 +2352,11 @@ async function runNotesGet(
       // and `inspect` re-checks both. A read that took the permit straight away
       // still has its row and does not pay for a second one.
       let view = first;
-      // Keyed on the row being gone, not on `waited`: these must not drift apart,
-      // because a read that re-used `first` here would serve the snapshot it
-      // parked with and keep that row resident for the whole wait.
+      // Keyed on the row being gone, not on `waited`. This is what makes the drop
+      // load-bearing: delete `dropSnapshotRow` and the read serves the row it
+      // parked with, which fails a test. Key it on `waited` as well and the drop
+      // becomes decorative again — the row would stay resident for the whole wait
+      // with every test still green.
       if (first.content === undefined) {
         const second = await inspect();
         if (!isSnapshotView(second)) return second;
@@ -2502,7 +2505,7 @@ function readMainThreadRowBudget(runtime: RpcHandlerRuntimeLike): number {
 }
 
 /** A snapshot reduced to what may still be reachable after the read returns. */
-export type SnapshotView = {
+type SnapshotView = {
   readonly kind: "view";
   readonly note: Record<string, unknown>;
   readonly contentRefusal: unknown;
@@ -2512,8 +2515,8 @@ export type SnapshotView = {
 };
 
 /**
- * Let go of a row this read is about to wait for. Once this returns, the re-read
- * below is the only way that read can answer with content.
+ * Let go of a row this read is about to wait for. Its caller keys the second
+ * snapshot on the row being gone, so this and the re-read cannot drift apart.
  */
 function dropSnapshotRow(view: SnapshotView): void {
   view.content = undefined;
@@ -2540,7 +2543,11 @@ function isLoadedNoteSnapshot(
 /** Fallback wait for the slot when a host supplies neither a deadline nor a budget. */
 const DEFAULT_LARGE_ROW_WAIT_MS = 8_000;
 
-/** Absolute deadline of the request being answered, when the host sets one. */
+/**
+ * Absolute deadline of the request being answered: the host's when it set one,
+ * otherwise this runtime's own, otherwise `clockNow()` plus the fallback wait.
+ * Something always comes back, so every read has a deadline to wait against.
+ */
 function readRequestDeadline(runtime: RpcHandlerRuntimeLike, override?: number): number {
   if (typeof override === "number" && Number.isFinite(override)) return override;
   try {
