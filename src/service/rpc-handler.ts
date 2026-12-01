@@ -217,7 +217,8 @@ export interface RpcHandlerRuntimeLike {
    */
   readonly largeRowWaitMs?: number;
   /**
-   * Absolute epoch-ms deadline for the request being answered. The host that
+   * Absolute deadline for the request being answered, on the same clock as the
+   * gate (`performance.now()`). The host that
    * dispatched the request sets it, so a read that parks for the slot waits
    * against the time it actually has rather than a fresh budget measured from
    * the moment it parked.
@@ -230,7 +231,7 @@ export interface RpcHandlerRuntimeLike {
    */
   readonly largeRowSlot?: Readonly<{
     tryAcquire(): LargeRowPermit | undefined;
-    /** Waits for the slot until the given epoch-ms deadline; `undefined` on miss. */
+    /** Waits until the given deadline (`performance.now()`); `undefined` on miss. */
     wait(deadline: number): Promise<LargeRowPermit | undefined>;
   }>;
   /** Refresh resolver backed by the daemon's full notebook hierarchy projection. */
@@ -318,7 +319,7 @@ export interface RpcHandlerOptions {
    */
   readonly markdownBodyBytes?: number;
   /**
-   * Absolute epoch-ms deadline for this request, set by the server that
+   * Absolute deadline for this request, set by the server that
    * dispatched it. A read that parks for the large row slot waits against this
    * rather than starting a fresh budget when it parks. Absent: the runtime's own
    * deadline, or the default wait.
@@ -2333,6 +2334,15 @@ async function runNotesGet(
         return noteReadEnvelope(id, note, read);
       }
     }
+    // Released exactly once, whether the read finishes, returns early or throws:
+    // the gate is idempotent, but a permit released twice is a permit whose
+    // lifetime nobody can reason about from the call sites.
+    let released = false;
+    const releasePermit = (): void => {
+      if (released) return;
+      released = true;
+      permit?.release();
+    };
     try {
       // A permit that arrives after this request's own deadline is a permit for
       // an answer nobody is waiting for: doing the work would occupy the slot,
@@ -2342,14 +2352,19 @@ async function runNotesGet(
         read = { contentStatus: "unavailable", contentReason: "read_failed" };
         return noteReadEnvelope(id, note, read);
       }
-      // Only a read that parked needs the second snapshot: it checks revision and
-      // lock again, and the row it just dropped may have changed under the wait.
-      // A read that took the permit straight away still has the row it fetched.
+      // The row this read parked with is gone, which is what makes it re-read:
+      // the snapshot it dropped may have been written or locked during the wait,
+      // and `inspect` re-checks both. A read that took the permit straight away
+      // still has its row and does not pay for a second one.
       let view = first;
-      if (waited) {
+      if (first.content === undefined) {
         const second = await inspect();
         if (!isSnapshotView(second)) return second;
         view = second;
+        // The note shrank under the wait: this read re-took it precisely to find
+        // that out, and a row that no longer needs the slot must not hold it —
+        // the next read would wait behind a row that is not there.
+        if (!second.large) releasePermit();
       }
       note = view.note;
       read = await readBoundedNoteContent(
@@ -2363,7 +2378,7 @@ async function runNotesGet(
       );
       return noteReadEnvelope(id, note, read);
     } finally {
-      permit.release();
+      releasePermit();
     }
   }
   return noteReadEnvelope(id, note, read);
@@ -2530,14 +2545,7 @@ function isLoadedNoteSnapshot(
 /** Fallback wait for the slot when a host supplies neither a deadline nor a budget. */
 const DEFAULT_LARGE_ROW_WAIT_MS = 8_000;
 
-/**
- * The large row slot, or nothing when this runtime has none.
- *
- * A slot that cannot even be read is no slot: the read proceeds ungated rather
- * than failing, because the gate exists to bound memory, not to admit requests.
- */
-
-/** Absolute epoch-ms deadline of the request being answered, when the host sets one. */
+/** Absolute deadline of the request being answered, when the host sets one. */
 function readRequestDeadline(runtime: RpcHandlerRuntimeLike, override?: number): number {
   if (typeof override === "number" && Number.isFinite(override)) return override;
   try {
@@ -2580,6 +2588,12 @@ function readWorkerRoutingChars(runtime: RpcHandlerRuntimeLike): number {
   return WORKER_ROUTING_CHARS;
 }
 
+/**
+ * The large row slot, or nothing when this runtime has none.
+ *
+ * A slot that cannot even be read is no slot: the read proceeds ungated rather
+ * than failing, because the gate exists to bound memory, not to admit requests.
+ */
 function readLargeRowSlot(runtime: RpcHandlerRuntimeLike): RpcHandlerRuntimeLike["largeRowSlot"] {
   try {
     const slot = runtime.largeRowSlot;

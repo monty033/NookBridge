@@ -106,7 +106,7 @@ const REQUEST_DEADLINE_MARGIN_MS = 2_000;
  * from one clock compared against another is not a deadline, and the systems
  * clock can step.
  */
-function requestDeadline(requestTimeoutMs: number): number {
+export function requestDeadline(requestTimeoutMs: number): number {
   const budget = Math.max(1_000, requestTimeoutMs - REQUEST_DEADLINE_MARGIN_MS);
   return nodePerformance.now() + budget;
 }

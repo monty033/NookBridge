@@ -40,21 +40,23 @@ A read goes to the worker from its first attempt when the stored document is ove
 (which is what the retry after `oversize` does). A row at or under the routing
 threshold stays on the main thread: the handover would cost more than the work.
 
-The budget is unexercised in production today: the oldest live code path
-(`notes.get` without a declared body) refuses a row over 16,384 UTF-8 bytes, more
-than an order of magnitude under this budget, so nothing reaches the gate until
-#337 raises that refusal. The reader admits any row, so the gate is live under a
-reader that does — it is simply not reached by that path yet. Tests inject a small
-budget to exercise it.
+The budget is unreachable in the shipped daemon: every snapshot reader refuses a
+row over `STORED_CONTENT_READ_BYTES` (262,144 UTF-8 bytes), and this budget counts
+UTF-16 code units, which are never more than the UTF-8 bytes of the same text. A
+row large enough to need the slot is refused before it gets here. The gate is
+therefore exercised only by tests and by a host that injects a smaller budget
+until #337 raises that refusal.
 
 A row over that budget also holds the process-wide large row slot from the moment
-its snapshot is taken until its answer is built, so only one such row exists in
-the daemon's main-thread heap at a time. A read that finds the slot held cannot
+its snapshot is taken until its answer is built, so only one row of that size exists in the daemon's main-thread heap at a
+time. The census is the exception the route header states: it holds no snapshot to
+retake, so its row and a waiting read's can coexist. A read that finds the slot held cannot
 answer `busy` — that answer belongs to the wire body protocol, and a caller that
 made no offer never entered it. It drops the row it fetched, waits for the slot
 under the request budget it already has, and re-takes the snapshot, which re-checks
-the revision and the lock; a row that shrank while it waited is projected inline
-and the slot is given back at once. If the request budget runs out first, the read
+the revision and the lock; a row that shrank while it waited is projected from the
+row it re-took and the slot is given back before that projection runs, because a
+row under the budget must not keep the next read waiting. If the request budget runs out first, the read
 answers `unavailable`, which is true: this daemon could not produce the body in
 time.
 

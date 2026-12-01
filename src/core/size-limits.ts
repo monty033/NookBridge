@@ -332,9 +332,11 @@ export const WORKER_ROUTING_CHARS = 32_768;
  * A different question from {@link WORKER_ROUTING_CHARS}, and deliberately a
  * separate number: routing asks whether to hand a row over, this asks whether a
  * row that must be projected here is large enough to be worth serialising. A row
- * over this budget takes the process-wide large row slot; rows at or under it are
- * projected inline with no permit, because they are the size the main thread is
- * proven to project and a permit would cost more than it bounds.
+ * over this budget takes the process-wide large row slot; a row at or under it
+ * takes no permit, because it is the size the main thread is proven to project
+ * and a permit would cost more than it bounds. Being under this budget says
+ * nothing about routing: such a row is still a worker job if it is over
+ * `WORKER_ROUTING_CHARS`.
  *
  * Counted in UTF-16 code units of the stored `data` field. Equal to
  * `STORED_CONTENT_READ_BYTES` today by coincidence of the same fixture set, not

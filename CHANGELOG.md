@@ -21,13 +21,14 @@ release entries describe the supported boundary at the time of the release.
 - Two routing numbers instead of one: `WORKER_ROUTING_CHARS` (32,768) decides when
   a row is worth handing to the worker, `MAIN_THREAD_ROW_CHARS` (262,144) decides
   when a row projected here must hold the slot. The second is inert until the read
-  bound moves: the read path refuses a row over 16,384 bytes long before this
-  budget is reached.
+  bound moves: every snapshot reader refuses a row over `STORED_CONTENT_READ_BYTES`
+  (262,144 bytes), and this budget counts UTF-16 code units, which never exceed
+  the UTF-8 bytes of the same text.
 - The edit census classifies each visible note through the same route, so a corpus
   census no longer decodes every large note on the main thread. It keeps its own
   policy, and a note whose row it could not project is reported `unavailable`
-  rather than decoded inline with no permit, and it routes where a read routes even
-  when it gates elsewhere.
+  rather than decoded inline with no permit. It routes on `WORKER_ROUTING_CHARS`
+  and gates on `MAIN_THREAD_ROW_CHARS`, the same two numbers a read uses.
 - A projection worker for note reads. Decoding a stored document and serializing
   it to Markdown now run off the daemon's main thread, one job at a time. A read
   whose stored document is large is projected there from its first attempt, so

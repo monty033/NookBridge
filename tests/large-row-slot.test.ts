@@ -41,12 +41,13 @@ function runtime(options: {
   readonly slot?: RpcHandlerRuntimeLike["largeRowSlot"];
   readonly worker?: RpcHandlerRuntimeLike["projectionWorker"];
   readonly requestDeadline?: number;
+  readonly workerRoutingChars?: number;
 }) {
   const reads: number[] = [];
   const runtime: RpcHandlerRuntimeLike = {
     search: async () => [],
     mainThreadRowChars: ROW_BUDGET,
-    workerRoutingChars: ROW_BUDGET,
+    workerRoutingChars: options.workerRoutingChars ?? ROW_BUDGET,
     readOnly: {
       readNoteSnapshot: async () => {
         reads.push(reads.length);
@@ -229,16 +230,32 @@ describe("the large row slot on notes.get", () => {
     expect(taken.state.released).toBe(1);
   });
 
-  it("does not hold the permit when the row shrank while waiting", async () => {
+  it("gives the permit back before projecting a row that shrank while waiting", async () => {
+    // The wait was for a row over the budget. By the time the permit arrives the
+    // note is under it, so the slot is held for nothing: releasing it here keeps
+    // the next large read from queueing behind a row that is no longer there.
     const taken = permit();
+    const releasedAtProjection: number[] = [];
     const { runtime: r } = runtime({
       snapshots: [snapshot(envelope("large")), snapshot(envelope("x"))],
       slot: { tryAcquire: () => undefined, wait: async () => taken.value },
+      // A routing threshold low enough that the shrunk row still travels to the
+      // worker, so the projection is somewhere the release can be observed.
+      workerRoutingChars: 1,
+      worker: {
+        project: async (input) => {
+          releasedAtProjection.push(taken.state.released);
+          return projectStoredContent(input);
+        },
+      },
     });
     const response = await handleRpcRequest(GET, r, createReadWriteNoDeleteServicePolicy());
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(response.result.contentStatus).toBe("ok");
     expect(taken.state.released).toBe(1);
+    // The row went to the worker (it is over the routing threshold, which is this
+    // runtime's budget), and the slot was already back when it did.
+    expect(releasedAtProjection).toEqual([1]);
   });
 
   it("treats a slot that cannot be read as no slot", async () => {
@@ -386,5 +403,35 @@ describe("the deadline option", () => {
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(reads).toHaveLength(1);
     expect(response.result.contentStatus).toBe("unavailable");
+  });
+});
+
+describe("a second snapshot that cannot be read", () => {
+  it("refuses the read and still gives the permit back", async () => {
+    // Every port read between acquisition and the answer is guarded, so nothing
+    // on this path is expected to throw; the release sits in a `finally` because
+    // it cannot depend on that staying true. This is the closest reachable
+    // abnormal exit: the re-taken snapshot is unreadable, the read answers a
+    // refusal, and the permit is still back.
+    const taken = permit();
+    const hostile = new Proxy(
+      {},
+      {
+        getOwnPropertyDescriptor() {
+          throw new Error("unreadable metadata");
+        },
+        get() {
+          throw new Error("unreadable metadata");
+        },
+      },
+    );
+    const { runtime: r, reads } = runtime({
+      snapshots: [snapshot(envelope("large")), snapshot(envelope("large"), hostile as never)],
+      slot: { tryAcquire: () => undefined, wait: async () => taken.value },
+    });
+    const response = await handleRpcRequest(GET, r, createReadWriteNoDeleteServicePolicy());
+    expect(response.ok).toBe(false);
+    expect(reads).toHaveLength(2);
+    expect(taken.state.released).toBe(1);
   });
 });
