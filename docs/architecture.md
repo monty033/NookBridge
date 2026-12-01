@@ -47,10 +47,13 @@ row large enough to need the slot is refused before it gets here. The gate is
 therefore exercised only by tests and by a host that injects a smaller budget
 until #337 raises that refusal.
 
-A row over that budget also holds the process-wide large row slot from the moment
-its snapshot is taken until its answer is built, so only one row of that size exists in the daemon's main-thread heap at a
-time. The census is the exception the route header states: it holds no snapshot to
-retake, so its row and a waiting read's can coexist. A read that finds the slot held cannot
+A row over that budget also holds the process-wide large row slot until its answer
+is built. The read fetches and measures the row before it can take the permit, so
+a read that finds the slot held holds its own row until it learns that — briefly
+two rows of that size are in the heap, and it is the second one that is dropped
+before the wait. After that only the permit holder's row remains. The census is
+the documented exception: it holds no snapshot to retake, so its row and the
+permit holder's can be resident together. A read that finds the slot held cannot
 answer `busy` — that answer belongs to the wire body protocol, and a caller that
 made no offer never entered it. It drops the row it fetched, waits for the slot
 under the request budget it already has, and re-takes the snapshot, which re-checks

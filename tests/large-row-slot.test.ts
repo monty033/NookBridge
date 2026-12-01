@@ -3,11 +3,7 @@ import { performance as nodePerformance } from "node:perf_hooks";
 
 import { describe, expect, it } from "vitest";
 
-import {
-  dropSnapshotRow,
-  handleRpcRequest,
-  type RpcHandlerRuntimeLike,
-} from "../src/service/rpc-handler.js";
+import { handleRpcRequest, type RpcHandlerRuntimeLike } from "../src/service/rpc-handler.js";
 import { createLargeRowGate } from "../src/service/large-row-gate.js";
 import { createReadWriteNoDeleteServicePolicy } from "../src/service/service-policy.js";
 import type { LargeRowPermit } from "../src/service/large-row-gate.js";
@@ -253,8 +249,8 @@ describe("the large row slot on notes.get", () => {
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(response.result.contentStatus).toBe("ok");
     expect(taken.state.released).toBe(1);
-    // The row went to the worker (it is over the routing threshold, which is this
-    // runtime's budget), and the slot was already back when it did.
+    // The shrunk row is still over the routing threshold set above (1 code unit),
+    // so it goes to the worker — and the slot was already back when it did.
     expect(releasedAtProjection).toEqual([1]);
   });
 
@@ -329,22 +325,6 @@ describe("the large row slot on notes.get", () => {
   });
 });
 
-describe("the dropped row", () => {
-  it("keeps the row for a read that takes the permit, and drops it for one that waits", () => {
-    // The two behaviours that make N2 and B1 both true: an uncontended read must
-    // not pay for a second snapshot, and a parked read must not keep the row.
-    const view = {
-      kind: "view" as const,
-      note: { id: NOTE_ID },
-      contentRefusal: undefined,
-      content: { type: "tiptap", data: "<p>large</p>" },
-      large: true,
-    };
-    dropSnapshotRow(view);
-    expect(view.content).toBeUndefined();
-  });
-});
-
 describe("the slot on a real gate", () => {
   it("waits out a real hold instead of timing out at once", async () => {
     // The gate counts nodePerformance.now(); so must the deadline handed to it. Two
@@ -406,13 +386,31 @@ describe("the deadline option", () => {
   });
 });
 
+describe("a throw after the permit is taken", () => {
+  it("gives the permit back instead of leaking it", async () => {
+    // `worker.project` is guarded against rejection, not against a host that
+    // resolves something that is not a projection: `null` reaches the projection
+    // code and throws there, inside the `try` that holds the permit. This is the
+    // throw the `finally` exists for.
+    const taken = permit();
+    const { runtime: r } = runtime({
+      snapshots: [snapshot(envelope("large"))],
+      slot: { tryAcquire: () => taken.value, wait: async () => undefined },
+      worker: { project: async () => null as never },
+    });
+    const response = await handleRpcRequest(GET, r, createReadWriteNoDeleteServicePolicy());
+    // The handler's outer catch turns it into a refusal rather than a rejection;
+    // what matters here is that the permit came back on the way out.
+    expect(response.ok).toBe(false);
+    expect(taken.state.released).toBe(1);
+  });
+});
+
 describe("a second snapshot that cannot be read", () => {
   it("refuses the read and still gives the permit back", async () => {
-    // Every port read between acquisition and the answer is guarded, so nothing
-    // on this path is expected to throw; the release sits in a `finally` because
-    // it cannot depend on that staying true. This is the closest reachable
-    // abnormal exit: the re-taken snapshot is unreadable, the read answers a
-    // refusal, and the permit is still back.
+    // A second snapshot whose metadata cannot be inspected is answered as a
+    // refusal from inside the `try`. This pins the release on an early `return`;
+    // the throw case is the test above.
     const taken = permit();
     const hostile = new Proxy(
       {},

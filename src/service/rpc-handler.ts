@@ -2276,24 +2276,18 @@ async function runNotesGet(
     const slot = readLargeRowSlot(runtime);
     const rowBudget = readMainThreadRowBudget(runtime);
 
-    // One snapshot, reduced to what the caller may still see once it returns.
-    // A row over the budget leaves this scope as `undefined`: the whole point of
-    // the gate is that a parked read is not holding the row it is waiting on,
-    // and a binding that stays live across the await keeps it alive.
-    const inspect = async (
-      dropLargeRow = false,
-    ): Promise<RpcAnyResponseEnvelope | SnapshotView> => {
+    // One snapshot, reduced to the view this read works from. The row travels
+    // with it; a read that has to park drops it before the wait, which is also
+    // what makes that read take a second snapshot.
+    const inspect = async (): Promise<RpcAnyResponseEnvelope | SnapshotView> => {
       const loaded = await loadSnapshot();
       if (!isLoadedNoteSnapshot(loaded)) return loaded;
-      const large = storedDocumentChars(loaded.content) > rowBudget;
       return {
         kind: "view",
         note: loaded.note,
         contentRefusal: loaded.contentRefusal,
-        // A row over the budget is dropped only when the caller is about to wait
-        // for the permit; a runtime with no slot projects it here and needs it.
-        content: large && dropLargeRow ? undefined : loaded.content,
-        large,
+        content: loaded.content,
+        large: storedDocumentChars(loaded.content) > rowBudget,
       };
     };
 
@@ -2357,6 +2351,9 @@ async function runNotesGet(
       // and `inspect` re-checks both. A read that took the permit straight away
       // still has its row and does not pay for a second one.
       let view = first;
+      // Keyed on the row being gone, not on `waited`: these must not drift apart,
+      // because a read that re-used `first` here would serve the snapshot it
+      // parked with and keep that row resident for the whole wait.
       if (first.content === undefined) {
         const second = await inspect();
         if (!isSnapshotView(second)) return second;
@@ -2515,12 +2512,10 @@ export type SnapshotView = {
 };
 
 /**
- * Let go of a row this read is about to wait for.
- *
- * Exported for its own test: whether the row is still reachable across the wait
- * is a memory question, and a scope that keeps it cannot be seen from outside.
+ * Let go of a row this read is about to wait for. Once this returns, the re-read
+ * below is the only way that read can answer with content.
  */
-export function dropSnapshotRow(view: SnapshotView): void {
+function dropSnapshotRow(view: SnapshotView): void {
   view.content = undefined;
 }
 

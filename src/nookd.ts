@@ -737,8 +737,10 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
     ),
   });
   // One permit for a large stored row, process-wide: a read that materialises a
-  // row over MAIN_THREAD_ROW_CHARS holds it from the snapshot until its answer is
-  // built, so only one row of that size is held for the main thread at a time.
+  // row over MAIN_THREAD_ROW_CHARS holds it until its answer is built. The row is
+  // fetched and measured before the permit can be taken, so a read that has to
+  // wait holds two rows briefly and drops its own before parking; after that one
+  // row of that size is held for the main thread.
   // The census holds its own row while it waits for this one; the worker keeps
   // the copy it was handed. A read that
   // cannot take it drops its row and waits here rather than queueing with it. The

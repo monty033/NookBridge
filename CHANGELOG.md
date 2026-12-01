@@ -8,9 +8,11 @@ release entries describe the supported boundary at the time of the release.
 ### Added
 
 - One large row at a time on the main thread. A read whose stored row is over the
-  main-thread budget holds a process-wide slot from that snapshot until its answer
-  is built, so a daemon under concurrent large reads materializes one such row
-  rather than one per request. A read that finds the slot held drops the row it
+  main-thread budget holds a process-wide slot until its answer is built, so a
+  daemon under concurrent large reads materializes one row of that size for the
+  main thread rather than one per request. It fetches and measures that row before
+  it can take the slot, so a read that has to wait holds two rows briefly, then
+  drops its own before parking. A read that finds the slot held drops the row it
   fetched, waits against that request's own deadline, and re-takes the snapshot —
   which re-checks the revision and the lock — instead of queueing with the row in
   memory; a permit that arrives after the request was abandoned is released
