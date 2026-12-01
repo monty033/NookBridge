@@ -28,11 +28,22 @@ feeds it is bounded by the service's own request budget, so a second worker woul
 compete for the same CPU and the same file descriptors without answering more
 reads.
 
+Two numbers answer two different questions, and they are deliberately separate:
+
+- `WORKER_ROUTING_CHARS` (32,768) decides whether a row is worth handing to the
+  worker. Below it the copy costs more than the projection.
+- `MAIN_THREAD_ROW_BYTES` (262,144) decides whether a row that must be projected
+  on the main thread is large enough to be worth serialising.
+
 A read goes to the worker from its first attempt when the stored document is over
-`MAIN_THREAD_ROW_BYTES`, or when it offered to take its Markdown as a declared
-body (which is what the retry after `oversize` does). A row at or under the budget
-stays on the main thread: it is the size the main thread is proven to project, and
-the handover would cost more than the work.
+`WORKER_ROUTING_CHARS`, or when it offered to take its Markdown as a declared body
+(which is what the retry after `oversize` does). A row at or under the routing
+threshold stays on the main thread: the handover would cost more than the work.
+
+The budget is inert in production today: every snapshot reader refuses a row over
+262,144 UTF-8 bytes, and UTF-8 bytes are never fewer than the UTF-16 code units
+this counts, so no row over the budget can reach this path until #337 raises the
+read bound. The gate is exercised by tests that inject a small budget.
 
 A row over that budget also holds the process-wide large row slot from the moment
 its snapshot is taken until its answer is built, so only one such row exists in

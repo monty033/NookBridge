@@ -58,7 +58,6 @@ import type { RpcMethod } from "./service/rpc-protocol.js";
 import { createLargeRowGate } from "./service/large-row-gate.js";
 import { createStoredProjectionRoute } from "./service/stored-projection-route.js";
 import { projectStoredContent } from "./service/stored-content-projection.js";
-import { performance as nodePerformance } from "node:perf_hooks";
 import { asRevisionToken } from "./core/notesnook-write-contract.js";
 import { NotesnookReadOnlyProjectionError } from "./core/notesnook-readonly-projection.js";
 import { createServicePolicyFromMethods, type ServicePolicy } from "./service/service-policy.js";
@@ -739,9 +738,10 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   // One permit for a large stored row, process-wide: a read that materialises a
   // row over MAIN_THREAD_ROW_BYTES holds it from the snapshot until its answer is
   // built, so only one such row exists in this process at a time. A read that
-  // cannot take it waits here rather than queueing with the row in hand, and the
-  // wait is bounded by the same request budget the worker uses minus its margin,
-  // so it can never outlast the request that is waiting for it.
+  // cannot take it waits here rather than queueing with the row in hand. The
+  // deadline it waits against is the one the server derived for that specific
+  // request, so the wait cannot outlast the request that is waiting for it; the
+  // budget below is only the fallback for an embedder that sets no deadline.
   const largeRowSlot = createLargeRowGate();
   const largeRowWaitMs = Math.max(
     1_000,
@@ -820,7 +820,7 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
     }),
     largeRowSlot: freeze({
       tryAcquire: () => largeRowSlot.tryAcquire(),
-      wait: () => largeRowSlot.wait(nodePerformance.now() + largeRowWaitMs),
+      wait: (deadline: number) => largeRowSlot.wait(deadline),
     }),
     cleanup,
   });

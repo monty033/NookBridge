@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 
 import { createLargeRowGate, type LargeRowPermit } from "../src/service/large-row-gate.js";
 
@@ -136,6 +136,5 @@ describe("large row gate", () => {
     await waiting;
     expect(timerCalls).toBe(1);
     expect(timers.callbacks[0]?.cancelled).toBe(true);
-    vi.restoreAllMocks();
   });
 });

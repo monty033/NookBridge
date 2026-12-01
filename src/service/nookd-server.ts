@@ -92,6 +92,18 @@ export type NookdPeerResolver = (
 ) => Promise<OperatorPeer | undefined>;
 
 /** Operator literals the daemon socket neither serves nor answers. */
+/**
+ * How long before the server's own request timeout a read must stop waiting for
+ * the large row slot, so the answer it produces still belongs to a live request.
+ */
+const REQUEST_DEADLINE_MARGIN_MS = 2_000;
+
+/** The moment this request stops being worth working on. */
+function requestDeadline(requestTimeoutMs: number): number {
+  const budget = Math.max(1_000, requestTimeoutMs - REQUEST_DEADLINE_MARGIN_MS);
+  return Date.now() + budget;
+}
+
 function isOperatorOnlyMethod(method: string): boolean {
   return (
     isOperatorTransportMethod(method) &&
@@ -1051,9 +1063,13 @@ export async function startNookdServer(
                   result: { kind: "capabilities", protocol: 2 },
                 })
               : handleRpcRequest(handlerRequest, normalized.runtime, normalized.policy, {
-                  bodyPath: usedBody,
-                  ...(acceptBodyBytes === undefined ? {} : { markdownBodyBytes: acceptBodyBytes }),
-                });
+                  requestDeadline: requestDeadline(normalized.abuseBounds.requestTimeoutMs),
+                    bodyPath: usedBody,
+                    ...(acceptBodyBytes === undefined
+                      ? {}
+                      : { markdownBodyBytes: acceptBodyBytes }),
+                  },
+                );
           if (bodyLease !== undefined) {
             const lease = bodyLease;
             // A disconnect can end the transport first; the slot remains owned

@@ -3,9 +3,11 @@
  * worker, applied to a stored row the census has already fetched.
  *
  * The read path keeps its own copy of this decision because it owns something
- * this cannot: a snapshot it can drop and retake. The census reads one note at a
- * time and holds no answer across the wait, so it waits for the slot and then
- * projects — either way one large row is resident, which is what the slot is for.
+ * this cannot: a snapshot it can drop and retake. A caller here holds the row it
+ * already fetched while it waits, so two rows are briefly resident — the holder's
+ * and the waiter's. That is why a caller with no snapshot to retake must treat
+ * `undefined` as "could not project" rather than decoding the row inline, which
+ * would put the row back on this thread with no permit at all.
  */
 
 import { performance as nodePerformance } from "node:perf_hooks";
@@ -53,8 +55,7 @@ export type StoredProjectionRoute = (
  * negotiated a body must not see a different answer because the daemon grew a
  * worker, and the census must not report a corpus as unreadable for the same
  * reason. `undefined` is returned only when the slot could not be taken in time,
- * which the caller reports the way it reports any other projection it could not
- * produce.
+ * and it means the caller must not project the row itself.
  */
 export function createStoredProjectionRoute(
   deps: StoredProjectionRouteDeps,

@@ -314,17 +314,36 @@ export const RESPONSE_BODY_BYTES = 2 * STORED_CONTENT_READ_BYTES;
 export const LARGE_BODY_SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES);
 
 /**
- * Stored row size above which a read is projected in the worker under the large
- * row slot, rather than inline on the main thread.
+ * Stored row size above which a read's projection is handed to the worker.
  *
- * This entry routes; it never refuses, so it is not a content limit. Equal to
- * `STORED_CONTENT_READ_BYTES`, which is the value the main thread is proven to
- * project today: a row at or under it is projected inline exactly as before, so
- * small reads take no slot and their fixtures stay byte-identical.
+ * This entry routes; it never refuses, so it is not a content limit. It answers
+ * one question — is this row worth the handover? — and is the value slice 2
+ * measured: below it the copy to the worker costs more than the projection.
  *
- * Counted in UTF-16 code units of the stored `data` field. It supersedes the
- * staging `PROJECTION_WORKER_ROUTING_CHARS` from slice 2, which asked the same
- * question with a smaller answer: there is one routing rule, not two.
+ * Counted in UTF-16 code units of the stored `data` field, hence `_CHARS`: a row
+ * of this many code units can be about three times as many UTF-8 bytes.
+ */
+export const WORKER_ROUTING_CHARS = 32_768;
+
+/**
+ * Stored row size above which one read at a time may hold its row on the main
+ * thread.
+ *
+ * A different question from {@link WORKER_ROUTING_CHARS}, and deliberately a
+ * separate number: routing asks whether to hand a row over, this asks whether a
+ * row that must be projected here is large enough to be worth serialising. A row
+ * over this budget takes the process-wide large row slot; rows at or under it are
+ * projected inline with no permit, because they are the size the main thread is
+ * proven to project and a permit would cost more than it bounds.
+ *
+ * Counted in UTF-16 code units of the stored `data` field. Equal to
+ * `STORED_CONTENT_READ_BYTES` today by coincidence of the same fixture set, not
+ * by construction: #337 raises the read bound while this budget stays where the
+ * main thread is known to cope.
+ *
+ * Inert until the read bound moves: a row over 262,144 code units is at least
+ * that many UTF-8 bytes, so every snapshot reader refuses it long before this
+ * gate is consulted.
  */
 export const MAIN_THREAD_ROW_BYTES = 262_144;
 
@@ -508,6 +527,7 @@ export const SIZE_LIMITS = Object.freeze({
   COMPOSITION_RELAY_BYTES,
   LARGE_BODY_SLOT_BYTES,
   MAIN_THREAD_ROW_BYTES,
+  WORKER_ROUTING_CHARS,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   BODY_RECEIVE_TIMEOUT_MS,

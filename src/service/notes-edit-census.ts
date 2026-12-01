@@ -51,10 +51,9 @@ import {
   type NoteProjectionClassification,
   type NoteProjectionOutcome,
 } from "./note-content-projection.js";
-import {
-  projectStoredContent,
-  type ProjectStoredContentInput,
-  type StoredContentProjection,
+import type {
+  ProjectStoredContentInput,
+  StoredContentProjection,
 } from "./stored-content-projection.js";
 
 const objectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
@@ -226,9 +225,14 @@ async function classify(
   const prepared = prepareNoteProjection(input);
   if (prepared.kind !== "project") return classifyNoteContentProjection(input);
   const projection = await projectStored(prepared.input);
-  // A route that could not produce a projection falls back to the inline one,
-  // so the census reports the corpus it can read rather than a hole in it.
-  return finishNoteProjection(input, projection ?? projectStoredContent(prepared.input));
+  // The route answered nothing only when the slot could not be taken in time.
+  // Decoding the row here instead would do exactly the main-thread work the slot
+  // exists to prevent, so the note is reported the way any other note this census
+  // could not classify is: unavailable, with no reason invented for it.
+  if (projection === undefined) {
+    return { outcome: "unavailable", preservedBlocks: 0, preservedTaskLists: 0 };
+  }
+  return finishNoteProjection(input, projection);
 }
 
 function result(

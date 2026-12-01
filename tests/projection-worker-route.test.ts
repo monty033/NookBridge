@@ -15,7 +15,7 @@ const ENVELOPE = { type: "tiptap", data: '<div data-type="document"><p>offloaded
 /**
  * The routing budget these tests inject. The route is exercised with a low
  * threshold rather than a 256 KB fixture: a row over the production budget is
- * still `oversize` for the read until the read bound moves in a later slice, so
+ * still `unavailable` for the read until the read bound moves in a later slice, so
  * building one here would test the refusal, not the route.
  */
 const INJECTED_ROW_BUDGET = 10;
@@ -46,6 +46,7 @@ function runtimeWith(
   const runtime: RpcHandlerRuntimeLike = {
     search: async () => [],
     mainThreadRowBytes: INJECTED_ROW_BUDGET,
+    workerRoutingChars: INJECTED_ROW_BUDGET,
     noteMetadata: async () => metadata,
     readOnly: {
       readNoteSnapshot: async () => ({ metadata, content: envelope }),
