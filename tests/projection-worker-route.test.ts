@@ -61,6 +61,29 @@ function runtimeWith(
 }
 
 describe("the read path's worker route", () => {
+  it("treats a worker port that cannot even be read as no worker", async () => {
+    // A host whose getter throws must not fail the request: the read takes the
+    // inline path it had before the worker existed.
+    const runtime = {
+      search: async () => [],
+      noteMetadata: async () => ({ id: NOTE_ID, title: "Title", revision: REVISION }),
+      readOnly: {
+        readNoteSnapshot: async () => ({
+          metadata: { id: NOTE_ID, title: "Title", revision: REVISION },
+          content: LARGE_ENVELOPE,
+        }),
+      },
+      get projectionWorker(): never {
+        throw new Error("port is broken");
+      },
+    } as unknown as RpcHandlerRuntimeLike;
+
+    const response = await handleRpcRequest(GET, runtime, createReadWriteNoDeleteServicePolicy());
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("ok");
+    expect(response.result.markdown).toContain("zzz");
+  });
+
   it("sends an accept-read's projection to the worker", async () => {
     // Reaching a size threshold is not reaching the path: this asserts the
     // worker was handed the job at all, and that what it returned is what the

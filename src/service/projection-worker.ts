@@ -45,6 +45,15 @@ export interface ProjectionWorkerLike {
   terminate(): void;
 }
 
+/** The worker options a factory receives, so both paths build the same thread. */
+export interface RealWorkerOptions {
+  readonly resourceLimits?: {
+    readonly maxOldGenerationSizeMb?: number;
+    readonly maxYoungGenerationSizeMb?: number;
+    readonly stackSizeMb?: number;
+  };
+}
+
 export interface ProjectionWorkerHostOptions {
   /**
    * The derived 32-byte placeholder key. Defaults to the key the main thread
@@ -57,7 +66,7 @@ export interface ProjectionWorkerHostOptions {
   readonly createWorker?: (
     entryUrl: URL,
     keyBytes: Uint8Array,
-    options: { resourceLimits?: ProjectionWorkerHostOptions["resourceLimits"] },
+    options: RealWorkerOptions,
   ) => ProjectionWorkerLike;
   readonly audit?: (event: ProjectionWorkerAuditEvent) => void;
   readonly now?: () => number;
@@ -73,11 +82,7 @@ export interface ProjectionWorkerHostOptions {
    * sizes them; without them the only heap bound is V8's default and a `heap`
    * death is reported at that ceiling rather than at one this service chose.
    */
-  readonly resourceLimits?: {
-    readonly maxOldGenerationSizeMb?: number;
-    readonly maxYoungGenerationSizeMb?: number;
-    readonly stackSizeMb?: number;
-  };
+  readonly resourceLimits?: RealWorkerOptions["resourceLimits"];
   /** Deaths inside the window that open the breaker. */
   readonly maxDeaths?: number;
   readonly deathWindowMs?: number;
@@ -88,9 +93,10 @@ export interface ProjectionWorkerHostOptions {
 export interface ProjectionWorkerHost {
   /**
    * Project one row. Resolves to `undefined` when the worker could not answer —
-   * timed out, died, or the breaker is open — which the caller reports as
-   * `unavailable`. It never rejects, and it always settles: a worker problem is
-   * not a request fault.
+   * timed out, died, or the breaker is open. The caller decides what that means:
+   * a read that offered a body answers `unavailable`, and a read that made no
+   * offer projects inline instead. It never rejects, and it always settles: a
+   * worker problem is not a request fault.
    */
   project(input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined>;
   /** Drain the in-flight job, then stop the worker. */
@@ -148,7 +154,7 @@ export function assertProjectionWorkerEntry(
 function startRealWorker(
   entryUrl: URL,
   keyBytes: Uint8Array,
-  resourceLimits: ProjectionWorkerHostOptions["resourceLimits"],
+  resourceLimits: RealWorkerOptions["resourceLimits"],
 ): ProjectionWorkerLike {
   const worker = new Worker(entryUrl, {
     workerData: Object.freeze({ placeholderKeyBytes: ownKeyBytes(keyBytes) }),
@@ -175,10 +181,13 @@ export function createProjectionWorkerHost(
   options: ProjectionWorkerHostOptions = {},
 ): ProjectionWorkerHost {
   const entryUrl = options.entryUrl ?? DEFAULT_ENTRY_URL;
+  // One construction path, and it uses the options the caller was handed, so a
+  // host built with a factory of its own exercises the same code production
+  // runs rather than a parallel one.
   const createWorker =
     options.createWorker ??
-    ((url: URL, keyBytes: Uint8Array) =>
-      startRealWorker(url, keyBytes, options.resourceLimits));
+    ((url: URL, keyBytes: Uint8Array, workerOptions: RealWorkerOptions) =>
+      startRealWorker(url, keyBytes, workerOptions.resourceLimits));
   const now = options.now ?? (() => Date.now());
   const jobTimeoutMs = options.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
   const maxDeaths = options.maxDeaths ?? DEFAULT_MAX_DEATHS;
@@ -303,13 +312,13 @@ export function createProjectionWorkerHost(
       dispatch();
       return;
     }
-    // In flight before the worker starts: a start failure settles this job
-    // through noteDeath instead of leaving a promise nobody can resolve, which
-    // would hold the body slot until the daemon restarted.
     // The clock starts here. A job that waited behind another one did not spend
     // its budget waiting, and a queue must not turn into a death that punishes
     // the worker the queued jobs are about to use.
     job.deadline = now() + jobTimeoutMs;
+    // In flight before the worker starts: a start failure settles this job
+    // through noteDeath instead of leaving a promise nobody can resolve, which
+    // would hold the body slot until the daemon restarted.
     inFlight = job;
     jobDone = new Promise<void>((resolve) => {
       releaseJobDone = resolve;
