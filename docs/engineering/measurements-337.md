@@ -47,6 +47,14 @@ cost of refusing it.
 | one document block | 11.79 MB | 1,263 ms | 830 ms | **2.1 s** | 11.2 MiB |
 | block-dense, 1 MiB | 1.05 MB | 3,246 ms | 1,975 ms | 5.2 s | 628 KiB |
 | block-dense, 2 MiB | 2.10 MB | 6,019 ms | 3,636 ms | 9.7 s | 1.28 MiB |
+| deep nesting, 40 levels | 11.79 MB | not split | not split | **83.6 s** | — |
+
+The deep-nesting row is the expensive one and it is not explained by node count:
+11,663 top-level units nested 40 deep, 83.6 s on the main thread and 84.1 s in
+the worker, whose heap reached **869 MiB**. Roughly 180 µs per node against the
+62 µs a flat block costs, and two orders of magnitude more memory. Depth is a
+separate cost centre from breadth, and it is the one that sizes
+`resourceLimits`.
 
 **Cost tracks node count, not bytes.** One 11.79 MB block costs 2.1 s; 81,000
 small blocks in a 1 MiB note cost 5.2 s. Both stages scale linearly in block
@@ -73,6 +81,12 @@ correction is recorded here rather than quietly replaced.
   block-dense note at the byte ceiling needs a different execution strategy —
   chunking across jobs, an incremental serializer, or a resumable projection —
   none of which slice 5 currently contains.
+
+**Memory is the second finding.** One flat 11.79 MB note needs about 41 MiB of
+worker heap; the same bytes nested 40 deep needs 869 MiB. At 869 MiB a single
+read is a large fraction of the daemon's 4 GiB `MemoryMax`, so the slot count and
+the unit bound have to be sized together, and a `resourceLimits` cap that fits
+the flat case will kill the nested one.
 
 ## Still to run
 
