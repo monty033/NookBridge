@@ -47,28 +47,52 @@ cost of refusing it.
 | one document block | 11.79 MB | 1,263 ms | 830 ms | **2.1 s** | 11.2 MiB |
 | block-dense, 1 MiB | 1.05 MB | 3,246 ms | 1,975 ms | 5.2 s | 628 KiB |
 | block-dense, 2 MiB | 2.10 MB | 6,019 ms | 3,636 ms | 9.7 s | 1.28 MiB |
-| deep nesting, 40 levels | 11.79 MB | not split | not split | **83.6 s** | — |
-
-The deep-nesting row is the expensive one and it is not explained by node count:
-11,663 top-level units nested 40 deep, 83.6 s on the main thread and 84.1 s in
-the worker, whose heap reached **869 MiB**. Roughly 180 µs per node against the
-62 µs a flat block costs, and two orders of magnitude more memory. Depth is a
-separate cost centre from breadth, and it is the one that sizes
-`resourceLimits`.
+| deep nesting, 40 levels | 11.79 MB | dominated | cheap | **~265 s** | — |
 
 **Cost tracks node count, not bytes.** One 11.79 MB block costs 2.1 s; 81,000
 small blocks in a 1 MiB note cost 5.2 s. Both stages scale linearly in block
 count — doubling 1 MiB to 2 MiB exactly doubles both timings — at roughly
-**62 µs per block** for parse and serialize together.
-
-Extrapolated to an 11.79 MB note of ~850,000 small blocks: about **53 seconds**
-of CPU. Linear, not exponential, so it is a budget problem rather than an
-impossible one — but it is five times a 10-second request.
+**62 µs per block** for parse and serialize together. Extrapolated to an
+11.79 MB note of ~850,000 small blocks: about **53 seconds** of CPU. Linear, not
+exponential, so it is a budget problem rather than an impossible one — but it is
+five times a 10-second request.
 
 Earlier in this pass I wrote that the block-dense shapes "did not finish". That
 was wrong: those runs were being refused at validation and I was timing the
 refusal path. With the caps lifted the work completes and scales linearly. The
 correction is recorded here rather than quietly replaced.
+
+### Depth ladder
+
+Same generator at 40 levels of nesting, flat vs nested, parse and serialize split:
+
+| data | depth 8 parse | depth 40 parse | depth 40 serialize |
+|---|---|---|---|
+| 32 KiB | 158 ms | 669 ms | 44 ms |
+| 64 KiB | 293 ms | 1,416 ms | 82 ms |
+| 128 KiB | 537 ms | 2,788 ms | 163 ms |
+| 256 KiB | 1,021 ms | 5,760 ms | 343 ms |
+
+Depth 40 costs about 22.5 ms/KiB against 4 ms/KiB at depth 8 — a 5× multiplier
+on parse, and serialize stays cheap. Linear in size at fixed depth. At 11.79 MB
+that extrapolates to roughly 265 s, which is why the full-size nested run did not
+finish inside a 400-second cap.
+
+### Memory
+
+`heapUsed` while building the row and parsing it, one process, forced GC before
+each measurement:
+
+| shape | data | row | parsed document | total |
+|---|---|---|---|---|
+| flat | 256 KiB | 1 MiB | 40 MiB | **42 MiB** |
+| flat | 512 KiB | 3 MiB | 89 MiB | **92 MiB** |
+| depth 40 | 256 KiB | 8 MiB | 14 MiB | 22 MiB |
+| depth 40 | 512 KiB | 10 MiB | 36 MiB | 46 MiB |
+
+Memory also tracks node count: about **2 KB per block**, independent of the bytes
+those blocks hold. At ~850,000 blocks that is roughly **1.7 GB for a single
+read**, against a 4 GiB `MemoryMax` for the whole daemon.
 
 ## What this means for the flip
 
