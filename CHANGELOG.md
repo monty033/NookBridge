@@ -7,6 +7,35 @@ release entries describe the supported boundary at the time of the release.
 
 ### Added
 
+- At most one large row is held under the main-thread slot at a time. A read whose
+  stored row is over the main-thread budget takes a process-wide slot and holds it
+  until its answer is built: from just before its projection if it got the slot
+  straight away, from just before its second snapshot if it had to park first. The
+  gate bounds the rows held under the slot, which is one; it does not bound the rows
+  in flight, because every read fetches and measures its row before it can take the
+  slot and reads run in parallel. What keeps a row out of the wait is the read's own
+  drop before it parks.
+- A read that has to wait drops its row before parking, waits against that request's
+  own deadline, and takes a second snapshot once the slot arrives — which re-checks
+  the revision and the lock — instead of queueing with the row in memory. A slot that
+  arrives after the request was abandoned is released without re-reading. A read that
+  takes it straight away keeps the row it already has and does not re-read, and one
+  whose row shrank under the wait gives the slot back before its projection runs.
+- The census keeps its own row while it waits, because it has no snapshot to retake.
+  Callers that did not negotiate a body still never see `busy`. The lock and refusal
+  decisions run before the gate, so a locked note never waits for a permit and is
+  never reported as a failed read.
+- Two routing numbers instead of one: `WORKER_ROUTING_CHARS` (32,768) decides when
+  a row is worth handing to the worker, `MAIN_THREAD_ROW_CHARS` (262,144) decides
+  when a row projected here must hold the slot. The second is inert until the read
+  bound moves: every snapshot reader refuses a row over `STORED_CONTENT_READ_BYTES`
+  (262,144 bytes), and this budget counts UTF-16 code units, which never exceed
+  the UTF-8 bytes of the same text.
+- The edit census classifies each visible note through the same route, so a corpus
+  census no longer decodes every large note on the main thread. It keeps its own
+  policy, and a note whose row it could not project is reported `unavailable`
+  rather than decoded inline with no permit. It routes on `WORKER_ROUTING_CHARS`
+  and gates on `MAIN_THREAD_ROW_CHARS`, the same two numbers a read uses.
 - A projection worker for note reads. Decoding a stored document and serializing
   it to Markdown now run off the daemon's main thread, one job at a time. A read
   whose stored document is large is projected there from its first attempt, so

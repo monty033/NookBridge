@@ -28,6 +28,7 @@
  */
 
 import { Buffer } from "node:buffer";
+import { performance as nodePerformance } from "node:perf_hooks";
 import {
   STAGE5_RPC_LIMITS,
   type RpcErrorEnvelope,
@@ -64,10 +65,12 @@ import {
   RPC_ERROR_MESSAGES,
 } from "./rpc-protocol.js";
 import {
-  PROJECTION_WORKER_ROUTING_CHARS,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
+  MAIN_THREAD_ROW_CHARS,
+  WORKER_ROUTING_CHARS,
 } from "../core/size-limits.js";
+import type { LargeRowPermit } from "./large-row-gate.js";
 import type {
   CreateNoteCommand,
   AppendNoteCommand,
@@ -194,6 +197,45 @@ export interface RpcHandlerRuntimeLike {
   readonly projectionWorker?: Readonly<{
     project(input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined>;
   }>;
+  /**
+   * Size above which a row's projection goes to the worker, in UTF-16 code units
+   * of the stored `data` field. Defaults to `WORKER_ROUTING_CHARS`; present so a
+   * test can route a row small enough to build.
+   */
+  readonly workerRoutingChars?: number;
+  /**
+   * Size above which a read may hold its row on this thread, in UTF-16 code units
+   * of the stored `data` field. Defaults to `MAIN_THREAD_ROW_CHARS`; present so a
+   * test can exercise the gate with a row small enough to build. Independent of
+   * `workerRoutingChars`: routing decides whether to hand a row over, this
+   * decides whether a row kept here is large enough to serialise.
+   */
+  readonly mainThreadRowChars?: number;
+  /**
+   * How long a read may wait for the slot when the host sets no absolute
+   * {@link requestDeadline}. Defaults to {@link DEFAULT_LARGE_ROW_WAIT_MS}.
+   */
+  readonly largeRowWaitMs?: number;
+  /**
+   * Absolute deadline for the request being answered, on the same clock as the
+   * gate (`performance.now()`). The host that
+   * dispatched the request sets it, so a read that parks for the slot waits
+   * against the time it actually has rather than a fresh budget measured from
+   * the moment it parked.
+   */
+  readonly requestDeadline?: number;
+  /**
+   * The one-permit slot a large stored row holds while it is on the main thread:
+   * from just before its projection, or from just before the second snapshot of a
+   * read that had to park. Absent means no gate: a read takes no permit and
+   * behaves as it did before the slot existed, which is what an embedder that
+   * never projects large rows wants.
+   */
+  readonly largeRowSlot?: Readonly<{
+    tryAcquire(): LargeRowPermit | undefined;
+    /** Waits until the given deadline (`performance.now()`); `undefined` on miss. */
+    wait(deadline: number): Promise<LargeRowPermit | undefined>;
+  }>;
   /** Refresh resolver backed by the daemon's full notebook hierarchy projection. */
   readonly resolveNotebookPath?: (notebookId: string) => Promise<string | undefined>;
   readonly createNote?: (command: CreateNoteCommand) => Promise<CreateNoteResult>;
@@ -278,6 +320,13 @@ export interface RpcHandlerOptions {
    * exactly as before.
    */
   readonly markdownBodyBytes?: number;
+  /**
+   * Absolute deadline for this request, set by the server that
+   * dispatched it. A read that parks for the large row slot waits against this
+   * rather than starting a fresh budget when it parks. Absent: the runtime's own
+   * deadline, or the default wait.
+   */
+  readonly requestDeadline?: number;
 }
 
 export async function handleRpcRequest<T extends RpcRequest>(
@@ -322,6 +371,7 @@ export async function handleRpcRequest<T extends RpcRequest>(
           runtime,
           id,
           markdownBodyBytes,
+          options.requestDeadline,
         )) as unknown as RpcHandlerResponse<T>;
       }
 
@@ -1040,6 +1090,7 @@ async function runAuthorizedRpcMethod(
   runtime: RpcHandlerRuntimeLike,
   id: string,
   markdownBodyBytes?: number,
+  requestDeadline?: number,
 ): Promise<RpcAnyResponseEnvelope> {
   switch (request.method) {
     case "notes.capabilities":
@@ -1051,7 +1102,7 @@ async function runAuthorizedRpcMethod(
     case "notes.list_notebooks":
       return runNotesListNotebooks(request, runtime, id);
     case "notes.get":
-      return runNotesGet(request, runtime, id, undefined, markdownBodyBytes);
+      return runNotesGet(request, runtime, id, undefined, markdownBodyBytes, requestDeadline);
     case "notes.create":
       return runNotesCreate(request, runtime, id);
     case "notes.append":
@@ -2137,6 +2188,7 @@ async function runNotesGet(
   id: string,
   authorised?: PreAuthorisedNote,
   markdownBodyBytes?: number,
+  requestDeadline?: number,
 ): Promise<RpcAnyResponseEnvelope> {
   // Path-form requests reach here directly when no settings evaluator is
   // configured (the evaluator branch rewrites them to an id first). Resolve
@@ -2181,80 +2233,156 @@ async function runNotesGet(
   } else {
     // One call returns the note and its body together, taken under the shared
     // database lock, so the revision reported is the revision of the body.
-    // Everything below is derived from it; nothing re-reads the note.
+    // Everything below is derived from it; nothing re-reads the note — except
+    // after a wait for the large row slot, where re-reading is the point: the
+    // second snapshot re-checks the revision and the lock.
     const refusal = authorised?.refusal ?? "not_found";
-    let snapshot: unknown;
-    try {
-      snapshot = await reflectApply(snapshotFn, runtime.readOnly, [noteId]);
-    } catch {
-      // See the lookup above: a failed read is refused like a missing note.
-      return buildErrorEnvelope(id, refusal);
-    }
-    if (snapshot === null || typeof snapshot !== "object") {
-      return buildErrorEnvelope(id, refusal);
-    }
-    const record = snapshot as Record<string, unknown>;
-    const metadata = readOwnDataField(record, "metadata");
-    const snapshotNote = normaliseNoteMetadata(metadata);
-    if (snapshotNote === undefined) return buildErrorEnvelope(id, refusal);
-    // The authorization above rested on an earlier read. If what it depended
-    // on has moved, it no longer covers this note: refuse as a denial would.
-    if (authorised !== undefined) {
-      const snapshotBasis = snapshotAuthorisationBasis(
-        metadata as Record<string, unknown>,
-        snapshotNote,
-        readOwnDataField(record, "notebookPathSnapshot"),
-      );
-      if (snapshotBasis === undefined || !sameAuthorisationBasis(authorised.basis, snapshotBasis)) {
+    const loadSnapshot = async (): Promise<LoadedNoteSnapshot | RpcAnyResponseEnvelope> => {
+      let snapshot: unknown;
+      try {
+        snapshot = await reflectApply(snapshotFn, runtime.readOnly, [noteId]);
+      } catch {
+        // See the lookup above: a failed read is refused like a missing note.
         return buildErrorEnvelope(id, refusal);
       }
+      if (snapshot === null || typeof snapshot !== "object") {
+        return buildErrorEnvelope(id, refusal);
+      }
+      const record = snapshot as Record<string, unknown>;
+      const metadata = readOwnDataField(record, "metadata");
+      const snapshotNote = normaliseNoteMetadata(metadata);
+      if (snapshotNote === undefined) return buildErrorEnvelope(id, refusal);
+      // The authorization above rested on an earlier read. If what it depended
+      // on has moved, it no longer covers this note: refuse as a denial would.
+      if (authorised !== undefined) {
+        const snapshotBasis = snapshotAuthorisationBasis(
+          metadata as Record<string, unknown>,
+          snapshotNote,
+          readOwnDataField(record, "notebookPathSnapshot"),
+        );
+        if (
+          snapshotBasis === undefined ||
+          !sameAuthorisationBasis(authorised.basis, snapshotBasis)
+        ) {
+          return buildErrorEnvelope(id, refusal);
+        }
+      }
+      return {
+        kind: "loaded",
+        note: snapshotNote,
+        contentRefusal: readOwnDataField(record, "contentRefusal"),
+        content: readOwnDataField(record, "content"),
+      };
+    };
+
+    const slot = readLargeRowSlot(runtime);
+    const rowBudget = readMainThreadRowBudget(runtime);
+
+    // One snapshot, reduced to the view this read works from. The row travels
+    // with it; a read that has to park drops it before the wait, which is also
+    // what makes that read take a second snapshot.
+    const inspect = async (): Promise<RpcAnyResponseEnvelope | SnapshotView> => {
+      const loaded = await loadSnapshot();
+      if (!isLoadedNoteSnapshot(loaded)) return loaded;
+      return {
+        kind: "view",
+        note: loaded.note,
+        contentRefusal: loaded.contentRefusal,
+        content: loaded.content,
+        large: storedDocumentChars(loaded.content) > rowBudget,
+      };
+    };
+
+    const first = await inspect();
+    if (!isSnapshotView(first)) return first;
+
+    // Policy before the gate: a locked note and a refused envelope are decided
+    // from metadata, so they neither wait for a permit nor take one. Reading the
+    // row first would let a locked note that still carries content wait behind
+    // every large read and then answer `read_failed` instead of `locked`.
+    const refuses =
+      first.contentRefusal !== undefined || readOwnBooleanField(first.note, "locked") === true;
+    if (!first.large || refuses || slot === undefined) {
+      note = first.note;
+      read = await readBoundedNoteContent(
+        runtime,
+        first.contentRefusal,
+        first.content,
+        noteId,
+        note,
+        id,
+        markdownBodyBytes,
+      );
+      return noteReadEnvelope(id, note, read);
     }
-    note = snapshotNote;
-    read = await readBoundedNoteContent(
-      runtime,
-      readOwnDataField(record, "contentRefusal"),
-      readOwnDataField(record, "content"),
-      noteId,
-      note,
-      id,
-      markdownBodyBytes,
-    );
-  }
-  const { contentStatus, contentReason, markdown, markdownBytes } = read;
-  const descriptors: PropertyDescriptorMap = {
-    kind: { value: "note", enumerable: true, configurable: false, writable: false },
-    note: { value: note, enumerable: true, configurable: false, writable: false },
-    contentStatus: {
-      value: contentStatus,
-      enumerable: true,
-      configurable: false,
-      writable: false,
-    },
-  };
-  if (contentReason !== undefined) {
-    descriptors.contentReason = {
-      value: contentReason,
-      enumerable: true,
-      configurable: false,
-      writable: false,
+
+    const deadline = readRequestDeadline(runtime, requestDeadline);
+    let permit = slot.tryAcquire();
+    const waited = permit === undefined;
+    if (permit === undefined) {
+      // Park without the row. A read that gets the permit straight away keeps
+      // it: dropping it there would cost a second snapshot on every large read.
+      // The re-read is keyed on this drop, so removing it cannot pass unnoticed.
+      dropSnapshotRow(first);
+      permit = await slot.wait(deadline);
+      if (permit === undefined) {
+        note = first.note;
+        read = { contentStatus: "unavailable", contentReason: "read_failed" };
+        return noteReadEnvelope(id, note, read);
+      }
+    }
+    // Released exactly once, whether the read finishes, returns early or throws:
+    // the gate is idempotent, but a permit released twice is a permit whose
+    // lifetime nobody can reason about from the call sites.
+    let released = false;
+    const releasePermit = (): void => {
+      if (released) return;
+      released = true;
+      permit?.release();
     };
+    try {
+      // A permit that arrives after this request's own deadline is a permit for
+      // an answer nobody is waiting for: doing the work would occupy the slot,
+      // the mutex and the worker for a response the server has already dropped.
+      if (waited && clockNow() >= deadline) {
+        note = first.note;
+        read = { contentStatus: "unavailable", contentReason: "read_failed" };
+        return noteReadEnvelope(id, note, read);
+      }
+      // The row this read parked with is gone, which is what makes it re-read:
+      // the snapshot it dropped may have been written or locked during the wait,
+      // and `inspect` re-checks both. A read that took the permit straight away
+      // still has its row and does not pay for a second one.
+      let view = first;
+      // Keyed on the row being gone, not on `waited`. Keyed on `waited` alone the
+      // drop could be deleted and only one test would notice — the one that watches
+      // whether the row is still reachable once the wait begins. Keyed like this,
+      // deleting the drop also serves the parked snapshot, which several tests see.
+      if (first.content === undefined) {
+        const second = await inspect();
+        if (!isSnapshotView(second)) return second;
+        view = second;
+        // The note shrank under the wait: this read re-took it precisely to find
+        // that out, and a row that no longer needs the slot must not hold it —
+        // the next read would wait behind a row that is not there.
+        if (!second.large) releasePermit();
+      }
+      note = view.note;
+      read = await readBoundedNoteContent(
+        runtime,
+        view.contentRefusal,
+        view.content,
+        noteId,
+        note,
+        id,
+        markdownBodyBytes,
+      );
+      return noteReadEnvelope(id, note, read);
+    } finally {
+      releasePermit();
+    }
   }
-  if (contentStatus === "ok") {
-    descriptors.markdown = {
-      value: markdown,
-      enumerable: true,
-      configurable: false,
-      writable: false,
-    };
-    descriptors.markdownBytes = {
-      value: markdownBytes,
-      enumerable: true,
-      configurable: false,
-      writable: false,
-    };
-  }
-  const result = objectFreeze(objectCreate(null, descriptors));
-  return buildResultSuccessEnvelope(id, result);
+  return noteReadEnvelope(id, note, read);
 }
 
 /**
@@ -2321,7 +2449,7 @@ async function readBoundedNoteContent(
     // A host that cannot even be read is no host: the read takes the inline path.
     worker = undefined;
   }
-  const largeDocument = storedDocumentChars(envelope) >= PROJECTION_WORKER_ROUTING_CHARS;
+  const largeDocument = storedDocumentChars(envelope) > readWorkerRoutingChars(runtime);
   let classification;
   if (worker !== undefined && (bodyMarkdownBytes !== undefined || largeDocument)) {
     let projection;
@@ -2359,6 +2487,181 @@ async function readBoundedNoteContent(
     markdown: classification.markdown ?? "",
     markdownBytes: classification.markdownBytes ?? 0,
   };
+}
+
+/**
+ * The row budget this read routes by. A runtime that names one is obeyed, so a
+ * test can route a small row; anything else — absent, not a positive integer,
+ * unreachable — is the registry value.
+ */
+function readMainThreadRowBudget(runtime: RpcHandlerRuntimeLike): number {
+  try {
+    const declared = runtime.mainThreadRowChars;
+    if (typeof declared === "number" && Number.isSafeInteger(declared) && declared > 0)
+      return declared;
+  } catch {
+    // A port that cannot be read is no override.
+  }
+  return MAIN_THREAD_ROW_CHARS;
+}
+
+/** A snapshot reduced to what the read still uses — across its wait, the row is not one of them. */
+type SnapshotView = {
+  readonly kind: "view";
+  readonly note: Record<string, unknown>;
+  readonly contentRefusal: unknown;
+  /** Dropped before a wait, so this read holds no large row across it. */
+  content?: unknown;
+  readonly large: boolean;
+};
+
+/**
+ * Let go of a row this read is about to wait for. Its caller keys the second
+ * snapshot on the row being gone, so this and the re-read cannot drift apart.
+ */
+function dropSnapshotRow(view: SnapshotView): void {
+  view.content = undefined;
+}
+
+/** A snapshot that passed the revision and authorisation checks. */
+type LoadedNoteSnapshot = {
+  readonly kind: "loaded";
+  readonly note: Record<string, unknown>;
+  readonly contentRefusal: unknown;
+  readonly content: unknown;
+};
+
+function isSnapshotView(value: RpcAnyResponseEnvelope | SnapshotView): value is SnapshotView {
+  return (value as { kind?: unknown }).kind === "view";
+}
+
+function isLoadedNoteSnapshot(
+  value: LoadedNoteSnapshot | RpcAnyResponseEnvelope,
+): value is LoadedNoteSnapshot {
+  return (value as { kind?: unknown }).kind === "loaded";
+}
+
+/** Fallback wait for the slot when a host supplies neither a deadline nor a budget. */
+const DEFAULT_LARGE_ROW_WAIT_MS = 8_000;
+
+/**
+ * Absolute deadline of the request being answered: the host's when it set one,
+ * otherwise this runtime's own, otherwise `clockNow()` plus the fallback wait.
+ * Something always comes back, so every read has a deadline to wait against.
+ */
+function readRequestDeadline(runtime: RpcHandlerRuntimeLike, override?: number): number {
+  if (typeof override === "number" && Number.isFinite(override)) return override;
+  try {
+    const value = runtime.requestDeadline;
+    if (typeof value === "number" && Number.isFinite(value)) return value;
+  } catch {
+    // A host that cannot be read gets the default budget below.
+  }
+  return clockNow() + readLargeRowWaitMs(runtime);
+}
+
+/** How long a read may wait for the large row slot when the host sets no deadline. */
+function readLargeRowWaitMs(runtime: RpcHandlerRuntimeLike): number {
+  try {
+    const value = runtime.largeRowWaitMs;
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
+  } catch {
+    // Fall through to the default.
+  }
+  return DEFAULT_LARGE_ROW_WAIT_MS;
+}
+
+/**
+ * The clock the large row gate counts on. `performance.now()` rather than
+ * `Date.now()`: a deadline is a duration, and the wall clock can step under a
+ * waiting read.
+ */
+function clockNow(): number {
+  return nodePerformance.now();
+}
+
+/** Stored-row size above which a read's projection is handed to the worker. */
+function readWorkerRoutingChars(runtime: RpcHandlerRuntimeLike): number {
+  try {
+    const value = runtime.workerRoutingChars;
+    if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return value;
+  } catch {
+    // Fall through to the registry value.
+  }
+  return WORKER_ROUTING_CHARS;
+}
+
+/**
+ * The large row slot, or nothing when this runtime has none.
+ *
+ * A slot that cannot even be read is no slot: the read proceeds ungated rather
+ * than failing, because the gate exists to bound memory, not to admit requests.
+ */
+function readLargeRowSlot(runtime: RpcHandlerRuntimeLike): RpcHandlerRuntimeLike["largeRowSlot"] {
+  try {
+    const slot = runtime.largeRowSlot;
+    if (
+      slot === undefined ||
+      typeof slot.tryAcquire !== "function" ||
+      typeof slot.wait !== "function"
+    ) {
+      return undefined;
+    }
+    return slot;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * The success envelope for a `notes.get` answer: the note, its content status
+ * and, when the body was produced, the Markdown and its byte count.
+ *
+ * Separate from the read because the read can be finished in more than one
+ * place: a large read that cannot get the large row slot before its deadline
+ * answers `unavailable` without having projected anything, and both answers are
+ * built the same way.
+ */
+function noteReadEnvelope(
+  id: string,
+  note: Record<string, unknown>,
+  read: BoundedNoteRead,
+): RpcAnyResponseEnvelope {
+  const { contentStatus, contentReason, markdown, markdownBytes } = read;
+  const descriptors: PropertyDescriptorMap = {
+    kind: { value: "note", enumerable: true, configurable: false, writable: false },
+    note: { value: note, enumerable: true, configurable: false, writable: false },
+    contentStatus: {
+      value: contentStatus,
+      enumerable: true,
+      configurable: false,
+      writable: false,
+    },
+  };
+  if (contentReason !== undefined) {
+    descriptors.contentReason = {
+      value: contentReason,
+      enumerable: true,
+      configurable: false,
+      writable: false,
+    };
+  }
+  if (contentStatus === "ok") {
+    descriptors.markdown = {
+      value: markdown,
+      enumerable: true,
+      configurable: false,
+      writable: false,
+    };
+    descriptors.markdownBytes = {
+      value: markdownBytes,
+      enumerable: true,
+      configurable: false,
+      writable: false,
+    };
+  }
+  const result = objectFreeze(objectCreate(null, descriptors));
+  return buildResultSuccessEnvelope(id, result);
 }
 
 function readNoteSnapshotMethod(

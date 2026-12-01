@@ -44,6 +44,7 @@ import {
   type StartNookdServerOptions,
 } from "./service/nookd-server.js";
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "./service/service-abuse-bounds.js";
+import { MAIN_THREAD_ROW_CHARS, WORKER_ROUTING_CHARS } from "./core/size-limits.js";
 import { resolveGroupId } from "./service/socket-group-resolver.js";
 import { createLogger } from "./logging/logger.js";
 import {
@@ -55,6 +56,9 @@ import type {
   StoredContentProjection,
 } from "./service/stored-content-projection.js";
 import type { RpcMethod } from "./service/rpc-protocol.js";
+import { createLargeRowGate } from "./service/large-row-gate.js";
+import { createStoredProjectionRoute } from "./service/stored-projection-route.js";
+import { projectStoredContent } from "./service/stored-content-projection.js";
 import { asRevisionToken } from "./core/notesnook-write-contract.js";
 import { NotesnookReadOnlyProjectionError } from "./core/notesnook-readonly-projection.js";
 import { createServicePolicyFromMethods, type ServicePolicy } from "./service/service-policy.js";
@@ -473,7 +477,9 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   // one read at a time falling back inline later. Nothing else has run yet, so
   // the store never has to be closed behind it.
   try {
-    const refused = (factories.assertProjectionWorkerEntry ?? assertProjectionWorkerEntry)() as unknown;
+    const refused = (
+      factories.assertProjectionWorkerEntry ?? assertProjectionWorkerEntry
+    )() as unknown;
     // A seam that returns a promise would otherwise pass this check while doing
     // its work later, so a refusal that arrives asynchronously escapes startup.
     if (typeof (refused as { then?: unknown } | undefined)?.then === "function") {
@@ -730,6 +736,47 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
       DEFAULT_SERVICE_ABUSE_BOUNDS.requestTimeoutMs - PROJECTION_WORKER_DEADLINE_MARGIN_MS,
     ),
   });
+  // One permit for a large stored row, process-wide. A read holds it until its
+  // answer is built: from just before its projection if it got the permit straight
+  // away, from just before its second snapshot if it had to park first.
+  //
+  // The gate bounds the rows held under the permit, which is one. It does not bound
+  // the rows in flight — every read fetches and measures its row before it can take
+  // the permit, and reads fetch in parallel, so any number of rows can be mid-fetch.
+  // What keeps a row out of the wait is the read's own drop before it parks; the
+  // census keeps its row instead, because it has no snapshot to retake. The one
+  // copy that can outlive a permit is a worker's: a timed-out projection settles
+  // before `terminate()` finishes, so the dying worker still holds it for a while.
+  //
+  // The deadline a read's wait uses is the one the server derived for that specific
+  // request, so the wait cannot outlast the request that is waiting for it; failing
+  // that, `DEFAULT_LARGE_ROW_WAIT_MS`. `largeRowWaitMs` below goes only to the census
+  // route, where it is the only budget there is.
+  //
+  // The slot bounds the wait, not the work after it: once a read has the permit
+  // its projection runs under the worker's own deadline, and its answer can still
+  // arrive after the request was abandoned. Bounding that too would mean cancelling
+  // a job mid-projection; the server drops the response either way.
+  const largeRowSlot = createLargeRowGate();
+  const largeRowWaitMs = Math.max(
+    1_000,
+    DEFAULT_SERVICE_ABUSE_BOUNDS.requestTimeoutMs - PROJECTION_WORKER_DEADLINE_MARGIN_MS,
+  );
+  // The same route the read path takes, for the paths that hold no snapshot of
+  // their own to retake: the edit census classifies each visible note the way a
+  // read would, under the same slot and the same budget.
+  const storedProjectionRoute = createStoredProjectionRoute(
+    {
+      worker: { project: (input) => projectionWorker.project(input) },
+      slot: largeRowSlot,
+      waitMs: largeRowWaitMs,
+      // Routing and slot budgets are different questions; the census must route
+      // where a read routes even though it gates where a read gates.
+      routingChars: WORKER_ROUTING_CHARS,
+      slotChars: MAIN_THREAD_ROW_CHARS,
+    },
+    projectStoredContent,
+  );
   const cleanup = onceAsync(async () => {
     try {
       await projectionWorker.shutdown();
@@ -789,6 +836,10 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
     projectionWorker: freeze({
       project: (input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined> =>
         projectionWorker.project(input),
+    }),
+    largeRowSlot: freeze({
+      tryAcquire: () => largeRowSlot.tryAcquire(),
+      wait: (deadline: number) => largeRowSlot.wait(deadline),
     }),
     cleanup,
   });
@@ -986,6 +1037,7 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
               { readOnly } as ServiceRuntime,
               operatorHandles,
               discoveryVisibility,
+              storedProjectionRoute,
             );
             const { create: _untrackedCreate, ...discoveryMethods } = discoveryRuntime;
             return createOperatorDiscoveryHandler(

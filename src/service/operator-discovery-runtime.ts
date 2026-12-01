@@ -12,6 +12,7 @@ import type {
 import type { OperatorPeer } from "./operator-server.js";
 import { OperatorWriteError } from "./notes-operator-write-runtime.js";
 import { createNotesEditCensus } from "./notes-edit-census.js";
+import type { StoredProjectionRoute } from "./stored-projection-route.js";
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
 const MAX_CURSOR_COUNT = 512;
@@ -110,6 +111,11 @@ export function createOperatorDiscoveryRuntime(
   service: ServiceRuntime,
   registry: OperatorHandleRegistry = createOperatorHandleRegistry(),
   visibility: DiscoveryVisibility,
+  /**
+   * The read route's projector, so a census classifies a large note the way a
+   * read would. Absent: every note is classified on this thread.
+   */
+  projectStored?: StoredProjectionRoute,
 ): OperatorDiscoveryRuntime {
   const cursors = new Map<string, CursorState>();
   const readOnly = service.readOnly;
@@ -126,6 +132,7 @@ export function createOperatorDiscoveryRuntime(
           listVisibleNotes: () => listNotesIfKnown(),
           isNoteVisible: (id) => visibility.isNoteVisible(id),
           readNoteSnapshot: (id) => readOnly.readNoteSnapshot!(id),
+          ...(projectStored === undefined ? {} : { projectStored }),
         })
       : undefined;
 

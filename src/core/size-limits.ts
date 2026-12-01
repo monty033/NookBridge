@@ -314,17 +314,40 @@ export const RESPONSE_BODY_BYTES = 2 * STORED_CONTENT_READ_BYTES;
 export const LARGE_BODY_SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES);
 
 /**
- * Stored-document size at or above which a note read is projected in the
- * projection worker even when the caller made no body offer.
+ * Stored row size above which a read's projection is handed to the worker.
  *
- * Counted in UTF-16 code units of the stored `data` field. That is an upper
- * bound on what the decoder is handed and needs no parsing, so the routing
- * decision stays cheap. It is a staging value: it exists so a large read does
- * not hold the event loop while it is decoded, and issue #337's measurement pass
- * replaces it with a value derived from the measured main-thread budget. Reads
- * below it are projected inline, exactly as they were before the worker existed.
+ * This entry routes; it never refuses, so it is not a content limit. It answers
+ * one question — is this row worth the handover? — and is the value slice 2
+ * measured: below it the copy to the worker costs more than the projection.
+ *
+ * Counted in UTF-16 code units of the stored `data` field, hence `_CHARS`: a row
+ * of this many code units can be about three times as many UTF-8 bytes.
  */
-export const PROJECTION_WORKER_ROUTING_CHARS = 32_768;
+export const WORKER_ROUTING_CHARS = 32_768;
+
+/**
+ * Stored row size above which one read at a time may hold its row on the main
+ * thread.
+ *
+ * A different question from {@link WORKER_ROUTING_CHARS}, and deliberately a
+ * separate number: routing asks whether to hand a row over, this asks whether a
+ * row that must be projected here is large enough to be worth serialising. A row
+ * over this budget takes the process-wide large row slot; a row at or under it
+ * takes no permit, because it is the size the main thread is proven to project
+ * and a permit would cost more than it bounds. Being under this budget says
+ * nothing about routing: such a row is still a worker job if it is over
+ * `WORKER_ROUTING_CHARS`.
+ *
+ * Counted in UTF-16 code units of the stored `data` field. Equal to
+ * `STORED_CONTENT_READ_BYTES` today by coincidence of the same fixture set, not
+ * by construction: #337 raises the read bound while this budget stays where the
+ * main thread is known to cope.
+ *
+ * Inert until the read bound moves: a row over 262,144 code units is at least
+ * that many UTF-8 bytes, so every snapshot reader refuses it long before this
+ * gate is consulted.
+ */
+export const MAIN_THREAD_ROW_CHARS = 262_144;
 
 /**
  * Absolute deadline for receiving a declared raw body, in milliseconds.
@@ -505,7 +528,8 @@ export const SIZE_LIMITS = Object.freeze({
   ADMISSION_ROW_BYTES,
   COMPOSITION_RELAY_BYTES,
   LARGE_BODY_SLOT_BYTES,
-  PROJECTION_WORKER_ROUTING_CHARS,
+  MAIN_THREAD_ROW_CHARS,
+  WORKER_ROUTING_CHARS,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   BODY_RECEIVE_TIMEOUT_MS,
