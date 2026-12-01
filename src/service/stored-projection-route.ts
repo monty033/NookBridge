@@ -12,7 +12,7 @@
 
 import { performance as nodePerformance } from "node:perf_hooks";
 
-import { MAIN_THREAD_ROW_BYTES } from "../core/size-limits.js";
+import { MAIN_THREAD_ROW_CHARS, WORKER_ROUTING_CHARS } from "../core/size-limits.js";
 import type { LargeRowGate, LargeRowPermit } from "./large-row-gate.js";
 import type {
   ProjectStoredContentInput,
@@ -28,8 +28,10 @@ export interface StoredProjectionRouteDeps {
   readonly worker?: ProjectionWorkerPort;
   /** Absent: no gate, so nothing bounds concurrent large rows here. */
   readonly slot?: LargeRowGate;
-  /** Routing budget in UTF-16 code units of the stored `data` field. */
-  readonly rowBudget?: number;
+  /** Size above which a row goes to the worker, in UTF-16 code units. */
+  readonly routingChars?: number;
+  /** Size above which a row must hold the slot, in UTF-16 code units. */
+  readonly slotChars?: number;
   /** How long a projection may wait for the slot before it gives up. */
   readonly waitMs?: number;
   readonly now?: () => number;
@@ -62,13 +64,15 @@ export function createStoredProjectionRoute(
   inline: (input: ProjectStoredContentInput) => StoredContentProjection,
 ): StoredProjectionRoute {
   const now = deps.now ?? (() => nodePerformance.now());
-  const rowBudget = deps.rowBudget ?? MAIN_THREAD_ROW_BYTES;
+  const routingChars = deps.routingChars ?? WORKER_ROUTING_CHARS;
+  const slotChars = deps.slotChars ?? MAIN_THREAD_ROW_CHARS;
   const waitMs = deps.waitMs ?? 8_000;
 
   return async (input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined> => {
-    if (deps.worker === undefined || storedChars(input.envelope) <= rowBudget) return inline(input);
+    const chars = storedChars(input.envelope);
+    if (deps.worker === undefined || chars <= routingChars) return inline(input);
     let permit: LargeRowPermit | undefined;
-    if (deps.slot !== undefined) {
+    if (deps.slot !== undefined && chars > slotChars) {
       permit = deps.slot.tryAcquire() ?? (await deps.slot.wait(now() + waitMs, now()));
       if (permit === undefined) return undefined;
     }

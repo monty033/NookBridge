@@ -44,6 +44,7 @@ import {
   type StartNookdServerOptions,
 } from "./service/nookd-server.js";
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "./service/service-abuse-bounds.js";
+import { MAIN_THREAD_ROW_CHARS, WORKER_ROUTING_CHARS } from "./core/size-limits.js";
 import { resolveGroupId } from "./service/socket-group-resolver.js";
 import { createLogger } from "./logging/logger.js";
 import {
@@ -736,12 +737,17 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
     ),
   });
   // One permit for a large stored row, process-wide: a read that materialises a
-  // row over MAIN_THREAD_ROW_BYTES holds it from the snapshot until its answer is
+  // row over MAIN_THREAD_ROW_CHARS holds it from the snapshot until its answer is
   // built, so only one such row exists in this process at a time. A read that
-  // cannot take it waits here rather than queueing with the row in hand. The
+  // cannot take it drops its row and waits here rather than queueing with it. The
   // deadline it waits against is the one the server derived for that specific
   // request, so the wait cannot outlast the request that is waiting for it; the
   // budget below is only the fallback for an embedder that sets no deadline.
+  //
+  // The slot bounds the wait, not the work after it: once a read has the permit
+  // its projection runs under the worker's own deadline, and its answer can still
+  // arrive after the request was abandoned. Bounding that too would mean cancelling
+  // a job mid-projection; the server drops the response either way.
   const largeRowSlot = createLargeRowGate();
   const largeRowWaitMs = Math.max(
     1_000,
@@ -755,6 +761,10 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
       worker: { project: (input) => projectionWorker.project(input) },
       slot: largeRowSlot,
       waitMs: largeRowWaitMs,
+      // Routing and slot budgets are different questions; the census must route
+      // where a read routes even though it gates where a read gates.
+      routingChars: WORKER_ROUTING_CHARS,
+      slotChars: MAIN_THREAD_ROW_CHARS,
     },
     projectStoredContent,
   );

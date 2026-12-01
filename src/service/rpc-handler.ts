@@ -28,6 +28,7 @@
  */
 
 import { Buffer } from "node:buffer";
+import { performance as nodePerformance } from "node:perf_hooks";
 import {
   STAGE5_RPC_LIMITS,
   type RpcErrorEnvelope,
@@ -66,7 +67,7 @@ import {
 import {
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
-  MAIN_THREAD_ROW_BYTES,
+  MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
 } from "../core/size-limits.js";
 import type { LargeRowPermit } from "./large-row-gate.js";
@@ -204,12 +205,12 @@ export interface RpcHandlerRuntimeLike {
   readonly workerRoutingChars?: number;
   /**
    * Size above which a read may hold its row on this thread, in UTF-16 code units
-   * of the stored `data` field. Defaults to `MAIN_THREAD_ROW_BYTES`; present so a
+   * of the stored `data` field. Defaults to `MAIN_THREAD_ROW_CHARS`; present so a
    * test can exercise the gate with a row small enough to build. Independent of
    * `workerRoutingChars`: routing decides whether to hand a row over, this
    * decides whether a row kept here is large enough to serialise.
    */
-  readonly mainThreadRowBytes?: number;
+  readonly mainThreadRowChars?: number;
   /**
    * How long a read may wait for the slot when the host sets no absolute
    * {@link requestDeadline}. Defaults to {@link DEFAULT_LARGE_ROW_WAIT_MS}.
@@ -2295,7 +2296,7 @@ async function runNotesGet(
       };
     };
 
-    const first = await inspect(slot !== undefined);
+    const first = await inspect();
     if (!isSnapshotView(first)) return first;
 
     // Policy before the gate: a locked note and a refused envelope are decided
@@ -2322,6 +2323,9 @@ async function runNotesGet(
     let permit = slot.tryAcquire();
     const waited = permit === undefined;
     if (permit === undefined) {
+      // Park without the row. A read that gets the permit straight away keeps
+      // it: dropping it there would cost a second snapshot on every large read.
+      dropSnapshotRow(first);
       permit = await slot.wait(deadline);
       if (permit === undefined) {
         note = first.note;
@@ -2338,13 +2342,20 @@ async function runNotesGet(
         read = { contentStatus: "unavailable", contentReason: "read_failed" };
         return noteReadEnvelope(id, note, read);
       }
-      const second = await inspect();
-      if (!isSnapshotView(second)) return second;
-      note = second.note;
+      // Only a read that parked needs the second snapshot: it checks revision and
+      // lock again, and the row it just dropped may have changed under the wait.
+      // A read that took the permit straight away still has the row it fetched.
+      let view = first;
+      if (waited) {
+        const second = await inspect();
+        if (!isSnapshotView(second)) return second;
+        view = second;
+      }
+      note = view.note;
       read = await readBoundedNoteContent(
         runtime,
-        second.contentRefusal,
-        second.content,
+        view.contentRefusal,
+        view.content,
         noteId,
         note,
         id,
@@ -2469,24 +2480,34 @@ async function readBoundedNoteContent(
  */
 function readMainThreadRowBudget(runtime: RpcHandlerRuntimeLike): number {
   try {
-    const declared = runtime.mainThreadRowBytes;
+    const declared = runtime.mainThreadRowChars;
     if (typeof declared === "number" && Number.isSafeInteger(declared) && declared > 0)
       return declared;
   } catch {
     // A port that cannot be read is no override.
   }
-  return MAIN_THREAD_ROW_BYTES;
+  return MAIN_THREAD_ROW_CHARS;
 }
 
 /** A snapshot reduced to what may still be reachable after the read returns. */
-type SnapshotView = {
+export type SnapshotView = {
   readonly kind: "view";
   readonly note: Record<string, unknown>;
   readonly contentRefusal: unknown;
-  /** Absent for a row over the budget, so the row dies with this scope. */
-  readonly content?: unknown;
+  /** Dropped before a wait, so nothing holds a large row across it. */
+  content?: unknown;
   readonly large: boolean;
 };
+
+/**
+ * Let go of a row this read is about to wait for.
+ *
+ * Exported for its own test: whether the row is still reachable across the wait
+ * is a memory question, and a scope that keeps it cannot be seen from outside.
+ */
+export function dropSnapshotRow(view: SnapshotView): void {
+  view.content = undefined;
+}
 
 /** A snapshot that passed the revision and authorisation checks. */
 type LoadedNoteSnapshot = {
@@ -2506,14 +2527,15 @@ function isLoadedNoteSnapshot(
   return (value as { kind?: unknown }).kind === "loaded";
 }
 
+/** Fallback wait for the slot when a host supplies neither a deadline nor a budget. */
+const DEFAULT_LARGE_ROW_WAIT_MS = 8_000;
+
 /**
  * The large row slot, or nothing when this runtime has none.
  *
  * A slot that cannot even be read is no slot: the read proceeds ungated rather
  * than failing, because the gate exists to bound memory, not to admit requests.
  */
-/** Fallback wait for the slot when a host supplies neither a deadline nor a budget. */
-const DEFAULT_LARGE_ROW_WAIT_MS = 8_000;
 
 /** Absolute epoch-ms deadline of the request being answered, when the host sets one. */
 function readRequestDeadline(runtime: RpcHandlerRuntimeLike, override?: number): number {
@@ -2538,8 +2560,13 @@ function readLargeRowWaitMs(runtime: RpcHandlerRuntimeLike): number {
   return DEFAULT_LARGE_ROW_WAIT_MS;
 }
 
+/**
+ * The clock the large row gate counts on. `performance.now()` rather than
+ * `Date.now()`: a deadline is a duration, and the wall clock can step under a
+ * waiting read.
+ */
 function clockNow(): number {
-  return Date.now();
+  return nodePerformance.now();
 }
 
 /** Stored-row size above which a read's projection is handed to the worker. */

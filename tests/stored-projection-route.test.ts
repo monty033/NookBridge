@@ -41,7 +41,8 @@ describe("the stored projection route", () => {
             return undefined;
           },
         },
-        rowBudget: 8, // `<p>x</p>` is exactly 8
+        routingChars: 8,
+        slotChars: 8, // `<p>x</p>` is exactly 8
       },
       projectStoredContent,
     );
@@ -70,7 +71,8 @@ describe("the stored projection route", () => {
           wait: async () => undefined,
           busy: true,
         },
-        rowBudget: 8,
+        routingChars: 8,
+        slotChars: 8,
       },
       projectStoredContent,
     );
@@ -101,7 +103,8 @@ describe("the stored projection route", () => {
           },
           busy: true,
         },
-        rowBudget: 8,
+        routingChars: 8,
+        slotChars: 8,
       },
       projectStoredContent,
     );
@@ -123,7 +126,8 @@ describe("the stored projection route", () => {
           },
         },
         slot: { tryAcquire: () => undefined, wait: async () => undefined, busy: true },
-        rowBudget: 8,
+        routingChars: 8,
+        slotChars: 8,
       },
       projectStoredContent,
     );
@@ -137,7 +141,8 @@ describe("the stored projection route", () => {
       {
         worker: { project: async () => undefined },
         slot: { tryAcquire: () => taken.value, wait: async () => undefined, busy: true },
-        rowBudget: 8,
+        routingChars: 8,
+        slotChars: 8,
       },
       projectStoredContent,
     );
@@ -156,7 +161,8 @@ describe("the stored projection route", () => {
           },
         },
         slot: { tryAcquire: () => taken.value, wait: async () => undefined, busy: true },
-        rowBudget: 8,
+        routingChars: 8,
+        slotChars: 8,
       },
       projectStoredContent,
     );
@@ -166,7 +172,10 @@ describe("the stored projection route", () => {
   });
 
   it("projects inline when there is no worker at all", async () => {
-    const route = createStoredProjectionRoute({ rowBudget: 8 }, projectStoredContent);
+    const route = createStoredProjectionRoute(
+      { routingChars: 8, slotChars: 8 },
+      projectStoredContent,
+    );
     const result = await route(input("large"));
     expect(result?.outcome).toBe("strict");
   });
@@ -202,5 +211,47 @@ describe("the census on the read route", () => {
     const result = await census.corpus();
     expect(result.projection.strict).toBe(1);
     expect(result.total).toBe(1);
+  });
+
+  it("reports a note it could not route as unavailable, not as intact", async () => {
+    // The route answers undefined only when the slot could not be taken. Decoding
+    // the retained row here would be the main-thread work the slot prevents, and
+    // counting it as classified would report a corpus figure we did not measure.
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [{ id: NOTE_ID }],
+      readNoteSnapshot: async () => snapshot("large"),
+      projectStored: async () => undefined,
+    });
+    const result = await census.corpus();
+    expect(result.total).toBe(1);
+    expect(result.projection.unavailable).toBe(1);
+    expect(result.projection.strict).toBe(0);
+  });
+
+  it("routes a row between the routing and slot budgets to the worker", async () => {
+    // The census routes where a read routes: a row past the routing threshold is
+    // worker work even though it is under the budget that needs the slot.
+    const seen: ProjectStoredContentInput[] = [];
+    const route = createStoredProjectionRoute(
+      {
+        routingChars: 8,
+        slotChars: 10_000,
+        worker: {
+          project: async (projectionInput) => {
+            seen.push(projectionInput);
+            return projectStoredContent(projectionInput);
+          },
+        },
+      },
+      projectStoredContent,
+    );
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [{ id: NOTE_ID }],
+      readNoteSnapshot: async () => snapshot("large"),
+      projectStored: route,
+    });
+    const result = await census.corpus();
+    expect(seen).toHaveLength(1);
+    expect(result.projection.strict).toBe(1);
   });
 });

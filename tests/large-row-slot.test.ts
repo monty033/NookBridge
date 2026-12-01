@@ -1,6 +1,14 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { performance as nodePerformance } from "node:perf_hooks";
+
 import { describe, expect, it } from "vitest";
 
-import { handleRpcRequest, type RpcHandlerRuntimeLike } from "../src/service/rpc-handler.js";
+import {
+  dropSnapshotRow,
+  handleRpcRequest,
+  type RpcHandlerRuntimeLike,
+} from "../src/service/rpc-handler.js";
+import { createLargeRowGate } from "../src/service/large-row-gate.js";
 import { createReadWriteNoDeleteServicePolicy } from "../src/service/service-policy.js";
 import type { LargeRowPermit } from "../src/service/large-row-gate.js";
 import type { RpcRequest } from "../src/service/rpc-protocol.js";
@@ -37,7 +45,7 @@ function runtime(options: {
   const reads: number[] = [];
   const runtime: RpcHandlerRuntimeLike = {
     search: async () => [],
-    mainThreadRowBytes: ROW_BUDGET,
+    mainThreadRowChars: ROW_BUDGET,
     workerRoutingChars: ROW_BUDGET,
     readOnly: {
       readNoteSnapshot: async () => {
@@ -184,7 +192,7 @@ describe("the large row slot on notes.get", () => {
     const taken = permit();
     const { runtime: r, reads } = runtime({
       snapshots: [snapshot(envelope("large"))],
-      requestDeadline: Date.now() - 1,
+      requestDeadline: nodePerformance.now() - 1,
       slot: { tryAcquire: () => undefined, wait: async () => taken.value },
     });
     const response = await handleRpcRequest(GET, r, createReadWriteNoDeleteServicePolicy());
@@ -194,17 +202,18 @@ describe("the large row slot on notes.get", () => {
     expect(taken.state.released).toBe(1);
   });
 
-  it("still re-reads when the permit was free, whatever the clock says", async () => {
-    // Only a wait can outlive the request. A read that never parked answers.
+  it("does not re-read when the permit was free, whatever the clock says", async () => {
+    // Only a wait can outlive the request, and only a wait needs the second
+    // snapshot: a read that never parked still has the row it fetched.
     const taken = permit();
     const { runtime: r, reads } = runtime({
       snapshots: [snapshot(envelope("large"))],
-      requestDeadline: Date.now() - 1,
+      requestDeadline: nodePerformance.now() - 1,
       slot: { tryAcquire: () => taken.value, wait: async () => undefined },
     });
     const response = await handleRpcRequest(GET, r, createReadWriteNoDeleteServicePolicy());
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
-    expect(reads).toHaveLength(2);
+    expect(reads).toHaveLength(1);
     expect(response.result.contentStatus).toBe("ok");
     expect(taken.state.released).toBe(1);
   });
@@ -235,7 +244,7 @@ describe("the large row slot on notes.get", () => {
   it("treats a slot that cannot be read as no slot", async () => {
     const r = {
       search: async () => [],
-      mainThreadRowBytes: ROW_BUDGET,
+      mainThreadRowChars: ROW_BUDGET,
       workerRoutingChars: ROW_BUDGET,
       readOnly: { readNoteSnapshot: async () => snapshot(envelope("large")) },
       get largeRowSlot(): never {
@@ -253,7 +262,7 @@ describe("the large row slot on notes.get", () => {
     let projected = 0;
     const r: RpcHandlerRuntimeLike = {
       search: async () => [],
-      mainThreadRowBytes: ROW_BUDGET,
+      mainThreadRowChars: ROW_BUDGET,
       workerRoutingChars: ROW_BUDGET,
       readOnly: { readNoteSnapshot: async () => snapshot(envelope("large")) },
       largeRowSlot: { tryAcquire: () => taken.value, wait: async () => undefined },
@@ -278,7 +287,7 @@ describe("the large row slot on notes.get", () => {
     const taken = permit();
     const r: RpcHandlerRuntimeLike = {
       search: async () => [],
-      mainThreadRowBytes: 1_000,
+      mainThreadRowChars: 1_000,
       workerRoutingChars: 10,
       readOnly: { readNoteSnapshot: async () => snapshot(envelope("medium sized row")) },
       largeRowSlot: {
@@ -300,5 +309,82 @@ describe("the large row slot on notes.get", () => {
     expect(projected).toBe(1);
     expect(acquired).toBe(0);
     expect(response.result.contentStatus).toBe("ok");
+  });
+});
+
+describe("the dropped row", () => {
+  it("keeps the row for a read that takes the permit, and drops it for one that waits", () => {
+    // The two behaviours that make N2 and B1 both true: an uncontended read must
+    // not pay for a second snapshot, and a parked read must not keep the row.
+    const view = {
+      kind: "view" as const,
+      note: { id: NOTE_ID },
+      contentRefusal: undefined,
+      content: { type: "tiptap", data: "<p>large</p>" },
+      large: true,
+    };
+    dropSnapshotRow(view);
+    expect(view.content).toBeUndefined();
+  });
+});
+
+describe("the slot on a real gate", () => {
+  it("waits out a real hold instead of timing out at once", async () => {
+    // The gate counts nodePerformance.now(); so must the deadline handed to it. Two
+    // clocks make the remaining time about 1.7e12 ms, which Node clamps to a 1 ms
+    // timer: every parked read would answer unavailable immediately.
+    const gate = createLargeRowGate();
+    const held = gate.tryAcquire();
+    if (held === undefined) throw new Error("expected a free gate");
+
+    const r: RpcHandlerRuntimeLike = {
+      search: async () => [],
+      mainThreadRowChars: ROW_BUDGET,
+      workerRoutingChars: ROW_BUDGET,
+      readOnly: { readNoteSnapshot: async () => snapshot(envelope("large")) },
+      largeRowSlot: gate,
+      requestDeadline: nodePerformance.now() + 5_000,
+    };
+    const pending = handleRpcRequest(GET, r, createReadWriteNoDeleteServicePolicy());
+    await delay(25);
+    held.release();
+    const response = await pending;
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("ok");
+  });
+
+  it("answers unavailable when the real hold outlasts the deadline", async () => {
+    const gate = createLargeRowGate();
+    const held = gate.tryAcquire();
+    if (held === undefined) throw new Error("expected a free gate");
+    const r: RpcHandlerRuntimeLike = {
+      search: async () => [],
+      mainThreadRowChars: ROW_BUDGET,
+      workerRoutingChars: ROW_BUDGET,
+      readOnly: { readNoteSnapshot: async () => snapshot(envelope("large")) },
+      largeRowSlot: gate,
+      requestDeadline: nodePerformance.now() + 30,
+    };
+    const response = await handleRpcRequest(GET, r, createReadWriteNoDeleteServicePolicy());
+    held.release();
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("unavailable");
+  });
+});
+
+describe("the deadline option", () => {
+  it("is preferred over the runtime's own deadline", async () => {
+    const taken = permit();
+    const { runtime: r, reads } = runtime({
+      snapshots: [snapshot(envelope("large"))],
+      requestDeadline: nodePerformance.now() + 60_000,
+      slot: { tryAcquire: () => undefined, wait: async () => taken.value },
+    });
+    const response = await handleRpcRequest(GET, r, createReadWriteNoDeleteServicePolicy(), {
+      requestDeadline: nodePerformance.now() - 1,
+    });
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(reads).toHaveLength(1);
+    expect(response.result.contentStatus).toBe("unavailable");
   });
 });

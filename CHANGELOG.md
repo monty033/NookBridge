@@ -8,23 +8,26 @@ release entries describe the supported boundary at the time of the release.
 ### Added
 
 - One large row at a time on the main thread. A read whose stored row is over the
-  main-thread budget holds a process-wide slot from its snapshot until its answer
+  main-thread budget holds a process-wide slot from that snapshot until its answer
   is built, so a daemon under concurrent large reads materializes one such row
   rather than one per request. A read that finds the slot held drops the row it
   fetched, waits against that request's own deadline, and re-takes the snapshot —
   which re-checks the revision and the lock — instead of queueing with the row in
   memory; a permit that arrives after the request was abandoned is released
-  without re-reading. Callers that did not negotiate a body still never see
+  without re-reading. A read that takes the permit straight away keeps the row it
+  already has and does not re-read. Callers that did not negotiate a body still never see
   `busy`. The lock and refusal decisions run before the gate, so a locked note
   never waits for a permit and is never reported as a failed read.
 - Two routing numbers instead of one: `WORKER_ROUTING_CHARS` (32,768) decides when
-  a row is worth handing to the worker, `MAIN_THREAD_ROW_BYTES` (262,144) decides
+  a row is worth handing to the worker, `MAIN_THREAD_ROW_CHARS` (262,144) decides
   when a row projected here must hold the slot. The second is inert until the read
-  bound moves: nothing over it can reach the read path today.
+  bound moves: the read path refuses a row over 16,384 bytes long before this
+  budget is reached.
 - The edit census classifies each visible note through the same route, so a corpus
   census no longer decodes every large note on the main thread. It keeps its own
   policy, and a note whose row it could not project is reported `unavailable`
-  rather than decoded inline with no permit.
+  rather than decoded inline with no permit, and it routes where a read routes even
+  when it gates elsewhere.
 - A projection worker for note reads. Decoding a stored document and serializing
   it to Markdown now run off the daemon's main thread, one job at a time. A read
   whose stored document is large is projected there from its first attempt, so

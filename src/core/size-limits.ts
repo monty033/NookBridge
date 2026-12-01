@@ -345,7 +345,7 @@ export const WORKER_ROUTING_CHARS = 32_768;
  * that many UTF-8 bytes, so every snapshot reader refuses it long before this
  * gate is consulted.
  */
-export const MAIN_THREAD_ROW_BYTES = 262_144;
+export const MAIN_THREAD_ROW_CHARS = 262_144;
 
 /**
  * Absolute deadline for receiving a declared raw body, in milliseconds.
@@ -526,7 +526,7 @@ export const SIZE_LIMITS = Object.freeze({
   ADMISSION_ROW_BYTES,
   COMPOSITION_RELAY_BYTES,
   LARGE_BODY_SLOT_BYTES,
-  MAIN_THREAD_ROW_BYTES,
+  MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,

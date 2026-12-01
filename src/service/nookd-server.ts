@@ -30,6 +30,8 @@ import {
   normalizeServiceAbuseBounds,
   type ServiceAbuseBounds,
 } from "./service-abuse-bounds.js";
+import { performance as nodePerformance } from "node:perf_hooks";
+
 import { handleRpcRequest, type RpcHandlerRuntimeLike } from "./rpc-handler.js";
 import {
   canCarryMarkdownAsBody,
@@ -91,18 +93,25 @@ export type NookdPeerResolver = (
   signal: AbortSignal,
 ) => Promise<OperatorPeer | undefined>;
 
-/** Operator literals the daemon socket neither serves nor answers. */
 /**
  * How long before the server's own request timeout a read must stop waiting for
  * the large row slot, so the answer it produces still belongs to a live request.
  */
 const REQUEST_DEADLINE_MARGIN_MS = 2_000;
 
-/** The moment this request stops being worth working on. */
+/**
+ * The moment this request stops being worth working on.
+ *
+ * `performance.now()`, the same clock the large row gate counts on: a deadline
+ * from one clock compared against another is not a deadline, and the systems
+ * clock can step.
+ */
 function requestDeadline(requestTimeoutMs: number): number {
   const budget = Math.max(1_000, requestTimeoutMs - REQUEST_DEADLINE_MARGIN_MS);
-  return Date.now() + budget;
+  return nodePerformance.now() + budget;
 }
+
+/** Operator literals the daemon socket neither serves nor answers. */
 
 function isOperatorOnlyMethod(method: string): boolean {
   return (
@@ -1064,12 +1073,9 @@ export async function startNookdServer(
                 })
               : handleRpcRequest(handlerRequest, normalized.runtime, normalized.policy, {
                   requestDeadline: requestDeadline(normalized.abuseBounds.requestTimeoutMs),
-                    bodyPath: usedBody,
-                    ...(acceptBodyBytes === undefined
-                      ? {}
-                      : { markdownBodyBytes: acceptBodyBytes }),
-                  },
-                );
+                  bodyPath: usedBody,
+                  ...(acceptBodyBytes === undefined ? {} : { markdownBodyBytes: acceptBodyBytes }),
+                });
           if (bodyLease !== undefined) {
             const lease = bodyLease;
             // A disconnect can end the transport first; the slot remains owned

@@ -45,7 +45,7 @@ function runtimeWith(
   const seen: ProjectStoredContentInput[] = [];
   const runtime: RpcHandlerRuntimeLike = {
     search: async () => [],
-    mainThreadRowBytes: INJECTED_ROW_BUDGET,
+    mainThreadRowChars: INJECTED_ROW_BUDGET,
     workerRoutingChars: INJECTED_ROW_BUDGET,
     noteMetadata: async () => metadata,
     readOnly: {
