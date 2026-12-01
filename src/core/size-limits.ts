@@ -327,6 +327,22 @@ export const LARGE_BODY_SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_
 export const PROJECTION_WORKER_ROUTING_CHARS = 32_768;
 
 /**
+ * Stored row size above which a read is projected in the worker under the large
+ * row slot, rather than inline on the main thread.
+ *
+ * This entry routes; it never refuses, so it is not a content limit. Equal to
+ * `STORED_CONTENT_READ_BYTES`, which is the value the main thread is proven to
+ * project today: a row at or under it is projected inline exactly as before, so
+ * small reads take no slot and their fixtures stay byte-identical.
+ *
+ * Counted in UTF-16 code units of the stored `data` field, the same measure and
+ * threshold as `PROJECTION_WORKER_ROUTING_CHARS`, which it supersedes: this is
+ * the routing rule, and the larger of the two decides. Both are staging values
+ * until issue #337's measurement pass sizes the main-thread budget.
+ */
+export const MAIN_THREAD_ROW_BYTES = 262_144;
+
+/**
  * Absolute deadline for receiving a declared raw body, in milliseconds.
  *
  * This is not an idle-between-chunks timeout: a peer cannot extend a body
@@ -506,6 +522,7 @@ export const SIZE_LIMITS = Object.freeze({
   COMPOSITION_RELAY_BYTES,
   LARGE_BODY_SLOT_BYTES,
   PROJECTION_WORKER_ROUTING_CHARS,
+  MAIN_THREAD_ROW_BYTES,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   BODY_RECEIVE_TIMEOUT_MS,
