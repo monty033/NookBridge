@@ -175,7 +175,8 @@ describe("generic systemd installer — corrected Linux artifact contract (RED)"
     // Without a ceiling the only bound on the worker is V8's default, which is
     // not a number this service chose. The value is staging until #337 measures.
     expect(output).toContain("MemoryAccounting=yes");
-    expect(output).toContain("MemoryMax=");
+    // The value, not just the key: `MemoryMax=infinity` would pass a bare check.
+    expect(output).toContain("MemoryMax=4G");
   });
 
   it("renders a unit whose ExecStart goes through /opt/nookbridge/current", () => {

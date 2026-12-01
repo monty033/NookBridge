@@ -268,6 +268,11 @@ export type NookdStartupFactories = Readonly<{
    * Production omits it and reads the system passwd and group files.
    */
   createPrincipalDirectory?: () => PrincipalDirectory;
+  /**
+   * Offline test seam for the projection worker entry check. Production omits it
+   * and looks for the entry beside this module.
+   */
+  assertProjectionWorkerEntry?: () => void;
 }>;
 
 /**
@@ -401,6 +406,7 @@ const PRODUCTION_STARTUP_FACTORIES: NookdStartupFactories = freeze({
   loadConfig: (path, options) => loadServiceConfig(path, options),
   createKeyStore: (options) => createSystemdCredentialKeyStore(options),
   createRuntime: (options) => createProductionServiceRuntime(options),
+  assertProjectionWorkerEntry: () => assertProjectionWorkerEntry(),
   readSettingsFile: (path) => readFileSync(path, "utf8"),
   startServer: (options) => startNookdServer(options),
 });
@@ -460,6 +466,16 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   } catch (error) {
     const category = getSafeStartupCategory(error);
     throw startupError(category ?? "invalid_arguments");
+  }
+
+  // Before a store, socket or credential is opened: a package that omits the
+  // worker entry fails here, where a failure leaves nothing behind, rather than
+  // one read at a time falling back inline later. Nothing else has run yet, so
+  // the store never has to be closed behind it.
+  try {
+    (factories.assertProjectionWorkerEntry ?? assertProjectionWorkerEntry)();
+  } catch {
+    throw startupError("runtime");
   }
 
   let config: ServiceConfig;
@@ -699,9 +715,6 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   // cannot be made fails that job rather than minting a key of its own. Its death
   // is recorded categorically: the reason, never a message.
   const projectionWorkerLogger = createLogger({ bindings: { component: "nookd" } });
-  // Fail here rather than one read at a time: a package that omits the entry
-  // would otherwise fall back inline for every large read with nothing saying why.
-  assertProjectionWorkerEntry();
   const projectionWorker = createProjectionWorkerHost({
     audit: (event) => projectionWorkerLogger.info("projection worker exited", { ...event }),
     // This bounds one projection, not the request: the margin covers framing and
