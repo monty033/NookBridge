@@ -37,6 +37,24 @@ Cap 4's 8 KiB inline bound refuses a single paragraph holding one long pasted
 line. Cap 5's 4,096 blocks refuses a note of a few hundred pages even when every
 block is tiny. Neither of those is a Notesnook limit.
 
+## M1. Main-thread baseline at today's bound (262,144)
+
+The deployed bound, measured on the main thread with the caps lifted. These are
+the shapes a caller can already send today:
+
+| shape | blocks | main-thread stall | worker | worker heap | outcome |
+|---|---|---|---|---|---|
+| many tiny blocks | 32,252 | **1,732 ms** | 1,686 ms | 114 MiB | `strict` |
+| deep nesting, 40 levels | 10,240 | **6,218 ms** | 6,135 ms | 43 MiB | `strict` |
+
+Two things follow. At the bound the service already permits, one read can block
+the event loop for 1.7 s, and a deeply nested one for 6.2 s — which is the
+justification for the worker regardless of what the ceiling becomes. And the
+`monitorEventLoopDelay` figures recorded earlier in this pass (p99 ≈ 0) were
+meaningless: a single synchronous call starves the loop, so the histogram
+samples nothing. The call's own duration is the stall, and that is what this
+table records.
+
 ## M2. Cost at the target size
 
 Produced with the caps lifted, so these are the cost of the work rather than the
