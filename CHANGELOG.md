@@ -19,8 +19,10 @@ release entries describe the supported boundary at the time of the release.
   answer it already used for unreadable content; a read that made no offer falls
   back to projecting inline, so callers that do not negotiate see byte-identical
   results. Three deaths inside a minute make the worker path unavailable for
-  thirty seconds; reads that do not use it are unaffected. The worker runs at
-  today's staging bounds; issue #337 replaces them with Notesnook's own limits.
+  thirty seconds; reads that do not use it are unaffected. The daemon now refuses
+  to start if the worker entry is missing from the build, rather than failing one
+  read at a time. The worker runs at today's staging bounds; issue #337 replaces
+  them with Notesnook's own limits.
 - Protocol-2 response bodies for note reads. A daemon that advertises protocol 2
   can return note Markdown as a declared body when the caller offers to accept
   one, so a read that answered `oversize` only because the Markdown did not fit

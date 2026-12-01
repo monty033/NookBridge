@@ -141,8 +141,9 @@ export function projectionWorkerEntryUrl(moduleUrl: string = import.meta.url): U
 
 /**
  * Proves the entry is where the host will look for it. A package that omits the
- * file would otherwise fail one read at a time, each falling back inline, with
- * nothing saying why — so startup refuses instead.
+ * file would otherwise fail one read at a time — each death logged, each read
+ * falling back inline — so the symptom is a slow read rather than a broken
+ * install. Startup refuses instead.
  */
 export function assertProjectionWorkerEntry(
   url: URL = projectionWorkerEntryUrl(),

@@ -473,7 +473,12 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   // one read at a time falling back inline later. Nothing else has run yet, so
   // the store never has to be closed behind it.
   try {
-    (factories.assertProjectionWorkerEntry ?? assertProjectionWorkerEntry)();
+    const refused = (factories.assertProjectionWorkerEntry ?? assertProjectionWorkerEntry)() as unknown;
+    // A seam that returns a promise would otherwise pass this check while doing
+    // its work later, so a refusal that arrives asynchronously escapes startup.
+    if (typeof (refused as { then?: unknown } | undefined)?.then === "function") {
+      throw new Error("projection worker entry check must be synchronous");
+    }
   } catch {
     throw startupError("runtime");
   }

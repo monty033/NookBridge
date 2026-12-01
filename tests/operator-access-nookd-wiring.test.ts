@@ -203,8 +203,26 @@ describe("nookd operatorAccess wiring", () => {
     await expect(startNookd({ configPath: CONFIG_PATH, factories })).rejects.toMatchObject({
       category: "runtime",
     });
+    // Nothing that opens something may have run: not the config, not the key
+    // store, not the store, not the server.
+    expect(factories.loadConfig).not.toHaveBeenCalled();
+    expect(factories.createKeyStore).not.toHaveBeenCalled();
     expect(factories.createRuntime).not.toHaveBeenCalled();
     expect(factories.startServer).not.toHaveBeenCalled();
+  });
+
+  it("refuses startup when the entry check answers asynchronously", async () => {
+    // An async seam would otherwise pass while doing its work later, so the
+    // refusal would arrive after startup had continued.
+    vi.stubEnv("CREDENTIALS_DIRECTORY", CREDENTIALS_DIRECTORY);
+    const factories = {
+      ...factoriesFor(configWith(undefined)),
+      assertProjectionWorkerEntry: (async () => {}) as unknown as () => void,
+    };
+    await expect(startNookd({ configPath: CONFIG_PATH, factories })).rejects.toMatchObject({
+      category: "runtime",
+    });
+    expect(factories.createRuntime).not.toHaveBeenCalled();
   });
 
   it("refuses startup for a principal that does not resolve, without echoing it", async () => {
