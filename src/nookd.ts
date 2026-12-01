@@ -55,6 +55,8 @@ import type {
   StoredContentProjection,
 } from "./service/stored-content-projection.js";
 import type { RpcMethod } from "./service/rpc-protocol.js";
+import { createLargeRowGate } from "./service/large-row-gate.js";
+import { performance as nodePerformance } from "node:perf_hooks";
 import { asRevisionToken } from "./core/notesnook-write-contract.js";
 import { NotesnookReadOnlyProjectionError } from "./core/notesnook-readonly-projection.js";
 import { createServicePolicyFromMethods, type ServicePolicy } from "./service/service-policy.js";
@@ -473,7 +475,9 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   // one read at a time falling back inline later. Nothing else has run yet, so
   // the store never has to be closed behind it.
   try {
-    const refused = (factories.assertProjectionWorkerEntry ?? assertProjectionWorkerEntry)() as unknown;
+    const refused = (
+      factories.assertProjectionWorkerEntry ?? assertProjectionWorkerEntry
+    )() as unknown;
     // A seam that returns a promise would otherwise pass this check while doing
     // its work later, so a refusal that arrives asynchronously escapes startup.
     if (typeof (refused as { then?: unknown } | undefined)?.then === "function") {
@@ -730,6 +734,17 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
       DEFAULT_SERVICE_ABUSE_BOUNDS.requestTimeoutMs - PROJECTION_WORKER_DEADLINE_MARGIN_MS,
     ),
   });
+  // One permit for a large stored row, process-wide: a read that materialises a
+  // row over MAIN_THREAD_ROW_BYTES holds it from the snapshot until its answer is
+  // built, so only one such row exists in this process at a time. A read that
+  // cannot take it waits here rather than queueing with the row in hand, and the
+  // wait is bounded by the same request budget the worker uses minus its margin,
+  // so it can never outlast the request that is waiting for it.
+  const largeRowSlot = createLargeRowGate();
+  const largeRowWaitMs = Math.max(
+    1_000,
+    DEFAULT_SERVICE_ABUSE_BOUNDS.requestTimeoutMs - PROJECTION_WORKER_DEADLINE_MARGIN_MS,
+  );
   const cleanup = onceAsync(async () => {
     try {
       await projectionWorker.shutdown();
@@ -789,6 +804,10 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
     projectionWorker: freeze({
       project: (input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined> =>
         projectionWorker.project(input),
+    }),
+    largeRowSlot: freeze({
+      tryAcquire: () => largeRowSlot.tryAcquire(),
+      wait: () => largeRowSlot.wait(nodePerformance.now() + largeRowWaitMs),
     }),
     cleanup,
   });

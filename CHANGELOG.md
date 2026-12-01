@@ -7,6 +7,13 @@ release entries describe the supported boundary at the time of the release.
 
 ### Added
 
+- One large row at a time on the main thread. A read whose stored row is over the
+  routing budget now holds a process-wide slot from its snapshot until its answer
+  is built, so a daemon under concurrent large reads materializes one such row
+  rather than one per request. A read that finds the slot held drops its row,
+  waits under its own request budget, and re-takes the snapshot — which re-checks
+  the revision and the lock — instead of queueing with the row in memory. Callers
+  that did not negotiate a body still never see `busy`.
 - A projection worker for note reads. Decoding a stored document and serializing
   it to Markdown now run off the daemon's main thread, one job at a time. A read
   whose stored document is large is projected there from its first attempt, so

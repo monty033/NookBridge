@@ -314,19 +314,6 @@ export const RESPONSE_BODY_BYTES = 2 * STORED_CONTENT_READ_BYTES;
 export const LARGE_BODY_SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_BYTES);
 
 /**
- * Stored-document size at or above which a note read is projected in the
- * projection worker even when the caller made no body offer.
- *
- * Counted in UTF-16 code units of the stored `data` field. That is an upper
- * bound on what the decoder is handed and needs no parsing, so the routing
- * decision stays cheap. It is a staging value: it exists so a large read does
- * not hold the event loop while it is decoded, and issue #337's measurement pass
- * replaces it with a value derived from the measured main-thread budget. Reads
- * below it are projected inline, exactly as they were before the worker existed.
- */
-export const PROJECTION_WORKER_ROUTING_CHARS = 32_768;
-
-/**
  * Stored row size above which a read is projected in the worker under the large
  * row slot, rather than inline on the main thread.
  *
@@ -335,10 +322,9 @@ export const PROJECTION_WORKER_ROUTING_CHARS = 32_768;
  * project today: a row at or under it is projected inline exactly as before, so
  * small reads take no slot and their fixtures stay byte-identical.
  *
- * Counted in UTF-16 code units of the stored `data` field, the same measure and
- * threshold as `PROJECTION_WORKER_ROUTING_CHARS`, which it supersedes: this is
- * the routing rule, and the larger of the two decides. Both are staging values
- * until issue #337's measurement pass sizes the main-thread budget.
+ * Counted in UTF-16 code units of the stored `data` field. It supersedes the
+ * staging `PROJECTION_WORKER_ROUTING_CHARS` from slice 2, which asked the same
+ * question with a smaller answer: there is one routing rule, not two.
  */
 export const MAIN_THREAD_ROW_BYTES = 262_144;
 
@@ -521,7 +507,6 @@ export const SIZE_LIMITS = Object.freeze({
   ADMISSION_ROW_BYTES,
   COMPOSITION_RELAY_BYTES,
   LARGE_BODY_SLOT_BYTES,
-  PROJECTION_WORKER_ROUTING_CHARS,
   MAIN_THREAD_ROW_BYTES,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,

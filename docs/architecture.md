@@ -28,10 +28,22 @@ feeds it is bounded by the service's own request budget, so a second worker woul
 compete for the same CPU and the same file descriptors without answering more
 reads.
 
-A read goes to the worker from its first attempt when the stored document is at
-or above the routing threshold, or when it offered to take its Markdown as a
-declared body (which is what the retry after `oversize` does). Small reads stay on
-the main thread: the handover costs more than projecting them there.
+A read goes to the worker from its first attempt when the stored document is over
+`MAIN_THREAD_ROW_BYTES`, or when it offered to take its Markdown as a declared
+body (which is what the retry after `oversize` does). A row at or under the budget
+stays on the main thread: it is the size the main thread is proven to project, and
+the handover would cost more than the work.
+
+A row over that budget also holds the process-wide large row slot from the moment
+its snapshot is taken until its answer is built, so only one such row exists in
+the daemon's main-thread heap at a time. A read that finds the slot held cannot
+answer `busy` — that answer belongs to the wire body protocol, and a caller that
+made no offer never entered it. It drops the row it fetched, waits for the slot
+under the request budget it already has, and re-takes the snapshot, which re-checks
+the revision and the lock; a row that shrank while it waited is projected inline
+and the slot is given back at once. If the request budget runs out first, the read
+answers `unavailable`, which is true: this daemon could not produce the body in
+time.
 
 The main thread keeps everything that is a decision: the lock check, the content
 refusal, the response preflight and the write path. The worker receives the
