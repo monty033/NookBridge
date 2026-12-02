@@ -130,6 +130,60 @@ read is a large fraction of the daemon's 4 GiB `MemoryMax`, so the slot count an
 the unit bound have to be sized together, and a `resourceLimits` cap that fits
 the flat case will kill the nested one.
 
+## C1. Where the time actually goes
+
+Slice C1 asked whether the depth cost is inherent. It is not.
+
+A CPU profile of the depth-40 parse at 256 KiB:
+
+| share | function | file |
+|---|---|---|
+| 49.3% | `stableStringify` | `note-document.ts` |
+| 21.6% | `visit` | `note-document-markdown.ts` |
+| 4.1% | garbage collector | — |
+
+`stableStringify` is the per-block byte check: `serialiseAndCapBlockBytes`
+serializes the block and takes its length, and for a container — blockquote,
+list, task list — that serialization covers the **whole subtree**. A node at
+depth *d* is therefore serialized once for every ancestor, so a depth-40 note
+re-serializes the same nodes about forty times. That is the shape of the
+superlinear term.
+
+Controlled experiment, per-block check made a no-op in `dist` only:
+
+| depth | with the check | without | saved |
+|---|---|---|---|
+| 1 | 623 ms | 623 ms | 0% |
+| 4 | 821 ms | 635 ms | 23% |
+| 16 | 1,921 ms | 1,152 ms | 40% |
+| 40 | 5,896 ms | 2,378 ms | **60%** |
+
+So depth-40 loses 60% of its parse time to redundant canonical serialization.
+Flat notes are barely affected, which is why the block ladder looked linear:
+there the redundancy is one serialization per block.
+
+Fixing it means computing each subtree's serialized size once, bottom-up, and
+reusing it for the ancestor's bound instead of re-stringifying. That does not
+by itself make a block-dense note at the ceiling fit a request — the flat cost
+is real work — but it removes the depth cliff and takes the nested case from
+unusable to merely slow.
+
+## C0. The span-join rule
+
+The whole design rests on one property: projecting ordered spans of whole
+top-level blocks and joining them must reproduce the single-pass body exactly.
+It holds, with a precise rule.
+
+Each span serialized on its own emits the document header and ends with its own
+trailing newline. Dropping the header and trimming each span's trailing
+newlines, then joining the spans with no invented separator, reproduces the
+whole-note body byte for byte. A naive blank-line join adds a newline per
+boundary and is wrong.
+
+Verified over 240 mixed top-level blocks — paragraphs, headings, lists,
+blockquotes, fenced code, empty paragraphs — at five span sizes, with a
+mutation check that restores the naive join and fails the test.
+
 ## Still to run
 
 - M1 (main-thread baseline at 262,144), M3 (transfer cost), M4 (residual
