@@ -784,6 +784,34 @@ function safeOpaqueStyle(style: string): boolean {
   }
   return !escaped && !quote && depth === 0 && allowed(declaration);
 }
+/**
+ * Elements that are allowed inside a paragraph or other phrasing parent, and
+ * the parent/child tables a browser would repair around. These read only tag
+ * names, so they are built once: rebuilding them per open tag allocated three
+ * containers for every token in the document.
+ */
+const phrasingTags = new Set(
+  "strong b em i u s strike del code a br span img sup sub mark".split(" "),
+);
+const requiredChildren: Readonly<Record<string, readonly string[]>> = {
+  ul: ["li"],
+  ol: ["li"],
+  table: ["thead", "tbody", "tfoot", "tr"],
+  thead: ["tr"],
+  tbody: ["tr"],
+  tfoot: ["tr"],
+  tr: ["th", "td"],
+};
+const requiredParents: Readonly<Record<string, readonly string[]>> = {
+  li: ["ul", "ol"],
+  thead: ["table"],
+  tbody: ["table"],
+  tfoot: ["table"],
+  tr: ["table", "thead", "tbody", "tfoot"],
+  th: ["tr"],
+  td: ["tr"],
+};
+
 function parseHtml(html: string): HtmlNode[] {
   clean(html);
   const root: Element = {
@@ -831,40 +859,19 @@ function parseHtml(html: string): HtmlNode[] {
     if (forbiddenTags.has(tag)) fail("forbidden_tag");
     const knownTag = tags.has(tag);
     // Reject structures a browser would repair/reparent before rendering.
-    const phrasing = new Set(
-      "strong b em i u s strike del code a br span img sup sub mark".split(" "),
-    );
     if (
       knownTag &&
       (["p", "h1", "h2", "h3", "h4", "h5", "h6"].includes(parent.tag) ||
-        phrasing.has(parent.tag)) &&
-      !phrasing.has(tag)
+        phrasingTags.has(parent.tag)) &&
+      !phrasingTags.has(tag)
     )
       fail("misnested_block");
     if (knownTag && tag === "a" && stack.some((n) => n.tag === "a")) fail("nested_anchor");
-    const requiredChildren: Record<string, string[]> = {
-      ul: ["li"],
-      ol: ["li"],
-      table: ["thead", "tbody", "tfoot", "tr"],
-      thead: ["tr"],
-      tbody: ["tr"],
-      tfoot: ["tr"],
-      tr: ["th", "td"],
-    };
     if (knownTag && requiredChildren[parent.tag] && !requiredChildren[parent.tag]!.includes(tag)) {
       // A browser keeps a list directly inside a list where it is.
       if (["ul", "ol"].includes(parent.tag) && ["ul", "ol"].includes(tag)) defer("nested_list");
       else fail("invalid_child");
     }
-    const requiredParents: Record<string, string[]> = {
-      li: ["ul", "ol"],
-      thead: ["table"],
-      tbody: ["table"],
-      tfoot: ["table"],
-      tr: ["table", "thead", "tbody", "tfoot"],
-      th: ["tr"],
-      td: ["tr"],
-    };
     if (
       knownTag &&
       (parent.tag === "root" || tags.has(parent.tag)) &&
