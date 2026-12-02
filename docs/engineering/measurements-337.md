@@ -82,7 +82,8 @@ correction is recorded here rather than quietly replaced.
 
 ### Depth ladder
 
-Same generator at 40 levels of nesting, flat vs nested, parse and serialize split:
+Measured **before** the byte-accounting fix described in C1b; the "before" column
+there is the same probe re-measured after it. Same generator at 40 levels of nesting, flat vs nested, parse and serialize split:
 
 | data | depth 8 parse | depth 40 parse | depth 40 serialize |
 |---|---|---|---|
@@ -95,6 +96,11 @@ Depth 40 costs about 22.5 ms/KiB against 4 ms/KiB at depth 8 — a 5× multiplie
 on parse, and serialize stays cheap. Linear in size at fixed depth. At 11.79 MB
 that extrapolates to roughly 265 s, which is why the full-size nested run did not
 finish inside a 400-second cap.
+
+Run-to-run variance on this machine is wide enough to matter: the same 256 KiB
+depth-40 probe measured 5,760 ms here and 8,954 ms in the C1b session. C1b
+re-measures the whole ladder — before, after, and with the check bypassed — in a
+single session, and those ratios are the ones to quote.
 
 ### Memory
 
@@ -183,6 +189,73 @@ boundary and is wrong.
 Verified over 240 mixed top-level blocks — paragraphs, headings, lists,
 blockquotes, fenced code, empty paragraphs — at five span sizes, with a
 mutation check that restores the naive join and fails the test.
+
+## C1b. Removing the redundant serialization
+
+The per-block byte check now measures each object once. `serialiseAndCapBlockBytes`
+used to build the block's canonical string and take its length, which for a
+container meant re-building the whole subtree — once per ancestor. The length
+is now composed bottom-up from the children's lengths plus fixed punctuation,
+and cached per object identity for the duration of one validation, so the
+result is byte-identical to the old string length while the total work is one
+pass over the tree.
+
+One session, one harness, one 256 KiB input, caps lifted in `dist` only, parse
+only. `before` is the pre-change serialiser restored in `dist`; `check skipped`
+is the same build with the byte check bypassed entirely, so it is the floor the
+parse cannot go below:
+
+| depth | nodes | before | after | check skipped | check cost, before | check cost, after |
+|---|---|---|---|---|---|---|
+| 1 | 14,335 | 987 ms | 862 ms | 733 ms | 254 ms | 129 ms |
+| 2 | 12,688 | 1,086 ms | 690 ms | 629 ms | 457 ms | 61 ms |
+| 4 | 11,621 | 997 ms | 846 ms | 734 ms | 263 ms | 112 ms |
+| 8 | 10,999 | 1,308 ms | 1,151 ms | 929 ms | 379 ms | 222 ms |
+| 16 | 10,660 | 2,457 ms | 1,621 ms | 1,444 ms | 1,013 ms | 177 ms |
+| 32 | 10,495 | 6,499 ms | 2,656 ms | 2,404 ms | 4,095 ms | 252 ms |
+| 40 | 10,456 | 8,954 ms | 3,432 ms | 2,820 ms | 6,134 ms | 612 ms |
+
+Read the last two columns, not the totals. The check used to consume about 6.1 s
+of a depth-40 parse; it now consumes about 0.6 s — roughly an order of magnitude
+less. These are single runs, not medians: the same probe has varied by 50% between
+sessions on this machine, and the after-column bounces between 61 and 612 ms
+across the ladder. The direction is solid; the exact percentages are not.
+
+What it did not remove is the depth curve itself. With the check bypassed
+entirely — the floor row — the parse still rises from 733 ms at depth 1 to
+2,820 ms at depth 40 over *fewer* nodes. Most of the remaining depth cost is
+therefore outside the byte check, and it is not addressed by this change. The
+chunked design is what handles it.
+
+Flat, block-dense notes move less, because a leaf was already measured once per
+block. Same session, parse and Markdown:
+
+| size | parse before | parse after | serialize before | serialize after |
+|---|---|---|---|---|
+| 512 KiB | 2,390 ms | 1,743 ms | 1,469 ms | 844 ms |
+| 1 MiB | 3,360 ms | 2,880 ms | 1,990 ms | 1,693 ms |
+| 2 MiB | 6,756 ms | 5,603 ms | 4,173 ms | 3,365 ms |
+
+Correctness is pinned by `tests/note-document-canonical-bytes.test.ts`. It
+re-implements the replaced serialiser as the reference — including the same
+Proxy-aware plain-record test — and checks both directions at a boundary placed
+exactly on the cap and exactly one byte over it. The boundary is exercised with
+multibyte text, emoji, a lone surrogate, a number field, a task list whose
+booleans are asymmetric, an aliased node measured three times, and a nested
+container whose length comes from an already-measured child.
+
+That coverage is load-bearing rather than decorative: an implementation that
+counts characters instead of UTF-8 bytes fails it, one that caches `total - 1`
+fails it, one that swaps the widths of `true` and `false` fails it, and one that
+drops a key's bytes fails it. The in-tree decoders never produce `NaN`, an
+`undefined` array entry or a null-prototype object, but the validator accepts
+unknown keys on most block types, so such values can reach the accounting and are
+covered by a probe that carries them.
+
+Consequence for the design: a flat note at the ceiling still costs about 2.8 ms
+per KiB to parse and 1.65 ms per KiB to render as Markdown. At 11.79 MB — 11,518
+KiB — that is roughly 32 s of parse and 19 s of Markdown against a 10 s request
+budget. The chunked path is still required, and it still needs its own deadline.
 
 ## Still to run
 

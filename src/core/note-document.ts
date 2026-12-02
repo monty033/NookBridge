@@ -559,6 +559,11 @@ export interface NoteDocumentV1 {
  * The validator never echoes the offending value in the message.
  */
 export function validateNoteDocument(value: unknown): asserts value is NoteDocumentV1 {
+  // Byte lengths are cached per object for the duration of one validation, so a
+  // node inside a nested block is measured once rather than once per ancestor.
+  // A fresh map per call means a caller that mutates an object and validates it
+  // again still gets the true length, never a stale one.
+  canonicalByteLengths = new WeakMap<object, number>();
   if (!isPlainRecord(value)) fail("invalid_shape");
   rejectProtoPollutionKeys(value);
   if (value.version !== NOTE_DOCUMENT_VERSION) fail("invalid_shape");
@@ -968,13 +973,15 @@ function validateInlineMark(mark: unknown): void {
 // ---------------------------------------------------------------------------
 
 /**
- * Approximate a block's serialised byte length using a conservative
- * upper bound on each textual field.  The point is to refuse obvious
- * bombs BEFORE we walk a deeply-nested tree — exact deterministic
- * re-serialisation is T02/T03's responsibility.
+ * Byte length of the canonical serialisation of a block.
+ *
+ * This is the exact length of the string `stableStringify` used to build and
+ * then measure; the string itself is never needed.  Because a container's
+ * length is its children's lengths plus fixed punctuation, the walk composes
+ * bottom-up and is cached per object identity — see {@link canonicalByteLength}.
  */
 function serialisedBlockBytes(value: unknown): number {
-  return Buffer.byteLength(stableStringify(value), "utf8");
+  return canonicalByteLength(value);
 }
 
 function serialisedDocumentBytes(blocks: readonly unknown[]): number {
@@ -1027,46 +1034,83 @@ function rejectProtoPollutionKeys(value: Record<string, unknown>): void {
 }
 
 /**
- * Deterministic JSON serialiser used solely for byte accounting.
+ * Byte length of the canonical serialisation of `value`.
  *
- * - Object keys are sorted alphabetically so equivalent ASTs produce
+ * This form exists for byte accounting only. It is not what the document hash is
+ * computed from — the hash has its own serialiser in `note-document-native.ts`,
+ * which treats non-finite numbers differently — and it is not what Markdown
+ * normalises with. Its only contract is that it stays byte-identical to the
+ * string this replaced:
+ *
+ * - object keys are sorted alphabetically, so equivalent ASTs produce
  *   identical bytes (T00 §13.18: "Deterministic output: equivalent
  *   ASTs produce byte-stable stored output.");
- * - `undefined` and function values are dropped (JSON-compatible);
- * - arrays preserve order (the validator already enforces a closed
- *   shape, so order is part of the contract).
+ * - an `undefined` object value is dropped entirely, while an `undefined`
+ *   array entry, a function or a symbol renders as `null` — exactly as the
+ *   previous string serialiser did;
+ * - arrays preserve order (the validator enforces a closed shape, so order
+ *   is part of the contract);
+ * - non-finite numbers render as `0`.
  *
- * The result is only used for byte-length comparison; it is never
- * re-parsed, so it does not need to be round-trippable.
+ * Only the length is needed, never the string, and a container's length is
+ * simply its children's lengths plus fixed punctuation.  So the walk composes
+ * bottom-up and caches each object's length by identity: a node nested inside
+ * a hundred containers is measured once, not once per ancestor.  Without the
+ * cache a block at depth *d* is re-serialised *d* times, which is what made
+ * deeply-nested notes cost O(depth × nodes).
+ *
+ * The cache is keyed on the caller's objects, so it lives and dies with them.
  */
-function stableStringify(value: unknown): string {
-  if (value === null) return "null";
-  if (typeof value === "string") return JSON.stringify(value);
-  if (typeof value === "number") {
-    if (!Number.isFinite(value)) return "0";
-    return JSON.stringify(value);
+let canonicalByteLengths = new WeakMap<object, number>();
+
+/** Width of the `"null"` literal — what a dropped or unrepresentable value
+ * contributes to the canonical serialisation. Named for its width rather than
+ * its bytes because it is punctuation, not a cap: it does not come from the
+ * size-limit registry and must not look like it does. */
+const CANONICAL_NULL_WIDTH = 4;
+
+function canonicalByteLength(value: unknown): number {
+  if (value === null) return CANONICAL_NULL_WIDTH;
+  switch (typeof value) {
+    case "string":
+      return Buffer.byteLength(JSON.stringify(value), "utf8");
+    case "number":
+      if (!Number.isFinite(value)) return 1; // "0"
+      return Buffer.byteLength(JSON.stringify(value), "utf8");
+    case "boolean":
+      return value ? 4 : 5; // "true" / "false"
+    case "object":
+      break;
+    default:
+      return CANONICAL_NULL_WIDTH; // undefined, function, symbol
   }
-  if (typeof value === "boolean") return value ? "true" : "false";
+
+  const container = value as object;
+  const cached = canonicalByteLengths.get(container);
+  if (cached !== undefined) return cached;
+
+  let total: number;
   if (Array.isArray(value)) {
-    let out = "[";
-    for (let i = 0; i < value.length; i += 1) {
-      if (i > 0) out += ",";
-      out += stableStringify(value[i]);
+    total = 2; // "[" "]"
+    for (let index = 0; index < value.length; index += 1) {
+      if (index > 0) total += 1; // ","
+      total += canonicalByteLength(value[index]);
     }
-    return out + "]";
-  }
-  if (isPlainRecord(value)) {
-    const keys = Object.keys(value).sort();
-    let out = "{";
+  } else if (isPlainRecord(value)) {
+    total = 2; // "{" "}"
     let first = true;
-    for (const key of keys) {
-      const entry = (value as Record<string, unknown>)[key];
+    for (const key of Object.keys(value).sort()) {
+      const entry = value[key];
       if (entry === undefined) continue;
-      if (!first) out += ",";
+      if (!first) total += 1; // ","
       first = false;
-      out += JSON.stringify(key) + ":" + stableStringify(entry);
+      total += Buffer.byteLength(JSON.stringify(key), "utf8") + 1; // "key":
+      total += canonicalByteLength(entry);
     }
-    return out + "}";
+  } else {
+    total = CANONICAL_NULL_WIDTH;
   }
-  return "null";
+
+  canonicalByteLengths.set(container, total);
+  return total;
 }
