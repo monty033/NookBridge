@@ -261,13 +261,38 @@ const FAULT_SEVERITY: Readonly<Record<NativeFailureClass, number>> = Object.free
 const severity = (reason: NativeFailureReason): number =>
   FAULT_SEVERITY[NATIVE_FAILURE_CLASSES[reason]];
 /**
- * The worst deferred fault of the decode in progress. Decoding is synchronous
- * and never re-enters, so one slot suffices; `scanned` owns it.
+ * The state of one decode.
+ *
+ * It lives in an object rather than in module globals so that one decode's
+ * deferred fault, text budget and payloads cannot leak into another's, and so a
+ * nested decode is isolated instead of resetting the outer one. Today the record
+ * is created and spent inside a single call, one fold step per span; it is an
+ * object rather than globals because carrying it between calls is what the
+ * chunked reader needs next. Decoding is synchronous, so a single "current
+ * session" pointer is enough as long as entry and exit save and restore it.
  */
-let scanning = false;
-let deferred: NativeFailureReason | undefined;
+interface DecodeSession {
+  /**
+   * Always true while a decode is installed. Kept as a field, rather than as a
+   * `session !== undefined` test at the call site, because a later cross-call
+   * fold will leave the record installed while it is not scanning.
+   */
+  scanning: boolean;
+  /**
+   * The worst deferred fault so far. `fail` reads this whether or not a decode
+   * is scanning, which is only safe while a session exists exactly during a
+   * decode; if the cross-call fold leaves one installed, `fail` has to check
+   * `scanning` first.
+   */
+  deferred: NativeFailureReason | undefined;
+  readonly textBudget: { remaining: number };
+  readonly payloads: Map<string, string>;
+  readonly blocks: BlockRecord[];
+}
+let session: DecodeSession | undefined;
 /** Throw the worse of this fault and any deferred one; a tie keeps the earlier. */
 function fail(reason: NativeFailureReason): never {
+  const deferred = session?.deferred;
   throw new NoteDocumentNativeError(
     deferred !== undefined && severity(deferred) >= severity(reason) ? deferred : reason,
   );
@@ -278,20 +303,39 @@ function fail(reason: NativeFailureReason): never {
  * still decides the class; anywhere else, or for any worse class, it throws.
  */
 function defer(reason: NativeFailureReason): void {
-  if (!scanning || NATIVE_FAILURE_CLASSES[reason] !== "uninterpretable") fail(reason);
-  if (deferred === undefined || severity(reason) > severity(deferred)) deferred = reason;
+  const active = session;
+  if (
+    active === undefined ||
+    !active.scanning ||
+    NATIVE_FAILURE_CLASSES[reason] !== "uninterpretable"
+  ) {
+    fail(reason);
+  }
+  if (active.deferred === undefined || severity(reason) > severity(active.deferred)) {
+    active.deferred = reason;
+  }
+}
+/** Throw the worst deferred fault, if the document recorded one. */
+function settle(): void {
+  const active = session;
+  if (active !== undefined && active.deferred !== undefined) fail(active.deferred);
 }
 /** Run a whole-document decode under the worst-fault rule. */
 function scanned<T>(run: () => T): T {
-  scanning = true;
-  deferred = undefined;
+  const previous = session;
+  session = {
+    scanning: true,
+    deferred: undefined,
+    textBudget: { remaining: 0 },
+    payloads: new Map(),
+    blocks: [],
+  };
   try {
     const out = guard(run);
-    if (deferred !== undefined) fail(deferred);
+    settle();
     return out;
   } finally {
-    scanning = false;
-    deferred = undefined;
+    session = previous;
   }
 }
 function guard<T>(run: () => T): T {
@@ -1533,9 +1577,38 @@ function decodeBlock(
   }
   return preserve();
 }
+/**
+ * Split the document body into consecutive spans of whole top-level nodes.
+ *
+ * Order is preserved and nothing is dropped, so the concatenation of the spans
+ * is the original list. A span boundary is a scheduling decision only: decoding
+ * span by span must produce exactly what a single pass produces.
+ */
+function spanTopLevel(content: HtmlNode[], spanNodes: number | undefined): HtmlNode[][] {
+  // A size that is not a positive safe integer is not a boundary request: NaN
+  // compares false against everything, so an unchecked `<= 0` test would fall
+  // through to the loop and slice the body away entirely.
+  const size = spanNodes === undefined ? 0 : spanNodes;
+  if (!Number.isSafeInteger(size) || size <= 0 || content.length <= size) return [content];
+  const spans: HtmlNode[][] = [];
+  for (let start = 0; start < content.length; start += size) {
+    spans.push(content.slice(start, start + size));
+  }
+  return spans;
+}
+
 export function decodeNoteDocumentNative(
   envelope: unknown,
   binding: NativeNoteBinding,
+  /**
+   * How many top-level nodes (including whitespace text nodes) go into one fold
+   * step. Omitted, `undefined` or a value that is not a positive safe integer
+   * means the whole document is a single span, which is what every production
+   * caller gets today; this exists so tests can prove the fold, and C3 will take
+   * explicit boundaries instead. A scheduling size is never a refusal: every
+   * valid value decodes the same document.
+   */
+  spanNodes?: number,
 ): { readonly document: NoteDocumentV1; readonly context: NativeNoteContext } {
   return scanned(() => {
     const key = bindingKey(binding, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES);
@@ -1571,17 +1644,45 @@ export function decodeNoteDocumentNative(
     // would make `validated` reject a document the decoder itself produced, so
     // the decode is retried once with the text left out. The retry depends only
     // on the input, so the read decode and the write decode still agree.
-    const build = (mintText: boolean) => {
-      const payloads = new Map<string, string>();
-      const blocks: BlockRecord[] = [];
-      const textBudget = { remaining: MAX_NOTE_DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES };
-      const document: NoteDocumentV1 = {
-        version: 1,
-        blocks: decodeBlocks(content, payloads, key, true, blocks, textBudget, mintText),
-      };
-      return { document, payloads, blocks };
+    //
+    // The fold is the only decode path. With no span size the body is one span,
+    // which is what every production caller gets today; the parameter is a test
+    // seam for the fold, not the shape the scanner will produce (that is a run of
+    // whole blocks whose counted nodes fit a budget). The carried state — the
+    // text budget, the minted payloads and the per-block records — is accumulated
+    // across spans, so folding cannot disagree with a single pass.
+    //
+    // Not all of C2 is here. Section 6 of the design also lists a per-block
+    // mintText retry (the one below re-runs every span, which a span-per-job
+    // reader cannot do), the codec profile as a parameter, and a census
+    // comparison of the whole projection against the folded one. C3/C4 need the
+    // first before they can use the fold.
+    const active = session!;
+    const fold = (mintText: boolean, spans: readonly HtmlNode[][]) => {
+      active.textBudget.remaining = MAX_NOTE_DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES;
+      active.payloads.clear();
+      active.blocks.length = 0;
+      const blocks: NoteBlock[] = [];
+      for (const span of spans) {
+        // Pushed one at a time, not spread: `push(...blocks)` throws RangeError
+        // past ~120k arguments, and #337 raises the node caps past that.
+        for (const block of decodeBlocks(
+          span,
+          active.payloads,
+          key,
+          true,
+          active.blocks,
+          active.textBudget,
+          mintText,
+        )) {
+          blocks.push(block);
+        }
+      }
+      const document: NoteDocumentV1 = { version: 1, blocks };
+      return { document, payloads: active.payloads, blocks: active.blocks };
     };
-    let built = build(true);
+    const spans = spanTopLevel(content, spanNodes);
+    let built = fold(true, spans);
     try {
       validated(built.document);
     } catch (error) {
@@ -1590,7 +1691,7 @@ export function decodeNoteDocumentNative(
       const boundExceeded =
         error instanceof NoteDocumentNativeError && error.reason === "document_bounds_exceeded";
       if (!boundExceeded) throw error;
-      built = build(false);
+      built = fold(false, spans);
       validated(built.document);
     }
     const { document, payloads, blocks } = built;
