@@ -2,7 +2,7 @@
 
 ## Repository workflow
 
-- The canonical target is `patrick/NookBridge`; `origin` is the `openclaw/NookBridge` fork.
+- The canonical target is `patrick/NookBridge`; `origin` is the `bernie/NookBridge` fork (renamed from `openclaw/NookBridge`; the old URL redirects). Open pull requests from `bernie:<branch>` into `patrick/NookBridge:main`.
 - Keep `main` clean. Start work from a current `upstream/main` on a dedicated branch.
 - Before a PR, run the relevant checks, review the exact diff, and verify the PR head/base refs after creation.
 - Do not commit generated state, credentials, or local build output.
