@@ -384,8 +384,8 @@ describe("native span scan", () => {
     // so it weighs one token there rather than being dropped or double counted.
     const html = "<p>a</p> <p>b</p>";
     expect(spansOf(html, 1)).toEqual([
-      { start: 0, end: 9, tokens: 4 },
-      { start: 9, end: 17, tokens: 3 },
+      { start: 0, end: 9, tokens: 4, count: 0 },
+      { start: 9, end: 17, tokens: 3, count: 4 },
     ]);
   });
 
@@ -393,16 +393,16 @@ describe("native span scan", () => {
     // Nine tokens: three opens, three text runs, three closes.
     const html = "<p>a</p><p>b</p><p>c</p>";
     expect(spansOf(html, 1)).toEqual([
-      { start: 0, end: 8, tokens: 3 },
-      { start: 8, end: 16, tokens: 3 },
-      { start: 16, end: 24, tokens: 3 },
+      { start: 0, end: 8, tokens: 3, count: 0 },
+      { start: 8, end: 16, tokens: 3, count: 3 },
+      { start: 16, end: 24, tokens: 3, count: 6 },
     ]);
     // Packing is greedy and exact: 3+3 fits six, 3+3+3 does not.
     expect(spansOf(html, 6)).toEqual([
-      { start: 0, end: 16, tokens: 6 },
-      { start: 16, end: 24, tokens: 3 },
+      { start: 0, end: 16, tokens: 6, count: 0 },
+      { start: 16, end: 24, tokens: 3, count: 6 },
     ]);
-    expect(spansOf(html, 9)).toEqual([{ start: 0, end: 24, tokens: 9 }]);
+    expect(spansOf(html, 9)).toEqual([{ start: 0, end: 24, tokens: 9, count: 0 }]);
     // Every token of the body is counted once. A container's own open and close
     // tokens are not part of any span, so this holds for a body without one.
     const total = spansOf(html, 1).reduce((sum: number, span) => sum + span.tokens, 0);
@@ -415,11 +415,75 @@ describe("native span scan", () => {
     // are exact too, so a span cannot silently absorb its neighbour's tokens.
     const html = wrap("<p>a</p><p>b</p>");
     expect(spansOf(html, 1)).toEqual([
-      { start: OPEN.length, end: OPEN.length + 8, tokens: 3 },
-      { start: OPEN.length + 8, end: OPEN.length + 16, tokens: 3 },
+      { start: OPEN.length, end: OPEN.length + 8, tokens: 3, count: 1 },
+      { start: OPEN.length + 8, end: OPEN.length + 16, tokens: 3, count: 4 },
     ]);
     const trailing = wrap("<p>a</p>  \n");
-    expect(spansOf(trailing, 4)).toEqual([{ start: OPEN.length, end: OPEN.length + 8, tokens: 3 }]);
+    expect(spansOf(trailing, 4)).toEqual([
+      { start: OPEN.length, end: OPEN.length + 8, tokens: 3, count: 1 },
+    ]);
+  });
+
+  it("numbers a span's first token from the count the scan had reached", () => {
+    // `count` is the state a reader needs before parsing the span: tokens
+    // consumed before its first entry. Without a container the first entry is
+    // token one, so the count is zero; the container's own opening tag moves it
+    // to one, and a whitespace text run before the entry — which is a token like
+    // any other — moves it again.
+    expect(spansOf("<p>a</p><p>b</p>", 1).map((s) => s.count)).toEqual([0, 3]);
+    expect(spansOf(wrap("<p>a</p><p>b</p>"), 1).map((s) => s.count)).toEqual([1, 4]);
+    expect(spansOf(wrap("\n<p>a</p>"), 1).map((s) => s.count)).toEqual([2]);
+    expect(spansOf("\n<p>a</p>", 1).map((s) => s.count)).toEqual([1]);
+    // Continuity, exactly: a span starts where the previous one's tokens end,
+    // so no token is lost or counted twice between spans.
+    const continuity: readonly (readonly [string, number])[] = [
+      [wrap(body), 1],
+      [body, 0],
+      [wrap(`\n${body}`), 2],
+      [body.replaceAll("</p>", "</p>\n"), 0],
+    ];
+    for (const [html, firstCount] of continuity) {
+      for (const budget of [1, 2, 3, 7, 1_000]) {
+        const spans = spansOf(html, budget);
+        expect(spans[0]!.count, `${html.slice(0, 20)} @${budget}`).toBe(firstCount);
+        for (let i = 1; i < spans.length; i++) {
+          expect(spans[i]!.count, `${html.slice(0, 20)} @${budget} #${i}`).toBe(
+            spans[i - 1]!.count + spans[i - 1]!.tokens,
+          );
+        }
+      }
+    }
+  });
+
+  it("leaves only whitespace outside the spans at the body's edges", () => {
+    // The precondition a range reader needs: between the container's opening tag
+    // (or the body's start) and the first span, and after the last span, there is
+    // only whitespace the decoder drops — apart from the container's own close.
+    // Every byte between two spans belongs to the span before it.
+    const rows = [
+      wrap(body),
+      body,
+      wrap(`  \n${body}  \n`),
+      `<p>a</p> <p>b</p>`,
+      wrap("<p>a</p>  \n"),
+      "\n\n<p>a</p>",
+    ];
+    for (const html of rows) {
+      const { container, spans } = scanNativeSpans(html, 1);
+      expect(spans.length, html).toBeGreaterThan(0);
+      for (let index = 1; index < spans.length; index++)
+        expect(spans[index]!.start, html).toBe(spans[index - 1]!.end);
+      const lead = html.slice(container?.openEnd ?? 0, spans[0]!.start);
+      expect(lead, `${html} lead`).toMatch(/^\s*$/);
+      let trail = html.slice(spans.at(-1)!.end);
+      if (container !== undefined) {
+        // The container's closing tag is the one non-whitespace run after the
+        // last entry; everything else there is whitespace the decoder drops.
+        expect(trail.endsWith(CLOSE), `${html} close`).toBe(true);
+        trail = trail.slice(0, -CLOSE.length);
+      }
+      expect(trail, `${html} trail`).toMatch(/^\s*$/);
+    }
   });
 
   it("hands a tolerated fault on instead of raising it at the end of the body", () => {
