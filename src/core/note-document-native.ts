@@ -585,7 +585,12 @@ function entities(s: string): { value: string; unsupported: boolean; raw: boolea
   });
   return { value: clean(value), unsupported, raw };
 }
-interface Element {
+/**
+ * One built element. Both types are exported because `NativeRangeResult.nodes`
+ * is a slice of the decoder's tree: a caller that folds ranges has to be able to
+ * name what it is holding without reaching into the module.
+ */
+export interface Element {
   tag: string;
   attrs: Record<string, string>;
   children: HtmlNode[];
@@ -595,7 +600,8 @@ interface Element {
   start: number;
   unsupported: boolean;
 }
-type HtmlNode = Element | string;
+/** A decoded text run, or a built element. */
+export type HtmlNode = Element | string;
 const voids = new Set([
   "area",
   "base",
@@ -1042,6 +1048,14 @@ export interface NativeSpan {
   readonly end: number;
   /** Tokens the span costs, including the text between its entries. */
   readonly tokens: number;
+  /**
+   * Tokens consumed before the span's first token, as counted by the scan. A
+   * reader that parses this span alone starts its own count here instead of
+   * re-deriving it from the earlier spans: every span's tokens and every text
+   * run between entries would have to be added back exactly, and one missed
+   * token would put the range parse's cap and token numbering off by one.
+   */
+  readonly count: number;
 }
 /**
  * A single root `div[data-type="document"]` without `dir` is structural: the
@@ -1064,6 +1078,8 @@ class SpanPacker {
   private pending: { token: number; start: number } | undefined;
   private close: { token: number; end: number } | undefined;
   private start = 0;
+  /** The 1-based index of the first entry's `<`; a span's count is this minus one. */
+  private startToken = 0;
   private tokens = 0;
 
   constructor(budget: number) {
@@ -1079,6 +1095,7 @@ class SpanPacker {
     const previous = this.pending;
     if (previous === undefined) {
       this.start = start;
+      this.startToken = token;
       this.tokens = 0;
     } else {
       this.weigh(previous, token - previous.token);
@@ -1098,14 +1115,25 @@ class SpanPacker {
     if (pending === undefined) return this.spans;
     const close = this.close ?? { token: pending.token, end: pending.start };
     this.weigh(pending, close.token - pending.token + 1);
-    this.spans.push({ start: this.start, end: close.end, tokens: this.tokens });
+    this.spans.push({
+      start: this.start,
+      end: close.end,
+      tokens: this.tokens,
+      count: this.startToken - 1,
+    });
     return this.spans;
   }
 
   private weigh(entry: { token: number; start: number }, weight: number): void {
     if (this.tokens > 0 && this.tokens + weight > this.budget) {
-      this.spans.push({ start: this.start, end: entry.start, tokens: this.tokens });
+      this.spans.push({
+        start: this.start,
+        end: entry.start,
+        tokens: this.tokens,
+        count: this.startToken - 1,
+      });
       this.start = entry.start;
+      this.startToken = entry.token;
       this.tokens = 0;
     }
     this.tokens += weight;
@@ -1380,6 +1408,204 @@ export function scanNativeSpans(
     if (reason !== undefined) defer(reason);
     return result;
   });
+}
+
+/** A contiguous run of a scan's spans, named by span index. */
+export interface NativeRangeRequest {
+  /** First span index, inclusive. */
+  readonly from: number;
+  /** One past the last span index. */
+  readonly to: number;
+  /**
+   * Tokens one internal step may consume before the parse yields, or omitted
+   * for one step over the whole range. The nodes are the same however the range
+   * is sliced; the budget only decides how much work happens at a time.
+   */
+  readonly stepTokens?: number;
+}
+
+/** What one range parse produced. */
+export interface NativeRangeResult {
+  /**
+   * The nodes these bytes produce: the slice of the decoder's `content` they
+   * would have contributed. A document container is not among them; its
+   * children are the parser's root, so the range is already unwrapped.
+   */
+  readonly nodes: HtmlNode[];
+  /** Token count after the range, ready to seed the next one. */
+  readonly count: number;
+  /**
+   * The worst fault the range tolerated and parsed past, if any. Handed on,
+   * never settled: the caller may still find a worse fault in its block work.
+   */
+  readonly deferred: NativeFailureReason | undefined;
+}
+
+interface NativeRangeOutcome extends NativeRangeResult {
+  /** Budgeted parses the range took; see `parseNativeRangesStepped`. */
+  readonly steps: number;
+}
+
+/**
+ * Parse one contiguous run of a scan's spans into the nodes those bytes make,
+ * with `build` on. This is the scan's own loop reading the same body, so the
+ * nodes are exactly the ones a whole-body parse would have put in the same
+ * place; a range boundary is a scheduling decision and nothing else.
+ *
+ * `html` is the exact body the scan accepted. In particular the range parse
+ * does not run `clean`: the scan already cleaned the whole body, and cleaning a
+ * slice again would re-defer a CRLF fault the scan already carries — and could
+ * misjudge a carriage return whose pair falls across a slice edge. The scan's
+ * `deferred` is therefore a separate fault from this one: a caller that folds
+ * ranges settles the scan's first, then each range's in order.
+ *
+ * The parse is bounded by tokens, not by position: it consumes exactly the
+ * range's own tokens and then checks that the parser stopped where the scan
+ * said the range ends and that its stack came back to the depth it started at.
+ * A disagreement means the two modes read the body differently, which is an
+ * internal failure rather than a property of the document. `finishParse` is not
+ * called: a range inside a container legitimately ends with the container still
+ * open.
+ */
+export function parseNativeRanges(
+  html: string,
+  scan: NativeSpanScanResult,
+  request: NativeRangeRequest,
+): NativeRangeResult {
+  const { nodes, count, deferred } = parseRange(html, scan, request);
+  return { nodes, count, deferred };
+}
+
+/**
+ * `parseNativeRanges`, plus the number of budgeted parses it took. The nodes and
+ * the count come out identical however the range is sliced, so a caller cannot
+ * see from the result whether `stepTokens` was obeyed; a test proving the step
+ * budget is real has to be told. Nothing production calls this.
+ */
+export function parseNativeRangesStepped(
+  html: string,
+  scan: NativeSpanScanResult,
+  request: NativeRangeRequest,
+): { readonly result: NativeRangeResult; readonly steps: number } {
+  const { nodes, count, deferred, steps } = parseRange(html, scan, request);
+  return { result: { nodes, count, deferred }, steps };
+}
+
+function parseRange(
+  html: string,
+  scan: NativeSpanScanResult,
+  request: NativeRangeRequest,
+): NativeRangeOutcome {
+  const { from, to, stepTokens = Number.POSITIVE_INFINITY } = request;
+  // A range that names no spans, or spills past the scan, is the caller's
+  // mistake, not the body's: refusing here keeps it out of the failure taxonomy,
+  // where it would look like something the document did.
+  if (
+    !Number.isInteger(from) ||
+    !Number.isInteger(to) ||
+    from < 0 ||
+    from >= to ||
+    to > scan.spans.length
+  )
+    throw new RangeError("a range must name at least one span inside the scan");
+  // Checked before any session opens, for the same reason as the scan: a zero
+  // step is a deliberate slicing request that could not consume a token.
+  if (
+    stepTokens !== Number.POSITIVE_INFINITY &&
+    (!Number.isSafeInteger(stepTokens) || stepTokens <= 0)
+  )
+    throw new RangeError("a step must consume a positive whole number of tokens");
+  const first = scan.spans[from]!;
+  const last = scan.spans[to - 1]!;
+  let total = 0;
+  for (let index = from; index < to; index++) total += scan.spans[index]!.tokens;
+  const root: Element = {
+    tag: "root",
+    attrs: {},
+    children: [],
+    raw: "",
+    open: "",
+    start: 0,
+    unsupported: false,
+  };
+  // The count is the scan's, not a fresh zero: the cap and the token numbering
+  // have to continue the document, so the range is refused at the token the
+  // whole parse would have refused at.
+  const state: ParseState = { pos: first.start, count: first.count, stack: [root] };
+  const containerInfo = scan.container;
+  const depth = containerInfo === undefined ? 1 : 2;
+  let deferred: NativeFailureReason | undefined;
+  let steps = 0;
+  /**
+   * One step's work under a session that carries this range's deferred fault in
+   * and back out, as `NativeSpanScanner.run` does, so a fault tolerated early is
+   * still the worst one after a hundred steps and `guard` classes an unexpected
+   * throw the way a decode does.
+   */
+  const run = <T>(work: () => T): T => {
+    const previous = session;
+    session = {
+      scanning: true,
+      deferred,
+      textBudget: { remaining: 0 },
+      payloads: new Map(),
+      blocks: [],
+    };
+    try {
+      return guard(() => {
+        const out = work();
+        deferred = session?.deferred;
+        return out;
+      });
+    } finally {
+      session = previous;
+    }
+  };
+  if (containerInfo !== undefined) {
+    run(() => {
+      // The scan reported offsets, not an element, so the frame the range starts
+      // under is rebuilt by the parser itself: one token of the body — the
+      // container's opening tag — through a throwaway stack. A second attribute
+      // reader would be a second grammar, and the attributes decide whether the
+      // container is structural at all.
+      const opened: ParseState = { pos: containerInfo.start, count: 0, stack: [root] };
+      const result = parseStep(html, opened, { build: true, stopAfter: 1 });
+      if (
+        result.done ||
+        opened.pos !== containerInfo.openEnd ||
+        opened.stack.length !== 2 ||
+        typeof root.children[0] === "string"
+      )
+        // The scan accepted a container the parser cannot open the same way:
+        // the two modes disagree about the body, not the document.
+        fail("internal_failure");
+      // Parsed from the container's own offset in the full body, so the built
+      // element's `start` and `open` are already absolute and exact.
+      state.stack.push(root.children[0] as Element);
+    });
+  }
+  let consumed = 0;
+  while (consumed < total) {
+    const budget = Math.min(stepTokens, total - consumed);
+    const before = state.count;
+    run(() => {
+      const result = parseStep(html, state, { build: true, stopAfter: budget });
+      // Running out of body before the budget is a disagreement: the scan
+      // counted tokens the parser cannot reach. Without this the loop would
+      // spin forever on a step that makes no progress.
+      if (result.done && state.count - before < budget) fail("internal_failure");
+    });
+    consumed += state.count - before;
+    steps++;
+  }
+  const nodes = containerInfo === undefined ? root.children : (state.stack[1] as Element).children;
+  run(() => {
+    // The scan's end and depth are the contract: consuming the range's tokens
+    // has to land exactly where the next range begins, with no element of this
+    // range left open. Anything else is the scan and the parse disagreeing.
+    if (state.pos !== last.end || state.stack.length !== depth) fail("internal_failure");
+  });
+  return { nodes, count: state.count, deferred, steps };
 }
 
 /** A body may only end with every element it opened closed. */
