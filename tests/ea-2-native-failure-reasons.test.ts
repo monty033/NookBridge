@@ -860,10 +860,21 @@ describe("EA-2 — exhaustiveness against the source", () => {
       expect(nativeFailureClass(reason), reason).toBe("uninterpretable");
   });
 
-  it("has exactly one source site per table reason", () => {
-    expect(sites).toHaveLength(TABLE.length);
-    expect(new Set(sites).size).toBe(sites.length);
+  it("names every table reason at least once, and nothing else", () => {
+    // A reason may be raised in more than one place: the scan and the decoder
+    // both have to refuse a body they cannot place. What may not happen is a
+    // reason that no site raises, or a site that raises a reason the table does
+    // not define.
     expect([...new Set(sites)].sort()).toEqual(TABLE.map((entry) => entry.reason).sort());
+  });
+
+  it("never hides a reason behind an identifier", () => {
+    // `fail(SOME_CONSTANT)` reads like a site but is invisible to the checks
+    // above, so an unlisted reason could be raised from anywhere.
+    // `fail(reason)` and `fail(active.deferred)` are the plumbing that re-raises
+    // an already-chosen reason; anything else passing an identifier is a site
+    // the checks above cannot see.
+    expect(source).not.toMatch(/\b(?:fail|defer)\(\s*(?!reason\b|active\.deferred\b)[A-Za-z_$]/);
   });
 });
 

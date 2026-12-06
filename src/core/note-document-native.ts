@@ -345,6 +345,9 @@ function guard<T>(run: () => T): T {
     // A classified refusal keeps its reason; an unexpected throw (for example a
     // URL parser exception) becomes the unclassified internal failure.
     if (error instanceof NoteDocumentNativeError) throw error;
+    // Everything else, including an engine RangeError from deep inside the walk
+    // ("Maximum call stack size exceeded"), is the unclassified internal
+    // failure: a caller of a decode must never have to catch a raw engine error.
     return fail("internal_failure");
   }
 }
@@ -672,7 +675,7 @@ const listItemScopeStops = new Set(
   ),
 );
 /** True when a browser would silently close an open `<li>` at a new `<li>`. */
-function closesOpenListItem(stack: readonly Element[]): boolean {
+function closesOpenListItem(stack: readonly Frame[]): boolean {
   for (let i = stack.length - 1; i > 0; i--) {
     const tag = stack[i]!.tag;
     if (tag === "li") return true;
@@ -784,28 +787,119 @@ function safeOpaqueStyle(style: string): boolean {
   }
   return !escaped && !quote && depth === 0 && allowed(declaration);
 }
-function parseHtml(html: string): HtmlNode[] {
-  clean(html);
-  const root: Element = {
-    tag: "root",
-    attrs: {},
-    children: [],
-    raw: "",
-    open: "",
-    start: 0,
-    unsupported: false,
-  };
-  const stack = [root];
-  let pos = 0;
-  let count = 0;
-  while (pos < html.length) {
-    if (++count > 30_000 || stack.length > 64) fail("document_too_complex");
-    const parent = stack.at(-1)!;
-    if (html[pos] !== "<") {
-      const end = html.indexOf("<", pos);
+/**
+ * Elements that are allowed inside a paragraph or other phrasing parent, and
+ * the parent/child tables a browser would repair around. These read only tag
+ * names, so they are built once: rebuilding them per open tag allocated three
+ * containers for every token in the document.
+ */
+const phrasingTags = new Set(
+  "strong b em i u s strike del code a br span img sup sub mark".split(" "),
+);
+const requiredChildren: Readonly<Record<string, readonly string[]>> = {
+  ul: ["li"],
+  ol: ["li"],
+  table: ["thead", "tbody", "tfoot", "tr"],
+  thead: ["tr"],
+  tbody: ["tr"],
+  tfoot: ["tr"],
+  tr: ["th", "td"],
+};
+const requiredParents: Readonly<Record<string, readonly string[]>> = {
+  li: ["ul", "ol"],
+  thead: ["table"],
+  tbody: ["table"],
+  tfoot: ["table"],
+  tr: ["table", "thead", "tbody", "tfoot"],
+  th: ["tr"],
+  td: ["tr"],
+};
+
+/**
+ * One frame of the parse stack while counting. `start` is where the element's
+ * own `<` was, which a built element also records.
+ */
+interface ScanFrame {
+  readonly tag: string;
+  readonly start: number;
+}
+type Frame = Element | ScanFrame;
+function isElement(frame: Frame): frame is Element {
+  return (frame as Element).children !== undefined;
+}
+/**
+ * Everything a parse carries between steps. With `build` off the stack holds
+ * scan frames, no element is constructed, and nothing is appended to a tree:
+ * the parse becomes a counter that can be stopped and resumed between tokens.
+ */
+interface ParseState {
+  pos: number;
+  count: number;
+  stack: Frame[];
+}
+/** What the scan needs to know about one top-level entry, and when it closes. */
+interface EntryInfo {
+  readonly start: number;
+  /** Offset just past this element's opening tag. */
+  readonly openEnd: number;
+  readonly depth: number;
+  readonly token: number;
+  readonly tag: string;
+  readonly attrs: Readonly<Record<string, string>>;
+  /** A void or explicitly closed element pushes no frame of its own. */
+  readonly selfContained: boolean;
+}
+interface CloseInfo {
+  readonly end: number;
+  readonly depth: number;
+  /** Token index of the token that closed the element. */
+  readonly token: number;
+}
+interface TextInfo {
+  readonly start: number;
+  readonly depth: number;
+  readonly value: string;
+}
+interface ParseOptions {
+  readonly build: boolean;
+  /** Tokens this step may consume before returning unfinished. */
+  readonly stopAfter: number;
+  /** Called at every open tag, before its frame is pushed. */
+  readonly onOpen?: (info: EntryInfo) => void;
+  /** Called at every close tag, after its frame is popped. */
+  readonly onClose?: (info: CloseInfo) => void;
+  /** Called for every text token, before it is written to a tree. */
+  readonly onText?: (info: TextInfo) => void;
+}
+interface ParseStep {
+  readonly done: boolean;
+}
+/**
+ * Consume tokens until the document ends or this step's budget is spent. State
+ * is carried in `state`, so a later step resumes exactly where this one left
+ * off, with the same stack.
+ */
+function parseStep(html: string, state: ParseState, options: ParseOptions): ParseStep {
+  const stopAfter = options.stopAfter;
+  let consumed = 0;
+  while (state.pos < html.length) {
+    if (consumed >= stopAfter) return { done: false };
+    consumed++;
+    if (++state.count > 30_000 || state.stack.length > 64) fail("document_too_complex");
+    const parent = state.stack.at(-1)!;
+    // A frame and the mode must agree. A `{ tag, start }` frame in build mode
+    // (or the reverse) would silently drop or corrupt content, so it is a bug,
+    // not a shape.
+    if (options.build !== isElement(parent)) {
+      // Neither a document nor a caller error: a frame that disagrees with the
+      // mode means the stack and the tree would diverge silently.
+      throw new TypeError("parse frame and build mode disagree");
+    }
+    if (html[state.pos] !== "<") {
+      const end = html.indexOf("<", state.pos);
       const next = end < 0 ? html.length : end;
-      const decoded = entities(html.slice(pos, next));
-      if (decoded.unsupported) parent.unsupported = true;
+      const decoded = entities(html.slice(state.pos, next));
+      if (decoded.unsupported && options.build) (parent as Element).unsupported = true;
       if (decoded.value.trim()) {
         // A browser moves text out of a table (foster parenting); it keeps
         // text in a list where it is.
@@ -813,58 +907,49 @@ function parseHtml(html: string): HtmlNode[] {
           fail("stray_text_in_table");
         if (["ul", "ol"].includes(parent.tag)) defer("stray_text_in_container");
       }
-      parent.children.push(decoded.value);
-      pos = next;
+      options.onText?.({
+        start: state.pos,
+        depth: state.stack.length,
+        value: decoded.value,
+      });
+      if (options.build) (parent as Element).children.push(decoded.value);
+      state.pos = next;
       continue;
     }
-    const closing = /^<\/([a-z][a-z0-9:_-]*)\s*>/i.exec(html.slice(pos));
+    const closing = /^<\/([a-z][a-z0-9:_-]*)\s*>/i.exec(html.slice(state.pos));
     if (closing) {
-      if (stack.length === 1 || parent.tag !== closing[1]!.toLowerCase()) fail("mismatched_tag");
-      pos += closing[0].length;
-      parent.raw = html.slice(parent.start, pos);
-      stack.pop();
+      if (state.stack.length === 1 || parent.tag !== closing[1]!.toLowerCase())
+        fail("mismatched_tag");
+      state.pos += closing[0].length;
+      if (options.build) (parent as Element).raw = html.slice(parent.start, state.pos);
+      options.onClose?.({
+        end: state.pos,
+        depth: state.stack.length - 1,
+        // `count` was already advanced for this close tag at the top of the loop.
+        token: state.count,
+      });
+      state.stack.pop();
       continue;
     }
-    const open = /^<([a-z][a-z0-9:_-]*)/i.exec(html.slice(pos));
+    const open = /^<([a-z][a-z0-9:_-]*)/i.exec(html.slice(state.pos));
     if (!open) fail("malformed_markup");
     const tag = open[1]!.toLowerCase();
     if (forbiddenTags.has(tag)) fail("forbidden_tag");
     const knownTag = tags.has(tag);
     // Reject structures a browser would repair/reparent before rendering.
-    const phrasing = new Set(
-      "strong b em i u s strike del code a br span img sup sub mark".split(" "),
-    );
     if (
       knownTag &&
       (["p", "h1", "h2", "h3", "h4", "h5", "h6"].includes(parent.tag) ||
-        phrasing.has(parent.tag)) &&
-      !phrasing.has(tag)
+        phrasingTags.has(parent.tag)) &&
+      !phrasingTags.has(tag)
     )
       fail("misnested_block");
-    if (knownTag && tag === "a" && stack.some((n) => n.tag === "a")) fail("nested_anchor");
-    const requiredChildren: Record<string, string[]> = {
-      ul: ["li"],
-      ol: ["li"],
-      table: ["thead", "tbody", "tfoot", "tr"],
-      thead: ["tr"],
-      tbody: ["tr"],
-      tfoot: ["tr"],
-      tr: ["th", "td"],
-    };
+    if (knownTag && tag === "a" && state.stack.some((n) => n.tag === "a")) fail("nested_anchor");
     if (knownTag && requiredChildren[parent.tag] && !requiredChildren[parent.tag]!.includes(tag)) {
       // A browser keeps a list directly inside a list where it is.
       if (["ul", "ol"].includes(parent.tag) && ["ul", "ol"].includes(tag)) defer("nested_list");
       else fail("invalid_child");
     }
-    const requiredParents: Record<string, string[]> = {
-      li: ["ul", "ol"],
-      thead: ["table"],
-      tbody: ["table"],
-      tfoot: ["table"],
-      tr: ["table", "thead", "tbody", "tfoot"],
-      th: ["tr"],
-      td: ["tr"],
-    };
     if (
       knownTag &&
       (parent.tag === "root" || tags.has(parent.tag)) &&
@@ -872,16 +957,16 @@ function parseHtml(html: string): HtmlNode[] {
       !requiredParents[tag]!.includes(parent.tag)
     ) {
       // A bare `<li>` stays where it is, unless it would close an open one.
-      if (tag === "li" && !closesOpenListItem(stack)) defer("orphan_list_item");
+      if (tag === "li" && !closesOpenListItem(state.stack)) defer("orphan_list_item");
       else fail("misplaced_element");
     }
-    const start = pos;
-    pos += open[0].length;
+    const start = state.pos;
+    state.pos += open[0].length;
     const attrs: Record<string, string> = Object.create(null) as Record<string, string>;
     let unsupported = false;
-    while (!/^\s*\/?>/.test(html.slice(pos))) {
+    while (!/^\s*\/?>/.test(html.slice(state.pos))) {
       const attr = /^\s+([a-z][a-z0-9:_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(
-        html.slice(pos),
+        html.slice(state.pos),
       );
       if (!attr) fail("malformed_attribute");
       const key = attr[1]!.toLowerCase();
@@ -919,25 +1004,402 @@ function parseHtml(html: string): HtmlNode[] {
         if (decoded.unsupported) defer("url_raw_ampersand");
       }
       attrs[key] = decoded.value;
-      pos += attr[0].length;
+      state.pos += attr[0].length;
     }
-    const end = /^\s*(\/?)>/.exec(html.slice(pos))!;
-    pos += end[0].length;
+    const end = /^\s*(\/?)>/.exec(html.slice(state.pos))!;
+    state.pos += end[0].length;
     if (end[1] && !voids.has(tag)) fail("self_closing_element");
-    const raw = html.slice(start, pos);
-    const node: Element = {
+    const frame: Frame = options.build
+      ? {
+          tag,
+          attrs,
+          children: [],
+          raw: html.slice(start, state.pos),
+          open: html.slice(start, state.pos),
+          start,
+          unsupported,
+        }
+      : { tag, start };
+    if (options.build) (parent as Element).children.push(frame as Element);
+    options.onOpen?.({
+      start,
+      openEnd: state.pos,
+      depth: state.stack.length,
+      token: state.count,
       tag,
       attrs,
-      children: [],
-      raw,
-      open: raw,
-      start,
-      unsupported,
-    };
-    parent.children.push(node);
-    if (!end[1] && !voids.has(tag)) stack.push(node);
+      selfContained: end[1] === "/" || voids.has(tag),
+    });
+    if (!end[1] && !voids.has(tag)) state.stack.push(frame);
   }
-  if (stack.length !== 1) fail("unclosed_element");
+  return { done: true };
+}
+/** A run of whole top-level blocks a reader can decode on its own. */
+export interface NativeSpan {
+  /** Offset of the span's first entry. */
+  readonly start: number;
+  /** Offset just past the span's last entry. */
+  readonly end: number;
+  /** Tokens the span costs, including the text between its entries. */
+  readonly tokens: number;
+}
+/**
+ * A single root `div[data-type="document"]` without `dir` is structural: the
+ * decoder reads its children as the document's blocks. The scan has to make the
+ * same distinction or a span boundary would fall inside the container.
+ */
+function isDocumentContainer(entry: EntryInfo): boolean {
+  return (
+    entry.tag === "div" && entry.attrs["data-type"] === "document" && entry.attrs.dir === undefined
+  );
+}
+/**
+ * Packs whole entries into spans as they are seen, so the scan holds only the
+ * spans it has already decided on. An entry's weight runs from its own opening
+ * token to the token before the next entry, so both ends count the entry's `<`.
+ */
+class SpanPacker {
+  private readonly budget: number;
+  private readonly spans: NativeSpan[] = [];
+  private pending: { token: number; start: number } | undefined;
+  private close: { token: number; end: number } | undefined;
+  private start = 0;
+  private tokens = 0;
+
+  constructor(budget: number) {
+    this.budget = Number.isSafeInteger(budget) && budget > 0 ? budget : Number.POSITIVE_INFINITY;
+  }
+
+  get empty(): boolean {
+    return this.pending === undefined;
+  }
+
+  /** Called when a whole entry opens. Completes the previous entry's weight. */
+  add(token: number, start: number): void {
+    const previous = this.pending;
+    if (previous === undefined) {
+      this.start = start;
+      this.tokens = 0;
+    } else {
+      this.weigh(previous, token - previous.token);
+    }
+    this.pending = { token, start };
+    this.close = undefined;
+  }
+
+  /** Called when the entry just added closes, so the last span knows its end. */
+  settle(closeToken: number, end: number): void {
+    if (this.pending === undefined) return;
+    this.close = { token: closeToken, end };
+  }
+
+  finish(): readonly NativeSpan[] {
+    const pending = this.pending;
+    if (pending === undefined) return this.spans;
+    const close = this.close ?? { token: pending.token, end: pending.start };
+    this.weigh(pending, close.token - pending.token + 1);
+    this.spans.push({ start: this.start, end: close.end, tokens: this.tokens });
+    return this.spans;
+  }
+
+  private weigh(entry: { token: number; start: number }, weight: number): void {
+    if (this.tokens > 0 && this.tokens + weight > this.budget) {
+      this.spans.push({ start: this.start, end: entry.start, tokens: this.tokens });
+      this.start = entry.start;
+      this.tokens = 0;
+    }
+    this.tokens += weight;
+  }
+}
+
+/** What a finished scan found. */
+export interface NativeSpanScanResult {
+  /**
+   * The element the spans are children of, when a document container wraps the
+   * body. A span always starts with this on the stack, so a reader that decodes
+   * one has to put it back.
+   */
+  readonly container: { readonly start: number; readonly openEnd: number } | undefined;
+  readonly spans: readonly NativeSpan[];
+  /**
+   * The worst fault the scan tolerated and walked past, if any. The scan does
+   * not raise it: the decoder settles a deferred fault only after it has built
+   * and validated the blocks, and those steps can refuse more severely than the
+   * parse could. A scan builds no blocks, so it hands the fault on and the
+   * reader settles it with whatever its own block work found.
+   */
+  readonly deferred: NativeFailureReason | undefined;
+}
+
+/** A scan in progress: step it, then take its result. */
+export interface NativeSpanScannerHandle {
+  /**
+   * Run one step, consuming at most `maxTokens` tokens; returns true when the
+   * body is finished. A step size that is not a positive whole number raises a
+   * `RangeError`: it is a caller error, not a request for the whole body.
+   *
+   * The first step is not bounded by `maxTokens` in cost. It cleans the whole
+   * body first — a CRLF fault has to be raised before any parsing, so that it
+   * outranks every fault the parse would find — and that pass is linear in the
+   * body: 86 ms on 11.65 MB, against under a millisecond for a later one-token
+   * step. One text token can also cost tens of milliseconds at that size, since
+   * a token is whatever runs to the next `<`. A step budget bounds tokens, not
+   * time, so a caller slicing by wall clock has to size it accordingly.
+   */
+  step(maxTokens?: number): boolean;
+  readonly done: boolean;
+  /** The result, once finished. Throws the scan's first refusal if it failed. */
+  take(): NativeSpanScanResult;
+}
+
+class NativeSpanScanner {
+  private readonly html: string;
+  private readonly state: ParseState = { pos: 0, count: 0, stack: [{ tag: "root", start: 0 }] };
+  private readonly roots: SpanPacker;
+  private children: SpanPacker | undefined;
+  private deferred: NativeFailureReason | undefined;
+  private failure: NoteDocumentNativeError | undefined;
+  private rootCount = 0;
+  private candidate = false;
+  private cleaned = false;
+  private closed = false;
+  private container: { start: number; openEnd: number } | undefined;
+  private result: NativeSpanScanResult | undefined;
+  private rootText = false;
+  private rootTextRaw = false;
+  private textUnderContainer = false;
+
+  constructor(html: string, tokenBudget: number) {
+    this.html = html;
+    this.roots = new SpanPacker(tokenBudget);
+    this.children = new SpanPacker(tokenBudget);
+  }
+
+  /** Run until the next token boundary at or before `maxTokens` tokens. */
+  step(maxTokens: number = Number.POSITIVE_INFINITY): boolean {
+    // Once a step has refused, the scan is over: the position may already be
+    // past part of a token, so stepping on could read the rest of the body as
+    // if nothing had happened. The first refusal is kept and rethrown.
+    if (this.failure !== undefined) throw this.failure;
+    const whole = maxTokens === Number.POSITIVE_INFINITY;
+    // A time-slicing caller whose budget reaches zero would otherwise run the
+    // whole body in one call, which is the opposite of what it asked for.
+    if (!whole && (!Number.isSafeInteger(maxTokens) || maxTokens <= 0))
+      throw new RangeError("a step must consume a positive whole number of tokens");
+    if (this.closed) return true;
+    return this.run(() => {
+      const result = parseStep(this.html, this.state, {
+        build: false,
+        stopAfter: whole ? Number.POSITIVE_INFINITY : maxTokens,
+        onOpen: (info) => this.onOpen(info),
+        onClose: (info) => this.onClose(info),
+        onText: (info) => this.onText(info),
+      });
+      if (!result.done) return false;
+      // Finish first: a scan that refuses at the end of the body never reached
+      // the end of anything, and must not report itself finished.
+      this.finish();
+      this.closed = true;
+      return true;
+    });
+  }
+
+  get done(): boolean {
+    return this.closed;
+  }
+
+  /** The result, once `done`; throws the scan's own refusal if it has one. */
+  take(): NativeSpanScanResult {
+    if (this.failure !== undefined) throw this.failure;
+    if (this.result === undefined) throw new Error("the scan has not finished");
+    return this.result;
+  }
+
+  /**
+   * One step's work under a session that carries this scan's deferred fault in
+   * and back out, so a fault tolerated in one step is still the worst one after
+   * a hundred — and so the first refusal is kept, not replaced by whatever a
+   * later step would have made of a half-read body.
+   */
+  private run<T>(work: () => T): T {
+    const previous = session;
+    session = {
+      scanning: true,
+      deferred: this.deferred,
+      textBudget: { remaining: 0 },
+      payloads: new Map(),
+      blocks: [],
+    };
+    try {
+      return guard(() => {
+        // `clean` defers a CRLF fault like any other, and it has to do so inside
+        // this session: outside one it either escapes to the caller or lands in
+        // a session the steps never look at, and the scan then answers with the
+        // parse's reason instead of the body's first one.
+        if (!this.cleaned) {
+          this.cleaned = true;
+          clean(this.html);
+        }
+        const out = work();
+        this.deferred = session?.deferred;
+        return out;
+      });
+    } catch (error) {
+      if (error instanceof NoteDocumentNativeError && this.failure === undefined)
+        this.failure = error;
+      throw error;
+    } finally {
+      session = previous;
+    }
+  }
+
+  private onOpen(info: EntryInfo): void {
+    if (info.depth === 1) {
+      this.rootCount += 1;
+      if (this.rootCount === 1) {
+        this.candidate = isDocumentContainer(info);
+        // Only a container's children can ever be the spans, so an ordinary
+        // first root releases the child packer rather than packing its children
+        // for the rest of the scan.
+        if (this.candidate) this.container = { start: info.start, openEnd: info.openEnd };
+        else this.children = undefined;
+      } else if (this.candidate) {
+        // A second root settles it: there is no container, and the children the
+        // child packer was collecting are worthless.
+        this.candidate = false;
+        this.container = undefined;
+        this.children = undefined;
+      }
+      this.roots.add(info.token, info.start);
+      if (info.selfContained) this.roots.settle(info.token, info.openEnd);
+    } else if (info.depth === 2 && this.children !== undefined) {
+      this.children.add(info.token, info.start);
+      if (info.selfContained) this.children.settle(info.token, info.openEnd);
+    }
+  }
+
+  private onClose(info: CloseInfo): void {
+    if (info.depth === 1) this.roots.settle(info.token, info.end);
+    else if (info.depth === 2) this.children?.settle(info.token, info.end);
+  }
+
+  private onText(info: TextInfo): void {
+    if (info.depth === 1 && !this.rootTextRaw) {
+      const end = this.html.indexOf("<", info.start);
+      if (/\S/.test(this.html.slice(info.start, end < 0 ? this.html.length : end)))
+        this.rootTextRaw = true;
+    }
+    if (!info.value.trim()) return;
+    if (info.depth === 1) this.rootText = true;
+    else if (info.depth === 2 && this.children !== undefined) this.textUnderContainer = true;
+  }
+
+  private finish(): void {
+    finishParse(this.state);
+    // The decoder preserves a text run it cannot place and then fails on it, so
+    // a scan that dropped one would disagree about what the note contains. Its
+    // class is `internal_failure` because that is what the decoder produces for
+    // it today.
+    if (this.rootText) fail("internal_failure");
+    if (this.candidate && this.textUnderContainer) fail("internal_failure");
+    const packer = this.candidate ? (this.children ?? this.roots) : this.roots;
+    const spans = packer.finish();
+    // A body that carries text but no element at all is refused by the decoder;
+    // an empty body, or a container with nothing in it, is not. Neither the
+    // difference between `&nbsp;` and a space nor the container's exemption can
+    // be read off the decoded text, so the raw run decides it.
+    if (!spans.length && !this.candidate && this.rootTextRaw) defer("document_without_blocks");
+    // Not settled here. The decoder settles only after it has decoded and
+    // validated the blocks, and that work can refuse more severely than the
+    // parse did; a scan that settled at the end of the body would answer with
+    // the tolerated fault where the decoder answers with the worse one. The
+    // fault travels with the result instead, and `scanNativeSpans` settles it
+    // for the callers that have no block work of their own to lose to.
+    // Read the fault from this step's session, not from the field: the field is
+    // only updated when the step returns, so a whole-body call would otherwise
+    // report the fault it had before it read anything.
+    this.result = {
+      container: this.container,
+      spans,
+      deferred: session?.deferred ?? this.deferred,
+    };
+  }
+}
+
+/** Start a scan that can stop and resume; the whole-body call is `scanNativeSpans`. */
+export function startNativeSpanScan(html: string, tokenBudget: number): NativeSpanScannerHandle {
+  return new NativeSpanScanner(html, tokenBudget);
+}
+
+/**
+ * Cut a body into runs of whole top-level blocks no heavier than `tokenBudget`,
+ * without building a tree, in as many steps as it takes.
+ *
+ * This is the same loop the parser runs, with `build` off, so a boundary can
+ * only fall where the parser has finished a token, and every refusal the parser
+ * makes is made at the same token in the same class.
+ *
+ * A boundary never falls inside an entry, so every span starts from the same
+ * stack — `[root]`, or `[root, container]` when a document container wraps the
+ * blocks, which the result names. An entry heavier than the budget becomes a
+ * span of its own; splitting inside one is a separate decision (C7).
+ *
+ * The budget is a scheduling choice, not a refusal: a body with no entries
+ * produces no spans, and any body Notesnook accepts produces spans. A budget
+ * that is missing, zero, negative or not a number means no budget at all — the
+ * body becomes one span — because a budget is a computed quantity and a caller
+ * that computes zero has merely failed to cap anything. A step of zero is a
+ * different matter: it is passed deliberately, and a caller that slices by time
+ * and reaches zero would otherwise be handed the whole body in one call, so it
+ * is refused with a `RangeError`.
+ */
+export function scanNativeSpans(
+  html: string,
+  tokenBudget: number,
+  /**
+   * Tokens one step may consume before the scan yields, or omitted for one
+   * whole-body step. A smaller value proves the scan resumes where it stopped.
+   */
+  stepTokens: number = Number.POSITIVE_INFINITY,
+): NativeSpanScanResult {
+  // Checked here, not in `guard`: this is the caller's mistake, not the body's,
+  // and the decode's own errors must keep arriving as native refusals.
+  if (
+    stepTokens !== Number.POSITIVE_INFINITY &&
+    (!Number.isSafeInteger(stepTokens) || stepTokens <= 0)
+  )
+    throw new RangeError("a step must consume a positive whole number of tokens");
+  return scanned(() => {
+    const scan = startNativeSpanScan(html, tokenBudget);
+    while (!scan.step(stepTokens));
+    const result = scan.take();
+    // The scan reports the fault it tolerated; this call has no block work that
+    // could have refused more severely, so it settles here and answers the way
+    // the decoder would where nothing worse follows the parse.
+    const reason = result.deferred;
+    if (reason !== undefined) defer(reason);
+    return result;
+  });
+}
+
+/** A body may only end with every element it opened closed. */
+function finishParse(state: ParseState): void {
+  if (state.stack.length !== 1) fail("unclosed_element");
+}
+function parseHtml(html: string): HtmlNode[] {
+  clean(html);
+  const root: Element = {
+    tag: "root",
+    attrs: {},
+    children: [],
+    raw: "",
+    open: "",
+    start: 0,
+    unsupported: false,
+  };
+  const state: ParseState = { pos: 0, count: 0, stack: [root] };
+  parseStep(html, state, { build: true, stopAfter: Number.POSITIVE_INFINITY });
+  finishParse(state);
   return root.children;
 }
 /** Fail-closed preflight for legacy writers that cannot retain rich-list titles. */
