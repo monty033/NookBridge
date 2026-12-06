@@ -455,6 +455,37 @@ describe("native span scan", () => {
     }
   });
 
+  it("leaves only whitespace outside the spans at the body's edges", () => {
+    // The precondition a range reader needs: between the container's opening tag
+    // (or the body's start) and the first span, and after the last span, there is
+    // only whitespace the decoder drops — apart from the container's own close.
+    // Every byte between two spans belongs to the span before it.
+    const rows = [
+      wrap(body),
+      body,
+      wrap(`  \n${body}  \n`),
+      `<p>a</p> <p>b</p>`,
+      wrap("<p>a</p>  \n"),
+      "\n\n<p>a</p>",
+    ];
+    for (const html of rows) {
+      const { container, spans } = scanNativeSpans(html, 1);
+      expect(spans.length, html).toBeGreaterThan(0);
+      for (let index = 1; index < spans.length; index++)
+        expect(spans[index]!.start, html).toBe(spans[index - 1]!.end);
+      const lead = html.slice(container?.openEnd ?? 0, spans[0]!.start);
+      expect(lead, `${html} lead`).toMatch(/^\s*$/);
+      let trail = html.slice(spans.at(-1)!.end);
+      if (container !== undefined) {
+        // The container's closing tag is the one non-whitespace run after the
+        // last entry; everything else there is whitespace the decoder drops.
+        expect(trail.endsWith(CLOSE), `${html} close`).toBe(true);
+        trail = trail.slice(0, -CLOSE.length);
+      }
+      expect(trail, `${html} trail`).toMatch(/^\s*$/);
+    }
+  });
+
   it("hands a tolerated fault on instead of raising it at the end of the body", () => {
     // Each of these parse faults is tolerated, and the decoder's block work goes
     // on to refuse more severely. A scan builds no blocks, so raising the

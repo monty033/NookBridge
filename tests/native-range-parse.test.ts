@@ -331,10 +331,11 @@ describe("native range parse", () => {
     expect(reasonOf(() => decodeNoteDocumentNative(envelope(html), BINDING))).toBeUndefined();
   });
 
-  it("refuses where the decoder refuses, and is never handed a refused body", () => {
+  it("pins the precondition that the scan refuses first, and refuses a bad token in its own bytes", () => {
     for (const html of refusing) {
-      // The scan refuses first and in the decoder's own class, so the chunked
-      // reader has no scan result to hand a range: the gate is closed before a
+      // This is a precondition of the range parse, not a property of it: the
+      // scan refuses first and in the decoder's own class, so the chunked
+      // reader has no scan result to hand a range. The gate is closed before a
       // range parse can run on a body the whole parse rejects.
       const decoded = reasonOf(() => decodeNoteDocumentNative(envelope(html), BINDING));
       expect(
@@ -439,6 +440,10 @@ describe("native range parse", () => {
     const reference = parseNativeRanges(html, scan, request);
     const total = scan.spans.reduce((sum, span) => sum + span.tokens, 0);
     expect(total).toBeGreaterThan(50);
+    // Rebuilding the container's opening tag is one budgeted parse of the
+    // body's first token, so it counts as a step of its own.
+    const containerStep = scan.container === undefined ? 0 : 1;
+    expect(containerStep).toBe(1);
     for (const stepTokens of [1, 2, 7, Number.POSITIVE_INFINITY]) {
       const stepped = parseNativeRangesStepped(html, scan, { ...request, stepTokens });
       expect(stepped.result, `@${stepTokens}`).toEqual(reference);
@@ -446,10 +451,28 @@ describe("native range parse", () => {
       // left, never the whole range. A parse that ignored `stepTokens` would
       // take one step here at every budget.
       expect(stepped.steps, `@${stepTokens}`).toBe(
-        stepTokens === Number.POSITIVE_INFINITY ? 1 : Math.ceil(total / stepTokens),
+        (stepTokens === Number.POSITIVE_INFINITY ? 1 : Math.ceil(total / stepTokens)) +
+          containerStep,
       );
     }
-    expect(parseNativeRangesStepped(html, scan, { ...request, stepTokens: 1 }).steps).toBe(total);
+    expect(parseNativeRangesStepped(html, scan, { ...request, stepTokens: 1 }).steps).toBe(
+      total + containerStep,
+    );
+  });
+
+  it("restates a container's tolerated fault in every range, as the scan does", () => {
+    // Rebuilding the container's opening tag runs the same attribute rules, so a
+    // fault tolerated there lands in the range's deferred too — even in a range
+    // that contains no fault of its own. The scan already reported it, and only
+    // uninterpretable faults defer, so C4c's scan-first merge can only tie it,
+    // never raise it. This test exists so that merge author sees the duplicate.
+    const html = '<div data-type="document" foo="1"><p>a</p><p>b</p></div>';
+    const scan = scanOf(html, 1);
+    expect(scan.deferred).toBe("attr_unrecognised");
+    expect(scan.spans).toHaveLength(2);
+    expect(parseNativeRanges(html, scan, { from: 0, to: 1 }).deferred).toBe("attr_unrecognised");
+    expect(parseNativeRanges(html, scan, { from: 1, to: 2 }).deferred).toBe("attr_unrecognised");
+    expect(parseNativeRanges(html, scan, { from: 0, to: 2 }).deferred).toBe("attr_unrecognised");
   });
 
   it("rejects a range or a step that is the caller's mistake, not the body's", () => {
@@ -491,34 +514,6 @@ describe("native range parse", () => {
     expect(() =>
       parseNativeRanges(html, scan, { from: 0, to: 1, stepTokens: Number.POSITIVE_INFINITY }),
     ).not.toThrow();
-  });
-
-  it("owns every byte outside the spans except whitespace", () => {
-    const rows = [
-      wrap(body),
-      body,
-      wrap(`  \n${body}  \n`),
-      `<p>a</p> <p>b</p>`,
-      wrap("<p>a</p>  \n"),
-      "\n\n<p>a</p>",
-    ];
-    for (const html of rows) {
-      const scan = scanOf(html, 1);
-      const spans = scan.spans;
-      expect(spans.length, html).toBeGreaterThan(0);
-      for (let index = 1; index < spans.length; index++)
-        expect(spans[index]!.start, html).toBe(spans[index - 1]!.end);
-      const lead = html.slice(scan.container?.openEnd ?? 0, spans[0]!.start);
-      expect(lead, `${html} lead`).toMatch(/^\s*$/);
-      let trail = html.slice(spans.at(-1)!.end);
-      if (scan.container !== undefined) {
-        // The container's closing tag is the one non-whitespace run after the
-        // last entry; everything else there is whitespace the decoder drops.
-        expect(trail.endsWith(CLOSE), `${html} close`).toBe(true);
-        trail = trail.slice(0, -CLOSE.length);
-      }
-      expect(trail, `${html} trail`).toMatch(/^\s*$/);
-    }
   });
 
   it("leaves a fault outside its spans to the scan", () => {

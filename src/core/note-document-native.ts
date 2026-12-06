@@ -1432,17 +1432,30 @@ export interface NativeRangeResult {
    * children are the parser's root, so the range is already unwrapped.
    */
   readonly nodes: HtmlNode[];
-  /** Token count after the range, ready to seed the next one. */
+  /**
+   * The token count after this range's spans. The trailing whitespace outside
+   * the last span and the container's close are not among the tokens the range
+   * consumes, so this is not a body-wide count to check against anything. Seed
+   * the next range with it.
+   */
   readonly count: number;
   /**
-   * The worst fault the range tolerated and parsed past, if any. Handed on,
-   * never settled: the caller may still find a worse fault in its block work.
+   * The worst fault the range tolerated and parsed past, if any. With a
+   * document container it also restates every fault the container's opening tag
+   * deferred, which the scan has already reported: only `uninterpretable`
+   * reasons defer, and the fold merges the scan's fault first, so this
+   * restatement can only tie, never raise. Handed on, never settled: the caller
+   * may still find a worse fault in its block work.
    */
   readonly deferred: NativeFailureReason | undefined;
 }
 
 interface NativeRangeOutcome extends NativeRangeResult {
-  /** Budgeted parses the range took; see `parseNativeRangesStepped`. */
+  /**
+   * Budgeted parses the range took, including the container rebuild, which is
+   * one `parseStep` bounded to the container's opening token; see
+   * `parseNativeRangesStepped`.
+   */
   readonly steps: number;
 }
 
@@ -1457,7 +1470,9 @@ interface NativeRangeOutcome extends NativeRangeResult {
  * slice again would re-defer a CRLF fault the scan already carries — and could
  * misjudge a carriage return whose pair falls across a slice edge. The scan's
  * `deferred` is therefore a separate fault from this one: a caller that folds
- * ranges settles the scan's first, then each range's in order.
+ * ranges settles the scan's first, then each range's in order. A range inside a
+ * container also restates the container's opening-tag faults, which the scan
+ * reported already; that can tie the scan's fault but never raise it.
  *
  * The parse is bounded by tokens, not by position: it consumes exactly the
  * range's own tokens and then checks that the parser stopped where the scan
@@ -1477,10 +1492,12 @@ export function parseNativeRanges(
 }
 
 /**
- * `parseNativeRanges`, plus the number of budgeted parses it took. The nodes and
- * the count come out identical however the range is sliced, so a caller cannot
- * see from the result whether `stepTokens` was obeyed; a test proving the step
- * budget is real has to be told. Nothing production calls this.
+ * `parseNativeRanges`, plus how many budgeted parses it took.
+ *
+ * @internal Exported so the step budget is observable; not part of the C4 API.
+ * The nodes and the count come out identical however the range is sliced, so
+ * `stepTokens` has no other observable effect. The counter's real home is the
+ * resumable handle C4d may need.
  */
 export function parseNativeRangesStepped(
   html: string,
@@ -1545,6 +1562,8 @@ function parseRange(
   const run = <T>(work: () => T): T => {
     const previous = session;
     session = {
+      // The defer gate, not a claim that this is a scan: `false` would turn
+      // every tolerated fault into a refusal.
       scanning: true,
       deferred,
       textBudget: { remaining: 0 },
@@ -1582,6 +1601,8 @@ function parseRange(
       // Parsed from the container's own offset in the full body, so the built
       // element's `start` and `open` are already absolute and exact.
       state.stack.push(root.children[0] as Element);
+      // This is a budgeted parse of the body's first token, so it counts as one.
+      steps++;
     });
   }
   let consumed = 0;
