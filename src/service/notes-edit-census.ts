@@ -29,28 +29,46 @@
  *     `equal`, `different` and `failedAfterScan` partition it.
  *   - `equal` — the primitive says both decodes accepted the body and their
  *     canonical documents are identical.
- *   - `different` — the chunked side accepted and the comparison is not equal:
- *     either the documents diverged or the whole side refused a body the
- *     chunked side accepted. Both are disagreements, never a refusal.
+ *   - `different` — the chunked side accepted and the comparison is not equal.
+ *     `wholeRefused` is the subset where the whole side refused a body the
+ *     chunked side accepted; the remainder (`different - wholeRefused`) is a
+ *     divergence between two accepted documents. Both are parity faults.
  *   - `failedAfterScan` — the chunked side refused AFTER the scan finished.
- *     This is the C2 gate for early exit (design §2/§6): a size-based early
- *     exit is exact only when no note passes the scan and then fails.
  *     `refusedBoth` is the subset where the whole side refused with the same
- *     reason — the expected agreement, not a new failure.
+ *     reason. The C2 early-exit gate (design §2/§6) is
+ *     `failedAfterScan - refusedBoth`: every remaining note passed the scan and
+ *     then refused for a reason the whole decode did not share, which a
+ *     size-based early exit could have answered as `oversize` instead.
  *   - `retried` — the chunked side accepted only after the whole-document
  *     `mintText` retry. An upper bound on what a per-block retry could change.
  *   - `scanRefused` — the scan itself refused before producing a span, so no
  *     comparison exists (the task's "skipped" note). Never counted as compared.
  *   - `notCompared` — the note was classified but had no decodable envelope to
- *     compare: locked, refused at the snapshot, or unreadable. `compared`,
- *     `scanRefused` and `notCompared` partition `total`.
+ *     compare: locked, refused at the snapshot, unreadable, or the
+ *     classification was deferred to the large-row route and the route had no
+ *     slot. `compared`, `scanRefused` and `notCompared` partition `total`.
  *   - `spanTokens` — the span budget the chunked side was scheduled with.
  *
- * Cost: each note that reaches the comparison pays an additional whole decode,
- * a chunked decode (scan, one parse per range, fold, and a second fold when the
- * retry fires) and two canonical-document fingerprints, on the main thread, on
- * top of the census's own classification decode. The owner accepted an
- * operator-triggered census at a quiet time for exactly that cost.
+ * Cost: three decodes per compared note. The census classifies the note first
+ * (inline, or in the worker above the row threshold), then
+ * `compareChunkedProjection` decodes the same envelope whole and again chunked
+ * (scan, one parse per range, fold, and a second fold when the retry fires).
+ * That is four canonical-document fingerprints: each decode fingerprints its
+ * document for the context baseline, and the comparison fingerprints both
+ * accepted documents again. This all runs on the main thread except the
+ * classification decode that a worker took; the owner accepted an
+ * operator-triggered census at a quiet time for exactly that cost. Follow-up:
+ * a `compareChunkedProjectionWith(document, ...)` variant that accepted the
+ * already-decoded document would remove one of the three decodes; not built
+ * here.
+ *
+ * Deploy-together: the `chunked` section is required by both the daemon's
+ * serializer and the operator client's normalizer, and neither tolerates an
+ * unknown key. A CLI and a daemon from different builds therefore fail the
+ * command closed as `invalid_response` (exit 3) instead of printing a number
+ * they cannot account for. This is acceptable because `nookctl` and the daemon
+ * ship from one package; if a CLI may outlive its daemon, the census needs a
+ * tolerated-absent section or a version gate, not a guess.
  *
  * Unknown is not empty, and undecided is not hidden: when the visibility
  * listing cannot be established, or a scoped call cannot decide the named note
@@ -102,12 +120,16 @@ export const MAX_EDIT_CENSUS_NOTES_PER_RUN = 500;
  *
  * The design names no span size: `N` is a node budget for scheduling, not a
  * token span, and the primitive's own default is one span for the whole body,
- * which would measure no boundary at all. 4,096 tokens keeps a span's working
- * set small enough to be plausible while still crossing real block boundaries
- * in ordinary notes. It is a scheduling quantity, never a refusal: any positive
- * whole number of tokens is accepted, and the operator can override it.
+ * which would measure no boundary at all. A top-level block costs 3-10 tokens,
+ * so 128 tokens splits an ordinary body every ~13-40 blocks: the design's
+ * 240-block span probe gives about 14 spans, while a single-paragraph note stays
+ * one span. That is enough to carry opaque ordinals, the text budget and block
+ * records across a real boundary without paying a container rebuild at every
+ * block as a budget of 1 would. It is a scheduling quantity, never a refusal:
+ * any positive whole number of tokens is accepted, and the operator can
+ * override it.
  */
-export const DEFAULT_EDIT_CENSUS_SPAN_TOKENS = 4_096;
+export const DEFAULT_EDIT_CENSUS_SPAN_TOKENS = 128;
 
 /** The decode-refusal classes; the edit-refusal class is counted apart from them. */
 type DecodeRefusalClass = Exclude<NativeFailureClass, "edit_refusal">;
@@ -196,6 +218,8 @@ interface Accumulator {
     compared: number;
     equal: number;
     different: number;
+    /** Subset of `different`: the whole side refused, the chunked side accepted. */
+    wholeRefused: number;
     failedAfterScan: number;
     refusedBoth: number;
     retried: number;
@@ -230,6 +254,7 @@ function emptyAccumulator(spanTokens: number): Accumulator {
       compared: 0,
       equal: 0,
       different: 0,
+      wholeRefused: 0,
       failedAfterScan: 0,
       refusedBoth: 0,
       retried: 0,
@@ -289,7 +314,8 @@ interface NoteMeasurement {
   readonly classification: NoteProjectionClassification;
   /**
    * Absent when there was no decodable envelope to compare: locked, refused at
-   * the snapshot, or an unreadable snapshot. Counted as `notCompared`.
+   * the snapshot, unreadable, or the classification was deferred to the
+   * large-row route and the route had no slot. Counted as `notCompared`.
    */
   readonly comparison?: ChunkedProjectionComparison;
 }
@@ -322,24 +348,32 @@ async function classify(
   // Prepared once: the census needs the same envelope and binding the read path
   // would use, and a second read of `locked`/`revision` could disagree.
   const prepared = prepareNoteProjection(input);
-  let classification: NoteProjectionClassification;
-  if (projectStored === undefined || prepared.kind !== "project") {
-    // Steps 1–2 are policy and stay here; only the decode and Markdown travel.
-    classification = classifyPreparedNoteProjection(input, prepared);
-  } else {
-    const projection = await projectStored(prepared.input);
-    // The route answered nothing only when the slot could not be taken in time.
-    // Decoding the row here instead would do exactly the main-thread work the slot
-    // exists to prevent, so the note is reported the way any other note this census
-    // could not classify is: unavailable, with no reason invented for it.
-    classification =
-      projection === undefined
-        ? { outcome: "unavailable", preservedBlocks: 0, preservedTaskLists: 0 }
-        : finishNoteProjection(input, projection);
+  // Policy (locked, snapshot refusal) answers before any decode.
+  if (prepared.kind !== "project") {
+    return { classification: classifyPreparedNoteProjection(input, prepared) };
   }
-  if (prepared.kind !== "project") return { classification };
+  if (projectStored === undefined) {
+    // No route: the census classifies and compares on this thread, as before.
+    const classification = classifyPreparedNoteProjection(input, prepared);
+    return {
+      classification,
+      comparison: compareChunked(prepared.input.envelope, prepared.input.binding, { spanTokens }),
+    };
+  }
+  const projection = await projectStored(prepared.input);
+  // The route answered nothing only when the slot could not be taken in time.
+  // Decoding the row here instead would do exactly the main-thread work the slot
+  // exists to prevent, so the note is reported the way any other note this census
+  // could not classify is: unavailable, with no reason invented for it. The
+  // comparison is skipped for the same reason: it would decode the row twice
+  // in-process right at the moment the slot is saturated.
+  if (projection === undefined) {
+    return {
+      classification: { outcome: "unavailable", preservedBlocks: 0, preservedTaskLists: 0 },
+    };
+  }
   return {
-    classification,
+    classification: finishNoteProjection(input, projection),
     comparison: compareChunked(prepared.input.envelope, prepared.input.binding, { spanTokens }),
   };
 }
@@ -351,7 +385,10 @@ async function classify(
  *     signal) and not `different`, so the two C2 gates stay independent;
  *   - `refusedBoth` is a sub-count of `failedAfterScan` where both sides gave
  *     the same reason, which is an agreement rather than a disagreement;
- *   - `retried` is a sub-count of the accepted notes, equal or not.
+ *   - `retried` is a sub-count of the accepted notes, equal or not;
+ *   - `wholeRefused` is a sub-count of `different`: the whole decode refused a
+ *     body the chunked side accepted. The rest of `different` is a divergence
+ *     between two accepted documents. Both are parity faults.
  */
 function recordComparison(acc: Accumulator, comparison: ChunkedProjectionComparison): void {
   if (!comparison.scanned) {
@@ -366,8 +403,12 @@ function recordComparison(acc: Accumulator, comparison: ChunkedProjectionCompari
     return;
   }
   if (comparison.retried) acc.chunked.retried += 1;
-  if (comparison.equal) acc.chunked.equal += 1;
-  else acc.chunked.different += 1;
+  if (comparison.equal) {
+    acc.chunked.equal += 1;
+    return;
+  }
+  acc.chunked.different += 1;
+  if (comparison.whole !== undefined) acc.chunked.wholeRefused += 1;
 }
 
 function result(
@@ -402,6 +443,7 @@ function result(
       compared: acc.chunked.compared,
       equal: acc.chunked.equal,
       different: acc.chunked.different,
+      wholeRefused: acc.chunked.wholeRefused,
       failedAfterScan: acc.chunked.failedAfterScan,
       refusedBoth: acc.chunked.refusedBoth,
       retried: acc.chunked.retried,

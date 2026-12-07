@@ -142,12 +142,16 @@ stage5RpcLimits.maxIdentifierBytes = RPC_IDENTIFIER_BYTES;
 export const STAGE5_RPC_LIMITS: Stage5RpcLimits = objectFreeze(stage5RpcLimits);
 
 /**
- * The largest span budget a census request may carry, in tokens. The budget is
- * a scheduling quantity, not a content bound, but an unbounded number would let
- * a caller pass a value whose arithmetic stops being meaningful; one million is
- * far above any span a real note needs and still a plain safe integer.
+ * The largest span budget a census request may carry, in tokens.
+ *
+ * The decoder itself refuses a document whose parse sees more than 30,000
+ * tokens (`parseStep`'s `document_too_complex` bound in
+ * `note-document-native.ts`), so a larger span budget cannot describe a span
+ * this decoder would ever read: every value above it is indistinguishable from
+ * one span. The bound is a scheduling quantity, not a content bound, but the
+ * wire should not accept a number that cannot mean anything.
  */
-export const MAX_EDIT_CENSUS_SPAN_TOKENS = 1_000_000;
+export const MAX_EDIT_CENSUS_SPAN_TOKENS = 30_000;
 
 // ---------------------------------------------------------------------------
 // Wire envelope shapes.
@@ -1022,20 +1026,30 @@ export interface RpcNotesEditCensusResult {
    *
    * `compared` is the notes whose scan finished; `equal`, `different` and
    * `failedAfterScan` partition it. `different` means the chunked side accepted
-   * and the comparison is not equal (the documents diverged, or the whole side
-   * refused). `failedAfterScan` means the chunked side refused after the scan
-   * finished: the C2 gate for early exit. `refusedBoth` is the subset where the
-   * whole side refused with the same reason. `retried` counts accepted notes
-   * that needed the whole-document retry. `scanRefused` means the scan refused
-   * before any span; `notCompared` means there was no envelope (locked, refused,
-   * unavailable). `compared + scanRefused + notCompared === total`, and
-   * `spanTokens` echoes the budget the comparison was scheduled with.
+   * and the comparison is not equal; `wholeRefused` is its subset where the
+   * whole side refused, so `different - wholeRefused` is a divergence between
+   * two accepted documents. `failedAfterScan` means the chunked side refused
+   * after the scan finished; `refusedBoth` is the subset where the whole side
+   * refused with the same reason. The C2 early-exit gate is
+   * `failedAfterScan - refusedBoth`, not `failedAfterScan` alone. `retried`
+   * counts accepted notes that needed the whole-document retry. `scanRefused`
+   * means the scan refused before any span; `notCompared` means there was no
+   * envelope (locked, refused, unavailable) or the large-row route had no slot.
+   * `compared + scanRefused + notCompared === total`, and `spanTokens` echoes
+   * the budget the comparison was scheduled with.
+   *
+   * Closed and required with no negotiation: the daemon's serializer and the
+   * operator client both reject a missing or unknown field, so a CLI and daemon
+   * from different builds fail the command closed (`invalid_response`) rather
+   * than print an unaccounted number. They are assumed to ship together.
    */
   readonly chunked: Readonly<{
     readonly spanTokens: number;
     readonly compared: number;
     readonly equal: number;
     readonly different: number;
+    /** Subset of `different`: whole refused while the chunked side accepted. */
+    readonly wholeRefused: number;
     readonly failedAfterScan: number;
     readonly refusedBoth: number;
     readonly retried: number;
@@ -3551,6 +3565,7 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
         "compared",
         "equal",
         "different",
+        "wholeRefused",
         "failedAfterScan",
         "refusedBoth",
         "retried",
@@ -3596,6 +3611,7 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
           (chunkedCounts.failedAfterScan as number) !==
           (chunkedCounts.compared as number) ||
         (chunkedCounts.refusedBoth as number) > (chunkedCounts.failedAfterScan as number) ||
+        (chunkedCounts.wholeRefused as number) > (chunkedCounts.different as number) ||
         (chunkedCounts.retried as number) > (chunkedCounts.compared as number)
       )
         throw rpcProtocolError("rpc protocol: edit-census chunked counts are inconsistent");
@@ -3648,6 +3664,7 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
         compared: chunkedCounts.compared as number,
         equal: chunkedCounts.equal as number,
         different: chunkedCounts.different as number,
+        wholeRefused: chunkedCounts.wholeRefused as number,
         failedAfterScan: chunkedCounts.failedAfterScan as number,
         refusedBoth: chunkedCounts.refusedBoth as number,
         retried: chunkedCounts.retried as number,

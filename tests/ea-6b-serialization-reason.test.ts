@@ -41,6 +41,7 @@ const chunkedCounts = (total: number) => ({
   compared: total,
   equal: total,
   different: 0,
+  wholeRefused: 0,
   failedAfterScan: 0,
   refusedBoth: 0,
   retried: 0,

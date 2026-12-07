@@ -342,6 +342,8 @@ export type NotesEditCensusCounts = Readonly<{
     readonly compared: number;
     readonly equal: number;
     readonly different: number;
+    /** Subset of `different`: whole refused while the chunked side accepted. */
+    readonly wholeRefused: number;
     readonly failedAfterScan: number;
     readonly refusedBoth: number;
     readonly retried: number;
@@ -595,7 +597,7 @@ export function formatNotesHelp(): string {
     "  nookctl notes browse [--cursor <opaque-cursor>] [--limit <1..100>]",
     "  nookctl notes search --stdin [--cursor <opaque-cursor>] [--limit <1..100>]",
     `  nookctl notes get --handle <opaque-handle>`,
-    "  nookctl notes edit-census [--handle <opaque-handle>] [--span-tokens <1..1000000>]",
+    "  nookctl notes edit-census [--handle <opaque-handle>] [--span-tokens <1..30000>]",
     `  nookctl notes create ${APPROVE_EDIT_FLAG} [--notebook-id <id>]`,
     `  nookctl notes edit --handle <opaque-handle> ${APPROVE_EDIT_FLAG}`,
     `  nookctl notes undo ${APPROVE_EDIT_FLAG} [--status|--list]`,
@@ -607,7 +609,7 @@ export function formatNotesHelp(): string {
     "  --cursor <opaque-cursor>   pagination cursor from a prior `notes` page",
     "  --limit  <1..100>          bounded page size",
     "  --handle <opaque-handle>   opaque note handle from `notes browse`/`search`",
-    "  --span-tokens <1..1000000> chunked-compare span budget in tokens (default 4096)",
+    "  --span-tokens <1..30000>   chunked-compare span budget in tokens (default 128)",
     `  --notebook-id <id>         optional notebook for \`notes create\``,
     `  ${APPROVE_EDIT_FLAG}        exact approval flag required for create, edit and undo`,
     "  --stdin                    read the bounded search query from stdin",
@@ -636,11 +638,13 @@ export function formatNotesHelp(): string {
     "  - `notes edit-census` prints counts only; a scoped census echoes only its handle",
     "  - chunked counts are content-free: compared = equal + different +",
     "    failed-after-scan. equal: both decodes accepted and agree. different: the",
-    "    chunked side accepted and the whole side refused or decoded differently.",
-    "    failed-after-scan: the chunked side refused after the scan finished (the",
-    "    early-exit gate); refused-both is its matching-reason subset; retried",
-    "    counts accepted notes that needed the whole-document retry; scan-refused",
-    "    means the scan itself refused; not-compared means there was no envelope",
+    "    chunked side accepted and the whole side refused or decoded differently;",
+    "    whole-refused is its whole-side-refused subset. failed-after-scan: the",
+    "    chunked side refused after the scan finished; refused-both is its",
+    "    matching-reason subset, so the early-exit gate is failed-after-scan minus",
+    "    refused-both. retried counts accepted notes that needed the",
+    "    whole-document retry; scan-refused means the scan itself refused;",
+    "    not-compared means there was no envelope or the large-row route had no slot",
     "  - credentials, keys, paths, and revisions are not accepted through argv or env",
     "  - `notes delete` is intentionally absent",
     "",
@@ -751,6 +755,7 @@ export function formatNotesResult(
           `chunked-compared: ${census.chunked.compared}`,
           `chunked-equal: ${census.chunked.equal}`,
           `chunked-different: ${census.chunked.different}`,
+          `chunked-whole-refused: ${census.chunked.wholeRefused}`,
           `chunked-failed-after-scan: ${census.chunked.failedAfterScan}`,
           `chunked-refused-both: ${census.chunked.refusedBoth}`,
           `chunked-retried: ${census.chunked.retried}`,
@@ -1107,7 +1112,7 @@ function parseGet(rest: readonly string[]): ParseNotesCommandResult {
 // Exact shapes:
 //   (nothing)                    corpus census
 //   --handle <opaque-handle>     census of the one note behind the handle
-//   --span-tokens <1..1000000>   optional span budget for the chunked compare
+//   --span-tokens <1..30000>     optional span budget for the chunked compare
 //
 // Read-only and ungated like `get`: `--approve-edit`, `--stdin`, unknown
 // flags, duplicates and extra positionals are all refused.
@@ -1471,6 +1476,7 @@ const EDIT_CENSUS_CHUNKED_KEYS = [
   "compared",
   "equal",
   "different",
+  "wholeRefused",
   "failedAfterScan",
   "refusedBoth",
   "retried",
@@ -1565,6 +1571,7 @@ export function normalizeNotesEditCensusCounts(value: unknown): NotesEditCensusC
         compared: chunked.compared as number,
         equal: chunked.equal as number,
         different: chunked.different as number,
+        wholeRefused: chunked.wholeRefused as number,
         failedAfterScan: chunked.failedAfterScan as number,
         refusedBoth: chunked.refusedBoth as number,
         retried: chunked.retried as number,
@@ -1616,6 +1623,7 @@ export function normalizeNotesEditCensusCounts(value: unknown): NotesEditCensusC
       ch.spanTokens > MAX_EDIT_CENSUS_SPAN_TOKENS ||
       ch.compared + ch.scanRefused + ch.notCompared !== census.total ||
       ch.equal + ch.different + ch.failedAfterScan !== ch.compared ||
+      ch.wholeRefused > ch.different ||
       ch.refusedBoth > ch.failedAfterScan ||
       ch.retried > ch.compared
     )

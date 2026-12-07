@@ -42,6 +42,7 @@ import {
 } from "../src/service/notes-edit-census.js";
 import type * as NoteDocumentMarkdownModule from "../src/core/note-document-markdown.js";
 import type * as NoteDocumentNativeModule from "../src/core/note-document-native.js";
+import { scanNativeSpans } from "../src/core/note-document-native.js";
 import type * as NotesEditCensusModule from "../src/service/notes-edit-census.js";
 import type { ServiceRuntime } from "../src/service/service-runtime.js";
 import { buildNotebookIndex } from "../src/settings/notebook-index.js";
@@ -80,6 +81,16 @@ const SETTINGS: SettingsFile = {
 };
 
 const STRICT = "<p>Synthetic strict body</p>";
+/**
+ * One ordinary block per paragraph. At the census's default 128-token span
+ * budget this body is several spans (each `<p>text</p>` costs three tokens), so
+ * the carried state — opaque ordinals, text budget, block records — actually
+ * crosses a range boundary. The single-paragraph fixtures above are one span.
+ */
+const MULTI_BLOCK = Array.from(
+  { length: 100 },
+  (_, index) => `<p>Synthetic multi-block body ${index}</p>`,
+).join("");
 const PRESERVED = "<hr>";
 const OPAQUE_HEADING = "<h4>Synthetic heading body</h4>";
 const SERIALIZER_FALLBACK = '<p contenteditable="false">Synthetic fallback body</p>';
@@ -89,6 +100,7 @@ const UNCLASSIFIED = '<p><a href="http://[">Synthetic unclassified body</a></p>'
 
 const SEEDS: readonly SeedNote[] = [
   { id: "n-strict", title: "Synthetic strict title", data: STRICT },
+  { id: "n-multi", title: "Synthetic multi-block title", data: MULTI_BLOCK },
   { id: "n-preserved", title: "Synthetic preserved title", data: PRESERVED },
   { id: "n-heading", title: "Synthetic heading title", data: OPAQUE_HEADING },
   { id: "n-fallback", title: "Synthetic fallback title", data: SERIALIZER_FALLBACK },
@@ -237,9 +249,9 @@ describe("EA-2 — the census counts the synthetic corpus", () => {
 
     expect(result.kind).toBe("edit-census");
     expect(result.scope).toBe("corpus");
-    expect(result.total).toBe(6);
+    expect(result.total).toBe(7);
     expect(result.projection).toEqual({
-      strict: 1,
+      strict: 2,
       // EA-4 deleted the opaque-heading fallback: that note is now a strict
       // projection whose heading is a preserved block with readable text.
       strictWithPreservedBlocks: 2,
@@ -261,15 +273,23 @@ describe("EA-2 — the census counts the synthetic corpus", () => {
     expect(result.cap).toBe(MAX_EDIT_CENSUS_NOTES_PER_RUN);
     expect(result.skipped).toBe(0);
     expect(result.truncated).toBe(false);
+    // The multi-block note must actually cross a span boundary at the default
+    // budget; otherwise the comparison measures one span and proves nothing
+    // about the state carried between ranges.
+    expect(
+      scanNativeSpans(MULTI_BLOCK, DEFAULT_EDIT_CENSUS_SPAN_TOKENS).spans.length,
+    ).toBeGreaterThan(1);
     // The chunked comparison runs over the notes the census already visits:
-    // three accept and agree, one (the preserved/attr note) is refused after
-    // the scan by both sides with the same reason, and two are refused by the
-    // scan itself before a span exists.
+    // four accept and agree (the single-paragraph notes and the multi-block
+    // note), one (the preserved/attr note) is refused after the scan by both
+    // sides with the same reason, and two are refused by the scan itself before
+    // a span exists.
     expect(result.chunked).toEqual({
       spanTokens: DEFAULT_EDIT_CENSUS_SPAN_TOKENS,
-      compared: 4,
-      equal: 3,
+      compared: 5,
+      equal: 4,
       different: 0,
+      wholeRefused: 0,
       failedAfterScan: 1,
       refusedBoth: 1,
       retried: 0,
@@ -343,7 +363,7 @@ describe("EA-2 — the census counts the synthetic corpus", () => {
 
     // ...and the census counts exactly the browse listing, so neither adds to
     // the total, a projection or a refusal class. Unfiltered it would read
-    // total 8, locked 1 and hostile 2 (3 with the locked note unlocked).
+    // total 9, locked 1 and hostile 2 (3 with the locked note unlocked).
     const result = await callCensus(handler, {});
     expect([...new Set(snapshotReads)].sort()).toEqual(visible);
     expect(result.total).toBe(visible.length);
@@ -374,6 +394,8 @@ describe("EA-2 — the census counts the synthetic corpus", () => {
     for (const forbidden of [
       "Synthetic strict body",
       "Synthetic strict title",
+      "Synthetic multi-block body",
+      "Synthetic multi-block title",
       "Synthetic heading body",
       "Synthetic fallback body",
       "Synthetic hostile title",
@@ -381,6 +403,7 @@ describe("EA-2 — the census counts the synthetic corpus", () => {
       "Synthetic hidden title",
       "Synthetic denied title",
       "n-strict",
+      "n-multi",
       "n-preserved",
       "n-heading",
       "n-fallback",
@@ -691,6 +714,7 @@ describe("EA-2 — the chunked comparison is counted", () => {
       compared: 3,
       equal: 2,
       different: 0,
+      wholeRefused: 0,
       failedAfterScan: 1,
       refusedBoth: 1,
       retried: 1,
@@ -759,12 +783,65 @@ describe("EA-2 — the chunked comparison is counted", () => {
       compared: 1,
       equal: 0,
       different: 1,
+      wholeRefused: 0,
       failedAfterScan: 0,
       refusedBoth: 0,
       retried: 0,
       scanRefused: 0,
       notCompared: 0,
     });
+  });
+
+  it("separates a whole-side refusal from a divergence inside different", async () => {
+    // Same stub reason: the primitive cannot accept where the whole refused
+    // either, so both parity faults are exercised through the aggregation only.
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [{ id: "n-whole-refused" }],
+      readNoteSnapshot: async (id) => snapshot(id, STRICT),
+      compareChunked: () => ({
+        scanned: true,
+        equal: false,
+        whole: "crlf_line_ending",
+        retried: false,
+      }),
+    });
+
+    const result = await census.corpus();
+    expect(result.chunked.different).toBe(1);
+    expect(result.chunked.wholeRefused).toBe(1);
+  });
+
+  it("does not decode a note the large-row route timed out on", async () => {
+    // The route answered `undefined`: the slot could not be taken. Decoding the
+    // row here to compare it would be the main-thread work the slot exists to
+    // prevent, so the note is unavailable and not compared.
+    let compared = 0;
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [{ id: "n-deferred" }],
+      readNoteSnapshot: async (id) => snapshot(id, STRICT),
+      projectStored: async () => undefined,
+      compareChunked: () => {
+        compared += 1;
+        return { scanned: true, equal: true, retried: false };
+      },
+    });
+
+    const result = await census.corpus();
+    expect(result.projection.unavailable).toBe(1);
+    expect(result.projection.strict).toBe(0);
+    expect(result.chunked).toEqual({
+      spanTokens: DEFAULT_EDIT_CENSUS_SPAN_TOKENS,
+      compared: 0,
+      equal: 0,
+      different: 0,
+      wholeRefused: 0,
+      failedAfterScan: 0,
+      refusedBoth: 0,
+      retried: 0,
+      scanRefused: 0,
+      notCompared: 1,
+    });
+    expect(compared).toBe(0);
   });
 });
 
@@ -920,6 +997,7 @@ describe("EA-2 — the reasons bucket counts only refusal reasons", () => {
         compared: 1,
         equal: 1,
         different: 0,
+        wholeRefused: 0,
         failedAfterScan: 0,
         refusedBoth: 0,
         retried: 0,
@@ -1065,6 +1143,7 @@ describe("EA-2 — the reasons bucket counts only refusal reasons", () => {
         compared: 2,
         equal: 2,
         different: 0,
+        wholeRefused: 0,
         failedAfterScan: 0,
         refusedBoth: 0,
         retried: 0,
@@ -1138,7 +1217,7 @@ describe("EA-2 — the census is RPC-invisible", () => {
       parseRpcFrame(frame({ id: "r", method: "notes.edit-census", params: { spanTokens: 1 } }))
         .params,
     ).toEqual({ spanTokens: 1 });
-    for (const spanTokens of [0, -1, 1.5, Number.NaN, 1_000_001]) {
+    for (const spanTokens of [0, -1, 1.5, Number.NaN, 30_001]) {
       expect(() =>
         parseRpcFrame(frame({ id: "r", method: "notes.edit-census", params: { spanTokens } })),
       ).toThrow();

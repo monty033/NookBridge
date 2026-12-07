@@ -40,6 +40,7 @@ const CHUNKED = {
   compared: 490,
   equal: 480,
   different: 2,
+  wholeRefused: 2,
   failedAfterScan: 8,
   refusedBoth: 6,
   retried: 3,
@@ -117,6 +118,7 @@ const NOTE: RpcNotesEditCensusResult = {
     compared: 1,
     equal: 1,
     different: 0,
+    wholeRefused: 0,
     failedAfterScan: 0,
     refusedBoth: 0,
     retried: 0,
@@ -158,6 +160,7 @@ const EMPTY_CORPUS: RpcNotesEditCensusResult = {
     compared: 0,
     equal: 0,
     different: 0,
+    wholeRefused: 0,
     failedAfterScan: 0,
     refusedBoth: 0,
     retried: 0,
@@ -209,6 +212,7 @@ const CORPUS_OUTPUT = [
   "chunked-compared: 490",
   "chunked-equal: 480",
   "chunked-different: 2",
+  "chunked-whole-refused: 2",
   "chunked-failed-after-scan: 8",
   "chunked-refused-both: 6",
   "chunked-retried: 3",
@@ -250,6 +254,7 @@ const NOTE_OUTPUT = [
   "chunked-compared: 1",
   "chunked-equal: 1",
   "chunked-different: 0",
+  "chunked-whole-refused: 0",
   "chunked-failed-after-scan: 0",
   "chunked-refused-both: 0",
   "chunked-retried: 0",
@@ -312,6 +317,7 @@ const CENSUS_KEYS: readonly string[] = [
   "chunked-compared",
   "chunked-equal",
   "chunked-different",
+  "chunked-whole-refused",
   "chunked-failed-after-scan",
   "chunked-refused-both",
   "chunked-retried",
@@ -433,6 +439,11 @@ describe("parseNotesCommand — `notes edit-census`", () => {
         spanTokens: 77,
       },
     });
+    // The decoder's own token cap is the wire maximum, and it is inclusive.
+    expect(parseNotesCommand(["edit-census", "--span-tokens", "30000"], {})).toEqual({
+      kind: "parsed",
+      command: { kind: "edit-census", subcommand: "edit-census", spanTokens: 30_000 },
+    });
   });
 
   it.each([
@@ -442,7 +453,7 @@ describe("parseNotesCommand — `notes edit-census`", () => {
     ["a sign", "+5"],
     ["a hex literal", "0x10"],
     ["an empty value", ""],
-    ["the protocol maximum plus one", "1000001"],
+    ["the protocol maximum plus one", "30001"],
     ["a non-numeric", "many"],
   ])("refuses %s as a span budget", (_label, value) => {
     expect(parseNotesCommand(["edit-census", "--span-tokens", value], {})).toEqual({
@@ -591,6 +602,11 @@ describe("operator socket edit-census mapping", () => {
     [
       "chunked counts that do not partition the total",
       { ...CORPUS, chunked: { ...CHUNKED, notCompared: 4 } },
+      undefined,
+    ],
+    [
+      "a whole-refused count above different",
+      { ...CORPUS, chunked: { ...CHUNKED, wholeRefused: 3 } },
       undefined,
     ],
     ["a zero span budget", { ...CORPUS, chunked: { ...CHUNKED, spanTokens: 0 } }, undefined],
