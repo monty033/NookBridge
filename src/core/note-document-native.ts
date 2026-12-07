@@ -2306,6 +2306,128 @@ function spanTopLevel(content: HtmlNode[], spanNodes: number | undefined): HtmlN
   return spans;
 }
 
+/** What a decode knows before it reads any body. */
+interface DecodeInput {
+  readonly key: string;
+  readonly data: string;
+  readonly original: NotesnookStoredContent;
+}
+
+/**
+ * The envelope prologue every decode runs before it reads a body: the binding
+ * key, the snapshot walk, and the stored content an unedited echo hands back.
+ *
+ * Shared with the chunked entry point so that the two cannot classify an
+ * envelope, or a binding, differently from one another.
+ */
+function decodeInput(envelope: unknown, binding: NativeNoteBinding): DecodeInput {
+  const key = bindingKey(binding, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES);
+  const r = record(snapshot(envelope, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES), ["type", "data"]);
+  if ((r.type !== "html" && r.type !== "tiptap") || typeof r.data !== "string")
+    defer("envelope_shape");
+  // A string body under an unknown type is still scanned as markup, so its
+  // class is certified like any other; with no string body there is none.
+  const data = typeof r.data === "string" ? r.data : "";
+  const original = bounded(
+    { type: r.type as NotesnookStoredContent["type"], data },
+    MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
+  );
+  return { key, data, original };
+}
+
+/** One fold's document and the carried state a context keeps. */
+interface Folded {
+  readonly document: NoteDocumentV1;
+  readonly payloads: Map<string, string>;
+  readonly blocks: readonly BlockRecord[];
+}
+
+/**
+ * Fold consecutive spans of whole top-level nodes through the installed decode
+ * session.
+ *
+ * This is the only decode path for blocks. The carried state — the text budget,
+ * the minted payloads (whose `Map.size` is the opaque ordinal) and the per-block
+ * records — is reset once here and accumulated across spans, so a span boundary
+ * is a scheduling decision and nothing else. The caller supplies the spans; how
+ * they were produced is not this function's concern, which is what lets the
+ * whole parse and the range parse share it.
+ */
+function foldSpans(key: string, spans: readonly HtmlNode[][], mintText: boolean): Folded {
+  const active = session!;
+  active.textBudget.remaining = MAX_NOTE_DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES;
+  active.payloads.clear();
+  active.blocks.length = 0;
+  const blocks: NoteBlock[] = [];
+  for (const span of spans) {
+    // Pushed one at a time, not spread: `push(...blocks)` throws RangeError
+    // past ~120k arguments, and #337 raises the node caps past that.
+    for (const block of decodeBlocks(
+      span,
+      active.payloads,
+      key,
+      true,
+      active.blocks,
+      active.textBudget,
+      mintText,
+    )) {
+      blocks.push(block);
+    }
+  }
+  const document: NoteDocumentV1 = { version: 1, blocks };
+  return { document, payloads: active.payloads, blocks: active.blocks };
+}
+
+/**
+ * Fold, validate, retry once without readable text on a bound failure, and
+ * record the context the serializer reads.
+ *
+ * Readable `text` is minted first, on the assumption that the note fits. A
+ * container whose own byte cap is now reached by its children's text would make
+ * `validated` reject a document the decoder itself produced, so the decode is
+ * retried once with the text left out. The retry depends only on the input (the
+ * held spans are re-folded, never re-read), so the read decode and the write
+ * decode still agree. `retried` reports that the accepted document came from
+ * the second fold.
+ */
+function finishDecode(
+  key: string,
+  spans: readonly HtmlNode[][],
+  container: string | undefined,
+  original: NotesnookStoredContent,
+): {
+  readonly document: NoteDocumentV1;
+  readonly context: NativeNoteContext;
+  readonly retried: boolean;
+} {
+  let built = foldSpans(key, spans, true);
+  let retried = false;
+  try {
+    validated(built.document);
+  } catch (error) {
+    // Only a bound failure can be caused by the text itself: a container's
+    // byte cap counts its children, and readable text makes children big.
+    const boundExceeded =
+      error instanceof NoteDocumentNativeError && error.reason === "document_bounds_exceeded";
+    if (!boundExceeded) throw error;
+    built = foldSpans(key, spans, false);
+    validated(built.document);
+    retried = true;
+  }
+  const { document, payloads, blocks } = built;
+  const context: NativeNoteContext = Object.freeze({ version: 1 });
+  contexts.set(context, {
+    binding: key,
+    original,
+    container,
+    baseline: fingerprint(document),
+    refs: references(document),
+    payloads,
+    blocks,
+  });
+  return { document, context, retried };
+}
+
 export function decodeNoteDocumentNative(
   envelope: unknown,
   binding: NativeNoteBinding,
@@ -2313,26 +2435,15 @@ export function decodeNoteDocumentNative(
    * How many top-level nodes (including whitespace text nodes) go into one fold
    * step. Omitted, `undefined` or a value that is not a positive safe integer
    * means the whole document is a single span, which is what every production
-   * caller gets today; this exists so tests can prove the fold, and C3 will take
+   * caller gets today; this exists so tests can prove the fold, and C4 takes
    * explicit boundaries instead. A scheduling size is never a refusal: every
    * valid value decodes the same document.
    */
   spanNodes?: number,
 ): { readonly document: NoteDocumentV1; readonly context: NativeNoteContext } {
   return scanned(() => {
-    const key = bindingKey(binding, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES);
-    const r = record(snapshot(envelope, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES), ["type", "data"]);
-    if ((r.type !== "html" && r.type !== "tiptap") || typeof r.data !== "string")
-      defer("envelope_shape");
-    // A string body under an unknown type is still scanned as markup, so its
-    // class is certified like any other; with no string body there is none.
-    const data = typeof r.data === "string" ? r.data : "";
-    const original = bounded(
-      { type: r.type as NotesnookStoredContent["type"], data },
-      MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
-    );
-    const nodes = parseHtml(data);
-    const roots = elements(nodes);
+    const { key, data, original } = decodeInput(envelope, binding);
+    const roots = elements(parseHtml(data));
     if (!roots.length && data.trim()) defer("document_without_blocks");
     let content: HtmlNode[] = roots;
     let container: string | undefined;
@@ -2348,75 +2459,16 @@ export function decodeNoteDocumentNative(
       content = roots[0]!.children;
       container = roots[0]!.open;
     }
-    // Readable `text` is minted first, on the assumption that the note fits.
-    // A container whose own byte cap is now reached by its children's text
-    // would make `validated` reject a document the decoder itself produced, so
-    // the decode is retried once with the text left out. The retry depends only
-    // on the input, so the read decode and the write decode still agree.
-    //
-    // The fold is the only decode path. With no span size the body is one span,
-    // which is what every production caller gets today; the parameter is a test
-    // seam for the fold, not the shape the scanner will produce (that is a run of
-    // whole blocks whose counted nodes fit a budget). The carried state — the
-    // text budget, the minted payloads and the per-block records — is accumulated
-    // across spans, so folding cannot disagree with a single pass.
-    //
-    // Not all of C2 is here. Section 6 of the design also lists a per-block
-    // mintText retry (the one below re-runs every span, which a span-per-job
-    // reader cannot do), the codec profile as a parameter, and a census
-    // comparison of the whole projection against the folded one. C3/C4 need the
-    // first before they can use the fold.
-    const active = session!;
-    const fold = (mintText: boolean, spans: readonly HtmlNode[][]) => {
-      active.textBudget.remaining = MAX_NOTE_DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES;
-      active.payloads.clear();
-      active.blocks.length = 0;
-      const blocks: NoteBlock[] = [];
-      for (const span of spans) {
-        // Pushed one at a time, not spread: `push(...blocks)` throws RangeError
-        // past ~120k arguments, and #337 raises the node caps past that.
-        for (const block of decodeBlocks(
-          span,
-          active.payloads,
-          key,
-          true,
-          active.blocks,
-          active.textBudget,
-          mintText,
-        )) {
-          blocks.push(block);
-        }
-      }
-      const document: NoteDocumentV1 = { version: 1, blocks };
-      return { document, payloads: active.payloads, blocks: active.blocks };
-    };
-    const spans = spanTopLevel(content, spanNodes);
-    let built = fold(true, spans);
-    try {
-      validated(built.document);
-    } catch (error) {
-      // Only a bound failure can be caused by the text itself: a container's
-      // byte cap counts its children, and readable text makes children big.
-      const boundExceeded =
-        error instanceof NoteDocumentNativeError && error.reason === "document_bounds_exceeded";
-      if (!boundExceeded) throw error;
-      built = fold(false, spans);
-      validated(built.document);
-    }
-    const { document, payloads, blocks } = built;
-    const context: NativeNoteContext = Object.freeze({ version: 1 });
-    contexts.set(context, {
-      binding: key,
-      original,
+    const { document, context } = finishDecode(
+      key,
+      spanTopLevel(content, spanNodes),
       container,
-      baseline: fingerprint(document),
-      refs: references(document),
-      payloads,
-      blocks,
-    });
+      original,
+    );
     return Object.freeze({ document, context });
   });
 }
+
 function renderInline(inlines: readonly NoteInline[]): string {
   return canonicalRuns(inlines)
     .map((run) => {
