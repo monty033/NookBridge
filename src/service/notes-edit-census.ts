@@ -23,6 +23,53 @@
  * note is decoded synchronously, so the cap is what keeps a large corpus from
  * stalling live requests on the same loop.
  *
+ * Chunked comparison (`chunked`, counts only, never content):
+ *
+ *   - `compared` — the scan finished, so the primitive produced a comparison.
+ *     `equal`, `different` and `failedAfterScan` partition it.
+ *   - `equal` — the primitive says both decodes accepted the body and their
+ *     canonical documents are identical.
+ *   - `different` — the chunked side accepted and the comparison is not equal.
+ *     `wholeRefused` is the subset where the whole side refused a body the
+ *     chunked side accepted; the remainder (`different - wholeRefused`) is a
+ *     divergence between two accepted documents. Both are parity faults.
+ *   - `failedAfterScan` — the chunked side refused AFTER the scan finished.
+ *     `refusedBoth` is the subset where the whole side refused with the same
+ *     reason. The C2 early-exit gate (design §2/§6) is
+ *     `failedAfterScan - refusedBoth`: every remaining note passed the scan and
+ *     then refused for a reason the whole decode did not share, which a
+ *     size-based early exit could have answered as `oversize` instead.
+ *   - `retried` — the chunked side accepted only after the whole-document
+ *     `mintText` retry. An upper bound on what a per-block retry could change.
+ *   - `scanRefused` — the scan itself refused before producing a span, so no
+ *     comparison exists (the task's "skipped" note). Never counted as compared.
+ *   - `notCompared` — the note was classified but had no decodable envelope to
+ *     compare: locked, refused at the snapshot, unreadable, or the
+ *     classification was deferred to the large-row route and the route had no
+ *     slot. `compared`, `scanRefused` and `notCompared` partition `total`.
+ *   - `spanTokens` — the span budget the chunked side was scheduled with.
+ *
+ * Cost: three decodes per compared note. The census classifies the note first
+ * (inline, or in the worker above the row threshold), then
+ * `compareChunkedProjection` decodes the same envelope whole and again chunked
+ * (scan, one parse per range, fold, and a second fold when the retry fires).
+ * That is four canonical-document fingerprints: each decode fingerprints its
+ * document for the context baseline, and the comparison fingerprints both
+ * accepted documents again. This all runs on the main thread except the
+ * classification decode that a worker took; the owner accepted an
+ * operator-triggered census at a quiet time for exactly that cost. Follow-up:
+ * a `compareChunkedProjectionWith(document, ...)` variant that accepted the
+ * already-decoded document would remove one of the three decodes; not built
+ * here.
+ *
+ * Deploy-together: the `chunked` section is required by both the daemon's
+ * serializer and the operator client's normalizer, and neither tolerates an
+ * unknown key. A CLI and a daemon from different builds therefore fail the
+ * command closed as `invalid_response` (exit 3) instead of printing a number
+ * they cannot account for. This is acceptable because `nookctl` and the daemon
+ * ship from one package; if a CLI may outlive its daemon, the census needs a
+ * tolerated-absent section or a version gate, not a guess.
+ *
  * Unknown is not empty, and undecided is not hidden: when the visibility
  * listing cannot be established, or a scoped call cannot decide the named note
  * (no hierarchy snapshot, or the note's metadata cannot be read), the census
@@ -38,14 +85,20 @@
 
 import { Buffer } from "node:buffer";
 
-import { nativeFailureClass, type NativeFailureClass } from "../core/note-document-native.js";
+import {
+  compareChunkedProjection,
+  nativeFailureClass,
+  type ChunkedProjectionComparison,
+  type NativeFailureClass,
+  type NativeNoteBinding,
+} from "../core/note-document-native.js";
 import {
   NOTE_DOCUMENT_SERIALIZATION_STAGES,
   type NoteDocumentSerializationStage,
 } from "../core/note-document.js";
 import type { RpcNotesEditCensusResult } from "./rpc-protocol.js";
 import {
-  classifyNoteContentProjection,
+  classifyPreparedNoteProjection,
   finishNoteProjection,
   prepareNoteProjection,
   type NoteProjectionClassification,
@@ -61,6 +114,22 @@ const bufferByteLength = Buffer.byteLength;
 
 /** Visible notes decoded by one corpus call; the rest are counted as skipped. */
 export const MAX_EDIT_CENSUS_NOTES_PER_RUN = 500;
+
+/**
+ * The span budget the chunked comparison uses when the caller does not name one.
+ *
+ * The design names no span size: `N` is a node budget for scheduling, not a
+ * token span, and the primitive's own default is one span for the whole body,
+ * which would measure no boundary at all. A top-level block costs 3-10 tokens,
+ * so 128 tokens splits an ordinary body every ~13-40 blocks: the design's
+ * 240-block span probe gives about 14 spans, while a single-paragraph note stays
+ * one span. That is enough to carry opaque ordinals, the text budget and block
+ * records across a real boundary without paying a container rebuild at every
+ * block as a budget of 1 would. It is a scheduling quantity, never a refusal:
+ * any positive whole number of tokens is accepted, and the operator can
+ * override it.
+ */
+export const DEFAULT_EDIT_CENSUS_SPAN_TOKENS = 128;
 
 /** The decode-refusal classes; the edit-refusal class is counted apart from them. */
 type DecodeRefusalClass = Exclude<NativeFailureClass, "edit_refusal">;
@@ -89,6 +158,17 @@ export interface NotesEditCensusSource {
    */
   readonly isNoteVisible?: (id: string) => Promise<boolean | undefined>;
   readonly readNoteSnapshot: (id: string) => Promise<unknown | undefined>;
+  /**
+   * The chunked-vs-whole comparison. Defaults to `compareChunkedProjection`;
+   * a test may substitute one to pin the aggregation of an outcome the real
+   * primitive cannot honestly produce (a divergence between two accepted
+   * documents). Never supplied by the daemon.
+   */
+  readonly compareChunked?: (
+    envelope: unknown,
+    binding: NativeNoteBinding,
+    options: { readonly spanTokens: number },
+  ) => ChunkedProjectionComparison;
 }
 
 /** Visibility is unknown, so nothing was measured. Maps to `service_unavailable`. */
@@ -103,10 +183,14 @@ export class NotesEditCensusUnavailableError extends Error {
 const CENSUS_REQUEST_ID = "notes.edit-census";
 
 export interface NotesEditCensus {
-  /** Whole corpus, one count per note. */
-  readonly corpus: () => Promise<RpcNotesEditCensusResult>;
+  /** Whole corpus, one count per note, optionally at a named span budget. */
+  readonly corpus: (spanTokens?: number) => Promise<RpcNotesEditCensusResult>;
   /** One note, addressed by an already-resolved id; echoes only `handle`. */
-  readonly note: (noteId: string, handle: string) => Promise<RpcNotesEditCensusResult | undefined>;
+  readonly note: (
+    noteId: string,
+    handle: string,
+    spanTokens?: number,
+  ) => Promise<RpcNotesEditCensusResult | undefined>;
 }
 
 type OutcomeCounts = Record<NoteProjectionOutcome, number>;
@@ -128,9 +212,23 @@ interface Accumulator {
   readonly projection: OutcomeCounts;
   preservedBlocks: number;
   preservedTaskLists: number;
+  /** Counts only; see the module header for each field's definition. */
+  readonly chunked: {
+    spanTokens: number;
+    compared: number;
+    equal: number;
+    different: number;
+    /** Subset of `different`: the whole side refused, the chunked side accepted. */
+    wholeRefused: number;
+    failedAfterScan: number;
+    refusedBoth: number;
+    retried: number;
+    scanRefused: number;
+    notCompared: number;
+  };
 }
 
-function emptyAccumulator(): Accumulator {
+function emptyAccumulator(spanTokens: number): Accumulator {
   return {
     total: 0,
     reasons: { hostile: 0, uninterpretable: 0, limit: 0, unclassified: 0 },
@@ -151,6 +249,18 @@ function emptyAccumulator(): Accumulator {
     },
     preservedBlocks: 0,
     preservedTaskLists: 0,
+    chunked: {
+      spanTokens,
+      compared: 0,
+      equal: 0,
+      different: 0,
+      wholeRefused: 0,
+      failedAfterScan: 0,
+      refusedBoth: 0,
+      retried: 0,
+      scanRefused: 0,
+      notCompared: 0,
+    },
   };
 }
 
@@ -199,18 +309,33 @@ function record(acc: Accumulator, classification: NoteProjectionClassification):
   else acc.reasons[failureClass] += 1;
 }
 
+/** What one counted note produced: its bucket, and its comparison when it has an envelope. */
+interface NoteMeasurement {
+  readonly classification: NoteProjectionClassification;
+  /**
+   * Absent when there was no decodable envelope to compare: locked, refused at
+   * the snapshot, unreadable, or the classification was deferred to the
+   * large-row route and the route had no slot. Counted as `notCompared`.
+   */
+  readonly comparison?: ChunkedProjectionComparison;
+}
+
 async function classify(
   noteId: string,
   metadata: Record<string, unknown> | undefined,
   snapshot: unknown,
   requestId: string,
   projectStored: NotesEditCensusSource["projectStored"],
-): Promise<NoteProjectionClassification> {
+  compareChunked: NonNullable<NotesEditCensusSource["compareChunked"]>,
+  spanTokens: number,
+): Promise<NoteMeasurement> {
   const snapshotRecord = ownRecord(snapshot);
   if (snapshotRecord === undefined) {
     // The note was listed but its consistent pair could not be read. Mirror the
     // read path's "unavailable" category, with no refusal reason.
-    return { outcome: "unavailable", preservedBlocks: 0, preservedTaskLists: 0 };
+    return {
+      classification: { outcome: "unavailable", preservedBlocks: 0, preservedTaskLists: 0 },
+    };
   }
   const snapshotMetadata = ownRecord(ownField(snapshotRecord, "metadata")) ?? metadata ?? {};
   const input = {
@@ -220,19 +345,70 @@ async function classify(
     note: snapshotMetadata,
     requestId,
   };
-  if (projectStored === undefined) return classifyNoteContentProjection(input);
-  // Steps 1–2 are policy and stay here; only the decode and Markdown travel.
+  // Prepared once: the census needs the same envelope and binding the read path
+  // would use, and a second read of `locked`/`revision` could disagree.
   const prepared = prepareNoteProjection(input);
-  if (prepared.kind !== "project") return classifyNoteContentProjection(input);
+  // Policy (locked, snapshot refusal) answers before any decode.
+  if (prepared.kind !== "project") {
+    return { classification: classifyPreparedNoteProjection(input, prepared) };
+  }
+  if (projectStored === undefined) {
+    // No route: the census classifies and compares on this thread, as before.
+    const classification = classifyPreparedNoteProjection(input, prepared);
+    return {
+      classification,
+      comparison: compareChunked(prepared.input.envelope, prepared.input.binding, { spanTokens }),
+    };
+  }
   const projection = await projectStored(prepared.input);
   // The route answered nothing only when the slot could not be taken in time.
   // Decoding the row here instead would do exactly the main-thread work the slot
   // exists to prevent, so the note is reported the way any other note this census
-  // could not classify is: unavailable, with no reason invented for it.
+  // could not classify is: unavailable, with no reason invented for it. The
+  // comparison is skipped for the same reason: it would decode the row twice
+  // in-process right at the moment the slot is saturated.
   if (projection === undefined) {
-    return { outcome: "unavailable", preservedBlocks: 0, preservedTaskLists: 0 };
+    return {
+      classification: { outcome: "unavailable", preservedBlocks: 0, preservedTaskLists: 0 },
+    };
   }
-  return finishNoteProjection(input, projection);
+  return {
+    classification: finishNoteProjection(input, projection),
+    comparison: compareChunked(prepared.input.envelope, prepared.input.binding, { spanTokens }),
+  };
+}
+
+/**
+ * Fold one comparison into the counts. The buckets are disjoint:
+ *   - an unfinished scan is `scanRefused` and is never `compared`;
+ *   - a chunked refusal after the scan is `failedAfterScan` (the early-exit
+ *     signal) and not `different`, so the two C2 gates stay independent;
+ *   - `refusedBoth` is a sub-count of `failedAfterScan` where both sides gave
+ *     the same reason, which is an agreement rather than a disagreement;
+ *   - `retried` is a sub-count of the accepted notes, equal or not;
+ *   - `wholeRefused` is a sub-count of `different`: the whole decode refused a
+ *     body the chunked side accepted. The rest of `different` is a divergence
+ *     between two accepted documents. Both are parity faults.
+ */
+function recordComparison(acc: Accumulator, comparison: ChunkedProjectionComparison): void {
+  if (!comparison.scanned) {
+    acc.chunked.scanRefused += 1;
+    return;
+  }
+  acc.chunked.compared += 1;
+  if (comparison.chunked !== undefined) {
+    acc.chunked.failedAfterScan += 1;
+    if (comparison.whole !== undefined && comparison.whole === comparison.chunked)
+      acc.chunked.refusedBoth += 1;
+    return;
+  }
+  if (comparison.retried) acc.chunked.retried += 1;
+  if (comparison.equal) {
+    acc.chunked.equal += 1;
+    return;
+  }
+  acc.chunked.different += 1;
+  if (comparison.whole !== undefined) acc.chunked.wholeRefused += 1;
 }
 
 function result(
@@ -262,6 +438,18 @@ function result(
     projection,
     preservedBlocks: acc.preservedBlocks,
     preservedTaskLists: acc.preservedTaskLists,
+    chunked: Object.freeze({
+      spanTokens: acc.chunked.spanTokens,
+      compared: acc.chunked.compared,
+      equal: acc.chunked.equal,
+      different: acc.chunked.different,
+      wholeRefused: acc.chunked.wholeRefused,
+      failedAfterScan: acc.chunked.failedAfterScan,
+      refusedBoth: acc.chunked.refusedBoth,
+      retried: acc.chunked.retried,
+      scanRefused: acc.chunked.scanRefused,
+      notCompared: acc.chunked.notCompared,
+    }),
     cap: MAX_EDIT_CENSUS_NOTES_PER_RUN,
     skipped,
     truncated: skipped > 0,
@@ -273,6 +461,19 @@ export function createNotesEditCensus(source: NotesEditCensusSource): NotesEditC
   const projectStored = source.projectStored;
   const listVisibleNotes = source.listVisibleNotes;
   const isNoteVisible = source.isNoteVisible;
+  const compareChunked = source.compareChunked ?? compareChunkedProjection;
+
+  /**
+   * The span budget for one run. `undefined` takes the documented default; a
+   * value that is not a positive whole number is the caller's mistake, not the
+   * body's, so it raises before any note is read.
+   */
+  const spanBudget = (spanTokens: number | undefined): number => {
+    if (spanTokens === undefined) return DEFAULT_EDIT_CENSUS_SPAN_TOKENS;
+    if (!Number.isSafeInteger(spanTokens) || spanTokens <= 0)
+      throw new RangeError("a census span budget must be a positive whole number of tokens");
+    return spanTokens;
+  };
 
   /**
    * The visible notes, as `[id, listed record]`; malformed entries are skipped.
@@ -293,18 +494,35 @@ export function createNotesEditCensus(source: NotesEditCensusSource): NotesEditC
   };
 
   return Object.freeze({
-    corpus: async (): Promise<RpcNotesEditCensusResult> => {
-      const acc = emptyAccumulator();
+    corpus: async (requestedSpanTokens?: number): Promise<RpcNotesEditCensusResult> => {
+      const spanTokens = spanBudget(requestedSpanTokens);
+      const acc = emptyAccumulator(spanTokens);
       const visible = await visibleNotes();
       const counted = visible.slice(0, MAX_EDIT_CENSUS_NOTES_PER_RUN);
       for (const [noteId, metadata] of counted) {
         const snapshot = await readSnapshot(noteId);
-        record(acc, await classify(noteId, metadata, snapshot, CENSUS_REQUEST_ID, projectStored));
+        const measured = await classify(
+          noteId,
+          metadata,
+          snapshot,
+          CENSUS_REQUEST_ID,
+          projectStored,
+          compareChunked,
+          spanTokens,
+        );
+        record(acc, measured.classification);
+        if (measured.comparison === undefined) acc.chunked.notCompared += 1;
+        else recordComparison(acc, measured.comparison);
       }
       return result(acc, undefined, visible.length - counted.length);
     },
-    note: async (noteId: string, handle: string): Promise<RpcNotesEditCensusResult | undefined> => {
+    note: async (
+      noteId: string,
+      handle: string,
+      requestedSpanTokens?: number,
+    ): Promise<RpcNotesEditCensusResult | undefined> => {
       if (bufferByteLength(handle, "utf8") === 0) return undefined;
+      const spanTokens = spanBudget(requestedSpanTokens);
       // A handle outlives the minting call; a note hidden since then is
       // indistinguishable from an unknown handle, and its snapshot is not read.
       if (isNoteVisible === undefined) {
@@ -321,11 +539,19 @@ export function createNotesEditCensus(source: NotesEditCensusSource): NotesEditC
       const metadata =
         snapshotRecord === undefined ? undefined : ownRecord(ownField(snapshotRecord, "metadata"));
       if (snapshotRecord === undefined && metadata === undefined) return undefined;
-      const acc = emptyAccumulator();
-      record(
-        acc,
-        await classify(noteId, metadata ?? undefined, snapshot, CENSUS_REQUEST_ID, projectStored),
+      const acc = emptyAccumulator(spanTokens);
+      const measured = await classify(
+        noteId,
+        metadata ?? undefined,
+        snapshot,
+        CENSUS_REQUEST_ID,
+        projectStored,
+        compareChunked,
+        spanTokens,
       );
+      record(acc, measured.classification);
+      if (measured.comparison === undefined) acc.chunked.notCompared += 1;
+      else recordComparison(acc, measured.comparison);
       return result(acc, handle, 0);
     },
   });

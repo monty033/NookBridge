@@ -67,7 +67,7 @@ export interface OperatorDiscoveryRuntime {
   readonly operationList?: (peer: OperatorPeer) => Promise<RpcNotesOperationListResult>;
   /** Read-only, counts-only corpus or single-note measurement. */
   readonly editCensus?: (
-    params: Readonly<{ id?: string }>,
+    params: Readonly<{ id?: string; spanTokens?: number }>,
     peer: OperatorPeer,
   ) => Promise<RpcNotesEditCensusResult>;
   readonly approveUpload?: (

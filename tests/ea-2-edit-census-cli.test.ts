@@ -34,6 +34,20 @@ const HANDLE = `h_${"Cn5u".repeat(6)}`;
 const OTHER_HANDLE = `h_${"Zz9y".repeat(6)}`;
 const TITLE_SENTINEL = "TITLE_SENTINEL_do_not_print";
 
+/** The chunked comparison section of the wire census: counts and a budget. */
+const CHUNKED = {
+  spanTokens: 4_096,
+  compared: 490,
+  equal: 480,
+  different: 2,
+  wholeRefused: 2,
+  failedAfterScan: 8,
+  refusedBoth: 6,
+  retried: 3,
+  scanRefused: 5,
+  notCompared: 5,
+} as const;
+
 /** A truncated corpus census with distinct, invariant-satisfying counts. */
 const CORPUS: RpcNotesEditCensusResult = {
   kind: "edit-census",
@@ -66,6 +80,7 @@ const CORPUS: RpcNotesEditCensusResult = {
   },
   preservedBlocks: 11,
   preservedTaskLists: 4,
+  chunked: CHUNKED,
   cap: MAX_EDIT_CENSUS_NOTES_PER_RUN,
   skipped: 37,
   truncated: true,
@@ -98,6 +113,18 @@ const NOTE: RpcNotesEditCensusResult = {
   },
   preservedBlocks: 2,
   preservedTaskLists: 1,
+  chunked: {
+    spanTokens: 4_096,
+    compared: 1,
+    equal: 1,
+    different: 0,
+    wholeRefused: 0,
+    failedAfterScan: 0,
+    refusedBoth: 0,
+    retried: 0,
+    scanRefused: 0,
+    notCompared: 0,
+  },
   cap: MAX_EDIT_CENSUS_NOTES_PER_RUN,
   skipped: 0,
   truncated: false,
@@ -128,12 +155,26 @@ const EMPTY_CORPUS: RpcNotesEditCensusResult = {
   },
   preservedBlocks: 0,
   preservedTaskLists: 0,
+  chunked: {
+    spanTokens: 4_096,
+    compared: 0,
+    equal: 0,
+    different: 0,
+    wholeRefused: 0,
+    failedAfterScan: 0,
+    refusedBoth: 0,
+    retried: 0,
+    scanRefused: 0,
+    notCompared: 0,
+  },
   skipped: 0,
   truncated: false,
 };
 
 const { skipped: _skipped, ...CORPUS_WITHOUT_SKIPPED } = CORPUS;
 void _skipped;
+const { chunked: _chunked, ...CORPUS_WITHOUT_CHUNKED } = CORPUS;
+void _chunked;
 
 const CORPUS_OUTPUT = [
   "nookctl notes: edit-census",
@@ -167,6 +208,16 @@ const CORPUS_OUTPUT = [
   "cap: 500",
   "skipped: 37",
   "truncated: yes",
+  "chunked-span-tokens: 4096",
+  "chunked-compared: 490",
+  "chunked-equal: 480",
+  "chunked-different: 2",
+  "chunked-whole-refused: 2",
+  "chunked-failed-after-scan: 8",
+  "chunked-refused-both: 6",
+  "chunked-retried: 3",
+  "chunked-scan-refused: 5",
+  "chunked-not-compared: 5",
   "",
 ].join("\n");
 
@@ -199,6 +250,16 @@ const NOTE_OUTPUT = [
   "cap: 500",
   "skipped: 0",
   "truncated: no",
+  "chunked-span-tokens: 4096",
+  "chunked-compared: 1",
+  "chunked-equal: 1",
+  "chunked-different: 0",
+  "chunked-whole-refused: 0",
+  "chunked-failed-after-scan: 0",
+  "chunked-refused-both: 0",
+  "chunked-retried: 0",
+  "chunked-scan-refused: 0",
+  "chunked-not-compared: 0",
   "",
 ].join("\n");
 
@@ -252,6 +313,16 @@ const CENSUS_KEYS: readonly string[] = [
   "class-uninterpretable",
   "class-limit",
   "class-unclassified",
+  "chunked-span-tokens",
+  "chunked-compared",
+  "chunked-equal",
+  "chunked-different",
+  "chunked-whole-refused",
+  "chunked-failed-after-scan",
+  "chunked-refused-both",
+  "chunked-retried",
+  "chunked-scan-refused",
+  "chunked-not-compared",
 ];
 
 /** Every line is the banner, the scope, the given handle, or an enumerated count. */
@@ -352,6 +423,56 @@ describe("parseNotesCommand — `notes edit-census`", () => {
     });
   });
 
+  it("parses an explicit span budget, with or without a handle", () => {
+    expect(parseNotesCommand(["edit-census", "--span-tokens", "77"], {})).toEqual({
+      kind: "parsed",
+      command: { kind: "edit-census", subcommand: "edit-census", spanTokens: 77 },
+    });
+    expect(
+      parseNotesCommand(["edit-census", "--span-tokens", "77", "--handle", HANDLE], {}),
+    ).toEqual({
+      kind: "parsed",
+      command: {
+        kind: "edit-census",
+        subcommand: "edit-census",
+        handle: HANDLE,
+        spanTokens: 77,
+      },
+    });
+    // The decoder's own token cap is the wire maximum, and it is inclusive.
+    expect(parseNotesCommand(["edit-census", "--span-tokens", "30000"], {})).toEqual({
+      kind: "parsed",
+      command: { kind: "edit-census", subcommand: "edit-census", spanTokens: 30_000 },
+    });
+  });
+
+  it.each([
+    ["zero", "0"],
+    ["a negative", "-1"],
+    ["a fraction", "1.5"],
+    ["a sign", "+5"],
+    ["a hex literal", "0x10"],
+    ["an empty value", ""],
+    ["the protocol maximum plus one", "30001"],
+    ["a non-numeric", "many"],
+  ])("refuses %s as a span budget", (_label, value) => {
+    expect(parseNotesCommand(["edit-census", "--span-tokens", value], {})).toEqual({
+      kind: "error",
+      exitCode: 2,
+      message: "nookctl notes: invalid command input",
+    });
+  });
+
+  it("refuses a duplicate span budget", () => {
+    expect(
+      parseNotesCommand(["edit-census", "--span-tokens", "10", "--span-tokens", "11"], {}),
+    ).toEqual({
+      kind: "error",
+      exitCode: 2,
+      message: "nookctl notes: invalid command input",
+    });
+  });
+
   it.each([
     ["--stdin", ["--stdin"]],
     ["--stdin with a handle", ["--handle", HANDLE, "--stdin"]],
@@ -401,6 +522,25 @@ describe("operator socket edit-census mapping", () => {
     const result = await runtime.editCensus!({ handle: HANDLE });
     expect(calls).toEqual([{ method: "notes.edit-census", params: { id: HANDLE } }]);
     expect(formatNotesResult(result, "edit-census")).toBe(NOTE_OUTPUT);
+  });
+
+  it("passes an explicit span budget through and prints the echoed one", async () => {
+    const { calls, runtime } = socket(ok(NOTE));
+    const result = await runtime.editCensus!({ handle: HANDLE, spanTokens: 4_096 });
+    expect(calls).toEqual([
+      { method: "notes.edit-census", params: { id: HANDLE, spanTokens: 4_096 } },
+    ]);
+    expect(formatNotesResult(result, "edit-census")).toContain("chunked-span-tokens: 4096\n");
+  });
+
+  it("rejects a result that ignored the requested span budget", async () => {
+    const { runtime } = socket(ok(NOTE));
+    const result = await runNotesCommand({
+      argv: ["edit-census", "--handle", HANDLE, "--span-tokens", "77"],
+      env: {},
+      createRuntime: () => runtime as NotesCommandRuntime,
+    });
+    expect(result).toMatchObject({ kind: "error", exitCode: 3, reason: "invalid_response" });
   });
 
   it("prints a genuinely empty corpus as zeros", async () => {
@@ -459,6 +599,18 @@ describe("operator socket edit-census mapping", () => {
     ["a projection that does not partition total", { ...CORPUS, total: 499 }, undefined],
     ["skipped without truncated", { ...CORPUS, truncated: false }, undefined],
     ["more task lists than blocks", { ...CORPUS, preservedTaskLists: 12 }, undefined],
+    [
+      "chunked counts that do not partition the total",
+      { ...CORPUS, chunked: { ...CHUNKED, notCompared: 4 } },
+      undefined,
+    ],
+    [
+      "a whole-refused count above different",
+      { ...CORPUS, chunked: { ...CHUNKED, wholeRefused: 3 } },
+      undefined,
+    ],
+    ["a zero span budget", { ...CORPUS, chunked: { ...CHUNKED, spanTokens: 0 } }, undefined],
+    ["a missing chunked section", CORPUS_WITHOUT_CHUNKED, undefined],
     ["a zero cap", { ...EMPTY_CORPUS, cap: 0 }, undefined],
     ["a note scope for a corpus request", NOTE, undefined],
     ["a corpus scope for a scoped request", CORPUS, HANDLE],

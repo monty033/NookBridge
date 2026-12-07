@@ -360,12 +360,18 @@ decision.
 - One step function with explicit state; `deferred` stops being a module
   global; the per-block `mintText` retry; the codec profile parameter. Writes
   call the fold over all spans, so their behaviour is unchanged.
-- The census gains an in-process comparison: sha256 of the whole projection
-  against the folded one. It returns counts only: equal, different, and
-  failed-after-scan.
+- The census gains an in-process comparison of the whole projection against the
+  folded one. It returns counts only, and ships more buckets than the three
+  this slice originally named: `equal`, `different` (with `wholeRefused` as its
+  subset where the whole side refused), and `failed-after-scan` (with
+  `refusedBoth` as its matching-reason subset), plus `retried`, `scanRefused`,
+  `notCompared` and the span budget. `scanRefused` and `notCompared` exist so
+  the section partitions `total`; `refusedBoth` exists so the C2 early-exit gate
+  is readable as `failed-after-scan - refusedBoth`. The operator surface is
+  `nookctl notes edit-census [--span-tokens <1..30000>]`, default 128 tokens.
 - **Gate:** every existing suite stays green, including the edit and preimage
   round trips. Live census by the operator: `different = 0` and
-  `failed-after-scan = 0`. A non-zero `failed-after-scan` blocks early exit
+  `failed-after-scan - refusedBoth = 0`. A non-zero result blocks early exit
   (§2).
 
 **C3 — the scanner.**

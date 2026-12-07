@@ -4,7 +4,7 @@ import {
   NOTE_DOCUMENT_SERIALIZATION_STAGES,
   SERIALIZATION_REFUSAL_CODES as CORE_SERIALIZATION_REFUSAL_CODES,
 } from "../core/note-document.js";
-import { STAGE5_RPC_LIMITS } from "../service/rpc-protocol.js";
+import { MAX_EDIT_CENSUS_SPAN_TOKENS, STAGE5_RPC_LIMITS } from "../service/rpc-protocol.js";
 import { NOTES_GET_MARKDOWN_BYTES } from "../core/size-limits.js";
 import { NOTES_QUERY_BYTES } from "../core/size-limits.js";
 
@@ -232,6 +232,8 @@ export type ParsedNotesCommand =
       subcommand: "edit-census";
       /** Absent for the corpus census; the opaque handle for a scoped one. */
       handle?: string;
+      /** Absent means the daemon's default span budget. */
+      spanTokens?: number;
     }>
   | Readonly<{
       kind: "create";
@@ -331,6 +333,23 @@ export type NotesEditCensusCounts = Readonly<{
   }>;
   readonly preservedBlocks: number;
   readonly preservedTaskLists: number;
+  /**
+   * The chunked comparison, counts only. See `RpcNotesEditCensusResult` for
+   * the field definitions; this shape adds nothing and renames nothing.
+   */
+  readonly chunked: Readonly<{
+    readonly spanTokens: number;
+    readonly compared: number;
+    readonly equal: number;
+    readonly different: number;
+    /** Subset of `different`: whole refused while the chunked side accepted. */
+    readonly wholeRefused: number;
+    readonly failedAfterScan: number;
+    readonly refusedBoth: number;
+    readonly retried: number;
+    readonly scanRefused: number;
+    readonly notCompared: number;
+  }>;
   readonly cap: number;
   readonly skipped: number;
   readonly truncated: boolean;
@@ -424,7 +443,10 @@ export interface NotesCommandRuntime {
    * with one.  Optional because only the daemon can measure; a runtime without
    * it reports the command unavailable.
    */
-  readonly editCensus?: (command: { readonly handle?: string }) => Promise<NotesCategoricalResult>;
+  readonly editCensus?: (command: {
+    readonly handle?: string;
+    readonly spanTokens?: number;
+  }) => Promise<NotesCategoricalResult>;
   /**
    * Bounded edit.  The body does NOT cross this interface: the runtime
    * captures the trusted preimage from the daemon, runs the operator's
@@ -575,7 +597,7 @@ export function formatNotesHelp(): string {
     "  nookctl notes browse [--cursor <opaque-cursor>] [--limit <1..100>]",
     "  nookctl notes search --stdin [--cursor <opaque-cursor>] [--limit <1..100>]",
     `  nookctl notes get --handle <opaque-handle>`,
-    "  nookctl notes edit-census [--handle <opaque-handle>]",
+    "  nookctl notes edit-census [--handle <opaque-handle>] [--span-tokens <1..30000>]",
     `  nookctl notes create ${APPROVE_EDIT_FLAG} [--notebook-id <id>]`,
     `  nookctl notes edit --handle <opaque-handle> ${APPROVE_EDIT_FLAG}`,
     `  nookctl notes undo ${APPROVE_EDIT_FLAG} [--status|--list]`,
@@ -587,6 +609,7 @@ export function formatNotesHelp(): string {
     "  --cursor <opaque-cursor>   pagination cursor from a prior `notes` page",
     "  --limit  <1..100>          bounded page size",
     "  --handle <opaque-handle>   opaque note handle from `notes browse`/`search`",
+    "  --span-tokens <1..30000>   chunked-compare span budget in tokens (default 128)",
     `  --notebook-id <id>         optional notebook for \`notes create\``,
     `  ${APPROVE_EDIT_FLAG}        exact approval flag required for create, edit and undo`,
     "  --stdin                    read the bounded search query from stdin",
@@ -613,6 +636,15 @@ export function formatNotesHelp(): string {
     "  - create and edit bodies are edited in $EDITOR; they never cross argv, env or stdin",
     "  - undo selects a daemon-minted opaque handle; no token is accepted",
     "  - `notes edit-census` prints counts only; a scoped census echoes only its handle",
+    "  - chunked counts are content-free: compared = equal + different +",
+    "    failed-after-scan. equal: both decodes accepted and agree. different: the",
+    "    chunked side accepted and the whole side refused or decoded differently;",
+    "    whole-refused is its whole-side-refused subset. failed-after-scan: the",
+    "    chunked side refused after the scan finished; refused-both is its",
+    "    matching-reason subset, so the early-exit gate is failed-after-scan minus",
+    "    refused-both. retried counts accepted notes that needed the",
+    "    whole-document retry; scan-refused means the scan itself refused;",
+    "    not-compared means there was no envelope or the large-row route had no slot",
     "  - credentials, keys, paths, and revisions are not accepted through argv or env",
     "  - `notes delete` is intentionally absent",
     "",
@@ -719,6 +751,16 @@ export function formatNotesResult(
           `cap: ${census.cap}`,
           `skipped: ${census.skipped}`,
           `truncated: ${census.truncated ? "yes" : "no"}`,
+          `chunked-span-tokens: ${census.chunked.spanTokens}`,
+          `chunked-compared: ${census.chunked.compared}`,
+          `chunked-equal: ${census.chunked.equal}`,
+          `chunked-different: ${census.chunked.different}`,
+          `chunked-whole-refused: ${census.chunked.wholeRefused}`,
+          `chunked-failed-after-scan: ${census.chunked.failedAfterScan}`,
+          `chunked-refused-both: ${census.chunked.refusedBoth}`,
+          `chunked-retried: ${census.chunked.retried}`,
+          `chunked-scan-refused: ${census.chunked.scanRefused}`,
+          `chunked-not-compared: ${census.chunked.notCompared}`,
           "",
         ].join("\n");
       }
@@ -1068,15 +1110,27 @@ function parseGet(rest: readonly string[]): ParseNotesCommandResult {
 // edit-census.
 //
 // Exact shapes:
-//   (nothing)                  corpus census
-//   --handle <opaque-handle>   census of the one note behind the handle
+//   (nothing)                    corpus census
+//   --handle <opaque-handle>     census of the one note behind the handle
+//   --span-tokens <1..30000>     optional span budget for the chunked compare
 //
 // Read-only and ungated like `get`: `--approve-edit`, `--stdin`, unknown
 // flags, duplicates and extra positionals are all refused.
 // ---------------------------------------------------------------------------
 
+/** The census span-budget syntax: decimal, no sign, bounded by the protocol. */
+function parseCensusSpanTokens(value: string): number | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value.length === 0 || value.length > 7) return undefined;
+  if (!/^[1-9][0-9]*$/.test(value)) return undefined;
+  const parsed = Number.parseInt(value, 10);
+  if (!Number.isSafeInteger(parsed) || parsed > MAX_EDIT_CENSUS_SPAN_TOKENS) return undefined;
+  return parsed;
+}
+
 function parseEditCensus(rest: readonly string[]): ParseNotesCommandResult {
   let handle: string | undefined;
+  let spanTokens: number | undefined;
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i];
@@ -1092,15 +1146,28 @@ function parseEditCensus(rest: readonly string[]): ParseNotesCommandResult {
       i += 1;
       continue;
     }
+    if (token === "--span-tokens") {
+      if (spanTokens !== undefined) return invalidParseInput();
+      const value = rest[i + 1];
+      if (typeof value !== "string") return invalidParseInput();
+      if (value.startsWith("--")) return invalidParseInput();
+      const parsed = parseCensusSpanTokens(value);
+      if (parsed === undefined) return invalidParseInput();
+      spanTokens = parsed;
+      i += 1;
+      continue;
+    }
     return invalidParseInput();
   }
 
   return {
     kind: "parsed",
-    command:
-      handle === undefined
-        ? { kind: "edit-census", subcommand: "edit-census" }
-        : { kind: "edit-census", subcommand: "edit-census", handle },
+    command: {
+      kind: "edit-census",
+      subcommand: "edit-census",
+      ...(handle === undefined ? {} : { handle }),
+      ...(spanTokens === undefined ? {} : { spanTokens }),
+    },
   };
 }
 
@@ -1399,9 +1466,22 @@ const EDIT_CENSUS_KEYS = [
   "projection",
   "preservedBlocks",
   "preservedTaskLists",
+  "chunked",
   "cap",
   "skipped",
   "truncated",
+] as const;
+const EDIT_CENSUS_CHUNKED_KEYS = [
+  "spanTokens",
+  "compared",
+  "equal",
+  "different",
+  "wholeRefused",
+  "failedAfterScan",
+  "refusedBoth",
+  "retried",
+  "scanRefused",
+  "notCompared",
 ] as const;
 
 /**
@@ -1423,6 +1503,7 @@ export function normalizeNotesEditCensusCounts(value: unknown): NotesEditCensusC
     if (record === undefined) return undefined;
     const classes = closedRecord(record.classes, EDIT_CENSUS_CLASS_KEYS);
     const projection = closedRecord(record.projection, EDIT_CENSUS_PROJECTION_KEYS);
+    const chunked = closedRecord(record.chunked, EDIT_CENSUS_CHUNKED_KEYS);
     const serializationRefusals = closedSubsetRecord(
       record.serializationRefusals,
       SERIALIZATION_REFUSAL_CODES,
@@ -1432,6 +1513,7 @@ export function normalizeNotesEditCensusCounts(value: unknown): NotesEditCensusC
       NOTE_DOCUMENT_SERIALIZATION_STAGES,
     );
     if (classes === undefined || projection === undefined) return undefined;
+    if (chunked === undefined) return undefined;
     if (serializationRefusals === undefined || serializationStages === undefined) return undefined;
     if (record.scope !== "corpus" && record.scope !== "note") return undefined;
     if (
@@ -1449,6 +1531,7 @@ export function normalizeNotesEditCensusCounts(value: unknown): NotesEditCensusC
       record.skipped,
       ...Object.values(classes),
       ...Object.values(projection),
+      ...Object.values(chunked),
       ...Object.values(serializationRefusals),
       ...Object.values(serializationStages),
     ];
@@ -1483,6 +1566,18 @@ export function normalizeNotesEditCensusCounts(value: unknown): NotesEditCensusC
       }),
       preservedBlocks: record.preservedBlocks as number,
       preservedTaskLists: record.preservedTaskLists as number,
+      chunked: Object.freeze({
+        spanTokens: chunked.spanTokens as number,
+        compared: chunked.compared as number,
+        equal: chunked.equal as number,
+        different: chunked.different as number,
+        wholeRefused: chunked.wholeRefused as number,
+        failedAfterScan: chunked.failedAfterScan as number,
+        refusedBoth: chunked.refusedBoth as number,
+        retried: chunked.retried as number,
+        scanRefused: chunked.scanRefused as number,
+        notCompared: chunked.notCompared as number,
+      }),
       cap: record.cap as number,
       skipped: record.skipped as number,
       truncated: record.truncated === true,
@@ -1503,6 +1598,7 @@ export function normalizeNotesEditCensusCounts(value: unknown): NotesEditCensusC
       p.oversize +
       p.unavailable;
     const refusals = c.hostile + c.uninterpretable + c.limit + c.unclassified + census.editRefusals;
+    const ch = census.chunked;
     if (
       typeof record.truncated !== "boolean" ||
       projectionSum !== census.total ||
@@ -1520,7 +1616,16 @@ export function normalizeNotesEditCensusCounts(value: unknown): NotesEditCensusC
       // Every note counted as preserving has at least one preserved block.
       census.preservedBlocks <
         p.strictWithPreservedBlocks + census.serializationFallbackWithPreserved ||
-      census.preservedTaskLists > census.preservedBlocks
+      census.preservedTaskLists > census.preservedBlocks ||
+      // The chunked section accounts for every counted note exactly once, and
+      // its own partitions cannot exceed their parents.
+      ch.spanTokens < 1 ||
+      ch.spanTokens > MAX_EDIT_CENSUS_SPAN_TOKENS ||
+      ch.compared + ch.scanRefused + ch.notCompared !== census.total ||
+      ch.equal + ch.different + ch.failedAfterScan !== ch.compared ||
+      ch.wholeRefused > ch.different ||
+      ch.refusedBoth > ch.failedAfterScan ||
+      ch.retried > ch.compared
     )
       return undefined;
     return census;
@@ -1755,16 +1860,20 @@ async function runEditCensus(
       reason: "service_unavailable",
     };
   }
-  const result = await runtime.editCensus(
-    command.handle === undefined ? {} : { handle: command.handle },
-  );
+  const result = await runtime.editCensus({
+    ...(command.handle === undefined ? {} : { handle: command.handle }),
+    ...(command.spanTokens === undefined ? {} : { spanTokens: command.spanTokens }),
+  });
   switch (result.kind) {
     case "edit-census": {
       const census = normalizeNotesEditCensusCounts(result.census);
       if (
         census !== undefined &&
         census.scope === (command.handle === undefined ? "corpus" : "note") &&
-        census.handle === command.handle
+        census.handle === command.handle &&
+        // The daemon echoes the budget it used; a result that silently ignored
+        // the requested one is not the measurement that was asked for.
+        (command.spanTokens === undefined || census.chunked.spanTokens === command.spanTokens)
       )
         return { kind: "edit-census", census };
       break;
