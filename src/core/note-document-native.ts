@@ -320,6 +320,18 @@ function settle(): void {
   const active = session;
   if (active !== undefined && active.deferred !== undefined) fail(active.deferred);
 }
+/**
+ * Record a fault a scan or a range already chose, through the same severity rule
+ * as any other deferral.
+ *
+ * The reason arrives as data rather than as a literal, which is why this is a
+ * named helper: the source-level exhaustiveness check over `fail("…")` and
+ * `defer("…")` must still see every reason that is introduced at a literal
+ * site, and only plumbing may re-raise a reason it was handed.
+ */
+function mergeDeferred(reason: NativeFailureReason | undefined): void {
+  if (reason !== undefined) defer(reason);
+}
 /** Run a whole-document decode under the worst-fault rule. */
 function scanned<T>(run: () => T): T {
   const previous = session;
@@ -2467,6 +2479,197 @@ export function decodeNoteDocumentNative(
     );
     return Object.freeze({ document, context });
   });
+}
+
+/** How the chunked decode schedules its own work. Neither option is a refusal of a body. */
+export interface NativeChunkedDecodeOptions {
+  /**
+   * Scan budget in tokens. Omitted, zero or non-positive means one span: a scan
+   * budget is a scheduling quantity, and a caller that computes zero has merely
+   * failed to cap anything.
+   */
+  readonly spanTokens?: number;
+  /**
+   * Tokens one scan step may consume before the scan yields; omitted means one
+   * step. A value that is not a positive safe integer raises a `RangeError`
+   * before any body is read.
+   */
+  readonly stepTokens?: number;
+}
+
+/**
+ * A chunked decode's outcome, including the observations `compareChunkedProjection`
+ * counts and the entry point itself discards.
+ */
+interface ChunkedOutcome {
+  readonly document?: NoteDocumentV1;
+  readonly context?: NativeNoteContext;
+  readonly reason?: NativeFailureReason;
+  /**
+   * True when the scan finished and handed its spans back; false when the decode
+   * refused before or during the scan.
+   */
+  readonly scanned: boolean;
+  /** True when the accepted document came from the whole-document retry. */
+  readonly retried: boolean;
+}
+
+/**
+ * Scan the body, parse it range by range, and fold every range through one
+ * decode session.
+ *
+ * The scan is driven by its handle inside this decode's session, never by
+ * `scanNativeSpans`: that wrapper opens its own session and settles the scan's
+ * fault before any block work, so a later `document_bounds_exceeded` would
+ * answer with the scan's tolerant reason instead of the decoder's worse one.
+ *
+ * Faults merge in body order across the three supplies: the scan's deferred
+ * fault first (it read every token), then each range's in order. `defer` records
+ * the first of equal severity, so a fault a range restates — including the
+ * container's opening tag, which every range rebuilds — can only tie, never
+ * replace.
+ */
+function chunkedOutcome(
+  envelope: unknown,
+  binding: NativeNoteBinding,
+  options: NativeChunkedDecodeOptions,
+): ChunkedOutcome {
+  const { spanTokens, stepTokens = Number.POSITIVE_INFINITY } = options;
+  // A zero or fractional step is the caller's mistake, not the body's, exactly
+  // as in `scanNativeSpans`. Checked before a session opens because `guard`
+  // would otherwise class it as the body's unclassified internal failure.
+  if (
+    stepTokens !== Number.POSITIVE_INFINITY &&
+    (!Number.isSafeInteger(stepTokens) || stepTokens <= 0)
+  )
+    throw new RangeError("a step must consume a positive whole number of tokens");
+  let scannedSpans = false;
+  try {
+    const decoded = scanned(() => {
+      const { key, data, original } = decodeInput(envelope, binding);
+      const scan = startNativeSpanScan(data, spanTokens ?? 0);
+      while (!scan.step(stepTokens));
+      const found = scan.take();
+      scannedSpans = true;
+      // Body order across the three supplies: the scan's own tolerated fault
+      // first (it read every token), then each range's in order, with `defer`
+      // keeping the first of equal severity. In this process the prologue's
+      // snapshot walk has already cleaned the body, and every parse-deferred
+      // fault inside a span is deferred again by its range, so the merge mostly
+      // ties; it is stated as the contract for a reader that receives the spans
+      // and ranges from separate work (C4d), not inferred from what happens to
+      // tie here.
+      mergeDeferred(found.deferred);
+      // The decoder's own `document_without_blocks` condition, kept beside the
+      // scan's: a body with text and no entry is refused by both, and the two
+      // reasons are the same class, so this can only tie the scan's copy. It
+      // still has to run because the scan's condition is about a raw text run
+      // while the decoder's is about an element root, and they must not drift.
+      if (found.container === undefined && !found.spans.length && data.trim())
+        defer("document_without_blocks");
+      // The scan reported offsets, not an element. Its container test is the
+      // decoder's (`isDocumentContainer`), so these are exactly the bytes the
+      // whole decode keeps as `roots[0].open`.
+      const container =
+        found.container === undefined
+          ? undefined
+          : data.slice(found.container.start, found.container.openEnd);
+      const spans: HtmlNode[][] = [];
+      for (let index = 0; index < found.spans.length; index++) {
+        // One range per span: the shape C4d hands a span job. Parsing and
+        // folding each range inside the one session is what carries the text
+        // budget, the payload ordinals and the block records across the
+        // boundary.
+        const range = parseNativeRanges(data, found, { from: index, to: index + 1 });
+        spans.push(range.nodes);
+        mergeDeferred(range.deferred);
+      }
+      const { document, context, retried } = finishDecode(key, spans, container, original);
+      return Object.freeze({ document, context, retried });
+    });
+    return {
+      document: decoded.document,
+      context: decoded.context,
+      scanned: scannedSpans,
+      retried: decoded.retried,
+    };
+  } catch (error) {
+    if (!(error instanceof NoteDocumentNativeError)) throw error;
+    return { reason: error.reason, scanned: scannedSpans, retried: false };
+  }
+}
+
+/**
+ * Same result shape and same refusals as `decodeNoteDocumentNative`, produced by
+ * scanning the body, parsing it range by range and folding each range through
+ * one decode session.
+ *
+ * This is not called by production until C4d: every write and preimage decode
+ * still takes the whole body as one span, so this path is proven equal before it
+ * is used rather than changed under the edit contract.
+ */
+export function decodeNoteDocumentNativeChunked(
+  envelope: unknown,
+  binding: NativeNoteBinding,
+  options: NativeChunkedDecodeOptions = {},
+): { readonly document: NoteDocumentV1; readonly context: NativeNoteContext } {
+  const outcome = chunkedOutcome(envelope, binding, options);
+  if (outcome.reason !== undefined) throw new NoteDocumentNativeError(outcome.reason);
+  return Object.freeze({ document: outcome.document!, context: outcome.context! });
+}
+
+/** Counts only; never content. Everything a census needs, nothing a note holds. */
+export interface ChunkedProjectionComparison {
+  /** True when the chunked decode got past the scan; false when the scan refused. */
+  readonly scanned: boolean;
+  /** True only when both decodes accepted the body and produced the same document. */
+  readonly equal: boolean;
+  /** The whole decode's refusal reason, present only when it refused. */
+  readonly whole?: NativeFailureReason;
+  /** The chunked decode's refusal reason, present only when it refused. */
+  readonly chunked?: NativeFailureReason;
+  /**
+   * True when the chunked decode was accepted only after the whole-document
+   * `mintText` retry. This is an upper bound on the notes a per-block retry
+   * could change; it is not that count.
+   */
+  readonly retried: boolean;
+}
+
+/**
+ * Compare the whole decode with the scanned, range-folded one, as counts only.
+ *
+ * Measured on the same envelope and binding, so both sides mint the same opaque
+ * tokens. A body that neither can decode is a refusal, not a difference, and is
+ * reported as its reasons. This is the primitive the operator census will call
+ * once C4d makes it actionable; it has no production caller yet, because a
+ * measurement nobody can act on is not worth a contract change.
+ */
+export function compareChunkedProjection(
+  envelope: unknown,
+  binding: NativeNoteBinding,
+  options: NativeChunkedDecodeOptions = {},
+): ChunkedProjectionComparison {
+  let whole: NativeFailureReason | undefined;
+  let wholeDocument: NoteDocumentV1 | undefined;
+  try {
+    wholeDocument = decodeNoteDocumentNative(envelope, binding).document;
+  } catch (error) {
+    if (!(error instanceof NoteDocumentNativeError)) throw error;
+    whole = error.reason;
+  }
+  const chunked = chunkedOutcome(envelope, binding, options);
+  const equal =
+    whole === undefined &&
+    chunked.reason === undefined &&
+    fingerprint(wholeDocument!) === fingerprint(chunked.document!);
+  return {
+    scanned: chunked.scanned,
+    equal,
+    ...(whole === undefined ? {} : { whole }),
+    ...(chunked.reason === undefined ? {} : { chunked: chunked.reason }),
+    retried: chunked.retried,
+  };
 }
 
 function renderInline(inlines: readonly NoteInline[]): string {
