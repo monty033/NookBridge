@@ -148,7 +148,7 @@ async function refusalOf(run: () => Promise<unknown>): Promise<string> {
  * builds one so the composition path accepts it.
  */
 function seededDocumentOf(bytes: number): string {
-  const wrapper = "<div data-type=\"document\"><p></p></div>";
+  const wrapper = '<div data-type="document"><p></p></div>';
   const body = "a".repeat(Math.max(0, bytes - Buffer.byteLength(wrapper, "utf8")));
   return `<div data-type="document"><p>${body}</p></div>`;
 }
@@ -178,7 +178,11 @@ describe("write implies readable", () => {
       adapter.appendNote({
         id: NOTE_ID,
         markdownFragment: fragment,
-        expectedRevision: createRevisionToken({ id: NOTE_ID, dateEdited: EDITED_AT, revisionCounter: 0 }),
+        expectedRevision: createRevisionToken({
+          id: NOTE_ID,
+          dateEdited: EDITED_AT,
+          revisionCounter: 0,
+        }),
       }),
     ).rejects.toMatchObject({ code: "too_large" });
 
@@ -203,7 +207,11 @@ describe("write implies readable", () => {
       adapter.appendNote({
         id: NOTE_ID,
         markdownFragment: "small paragraph",
-        expectedRevision: createRevisionToken({ id: NOTE_ID, dateEdited: EDITED_AT, revisionCounter: 0 }),
+        expectedRevision: createRevisionToken({
+          id: NOTE_ID,
+          dateEdited: EDITED_AT,
+          revisionCounter: 0,
+        }),
       }),
     ).resolves.toBeDefined();
 

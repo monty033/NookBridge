@@ -181,7 +181,9 @@ describe("Stage 6 Slice 2 — MCP tool surface", () => {
       lastSynced: 123,
       hasUnsyncedChanges: false,
     });
-    expect(Object.prototype.hasOwnProperty.call(textPayload(result), "conflictedCount")).toBe(false);
+    expect(Object.prototype.hasOwnProperty.call(textPayload(result), "conflictedCount")).toBe(
+      false,
+    );
   });
 
   it("refuses a status frame whose measured conflictedCount is negative or fractional", async () => {

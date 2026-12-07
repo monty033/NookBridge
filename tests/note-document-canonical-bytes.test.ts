@@ -62,7 +62,8 @@ function referenceStableStringify(value: unknown): string {
   return "null";
 }
 
-const referenceBlockBytes = (block: unknown) => Buffer.byteLength(referenceStableStringify(block), "utf8");
+const referenceBlockBytes = (block: unknown) =>
+  Buffer.byteLength(referenceStableStringify(block), "utf8");
 
 const paragraph = (text: string) => ({ type: "paragraph" as const, inlines: [{ text }] });
 
@@ -128,7 +129,10 @@ const probes: Array<[string, unknown[]]> = [
       },
     ],
   ],
-  ["a nested container", [{ type: "blockquote", blocks: [{ type: "blockquote", blocks: [paragraph("deep")] }] }]],
+  [
+    "a nested container",
+    [{ type: "blockquote", blocks: [{ type: "blockquote", blocks: [paragraph("deep")] }] }],
+  ],
   ["an aliased node", [shared, shared, shared]],
   [
     // The in-tree decoders never produce these values, but the validator accepts
@@ -168,7 +172,9 @@ describe("per-block byte accounting matches the deterministic serialiser", () =>
   it("agrees with the reference on a list that crosses the cap", () => {
     const listOf = (count: number) => ({
       type: "bullet-list",
-      items: Array.from({ length: count }, (_, i) => ({ inlines: [{ text: `${i}:${"x".repeat(7000)}` }] })),
+      items: Array.from({ length: count }, (_, i) => ({
+        inlines: [{ text: `${i}:${"x".repeat(7000)}` }],
+      })),
     });
     let count = 1;
     while (referenceBlockBytes(listOf(count)) <= MAX_NOTE_DOCUMENT_BLOCK_BYTES) count += 1;

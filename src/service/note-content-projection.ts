@@ -36,7 +36,10 @@ import type {
 } from "../core/note-document.js";
 import type { NativeFailureReason } from "../core/note-document-native.js";
 import { canCarryMarkdownAsBody, projectStoredContent } from "./stored-content-projection.js";
-import type { ProjectStoredContentInput, StoredContentProjection } from "./stored-content-projection.js";
+import type {
+  ProjectStoredContentInput,
+  StoredContentProjection,
+} from "./stored-content-projection.js";
 import { fitsResponsePreflight } from "./rpc-protocol.js";
 import { PROJECTION_MARKDOWN_BYTES } from "../core/size-limits.js";
 

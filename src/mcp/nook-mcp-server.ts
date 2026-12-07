@@ -36,10 +36,15 @@ import type { CallToolResult, Tool, ToolAnnotations } from "@modelcontextprotoco
 import { z } from "zod";
 
 import { parseExactNotePath } from "../service/exact-note-path-resolver.js";
-import {  } from "../service/rpc-protocol.js";
+import {} from "../service/rpc-protocol.js";
 import { toMcpErrorResult, type NookMcpErrorCode } from "./errors.js";
 import { NookdSocketClient, type NookdSocketFailure } from "./socket-client.js";
-import { MCP_QUERY_BYTES, RPC_CONTENT_BYTES, RPC_IDENTIFIER_BYTES, RPC_TITLE_BYTES } from "../core/size-limits.js";
+import {
+  MCP_QUERY_BYTES,
+  RPC_CONTENT_BYTES,
+  RPC_IDENTIFIER_BYTES,
+  RPC_TITLE_BYTES,
+} from "../core/size-limits.js";
 import {
   NOTESNOOK_LIST_KINDS,
   type NotesnookListKind,

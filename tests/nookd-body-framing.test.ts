@@ -514,29 +514,26 @@ describe("nookd request bodies", () => {
 });
 
 describe("nookd body failure containment", () => {
-  it.each(["sha", "utf8"] as const)(
-    "fails closed and releases the lease for %s",
-    async (kind) => {
-      const { socketPath, createNote, budget } = await fixture();
-      const socket = await connect(socketPath);
-      const body = kind === "utf8" ? Buffer.from([0xf0, 0x28, 0x8c, 0x28]) : Buffer.from("four");
-      const header = createBodyHeader(kind, body);
-      if (kind === "sha") {
-        const parsed = JSON.parse(header.subarray(4).toString("utf8")) as {
-          body: { sha256: string };
-        };
-        parsed.body.sha256 = "0".repeat(64);
-        socket.write(frame(parsed));
-      } else {
-        socket.write(header);
-      }
-      await readFrame(socket);
-      socket.write(body);
-      await waitForClose(socket);
-      expect(createNote).not.toHaveBeenCalled();
-      await expectLeaseReleased(budget);
-    },
-  );
+  it.each(["sha", "utf8"] as const)("fails closed and releases the lease for %s", async (kind) => {
+    const { socketPath, createNote, budget } = await fixture();
+    const socket = await connect(socketPath);
+    const body = kind === "utf8" ? Buffer.from([0xf0, 0x28, 0x8c, 0x28]) : Buffer.from("four");
+    const header = createBodyHeader(kind, body);
+    if (kind === "sha") {
+      const parsed = JSON.parse(header.subarray(4).toString("utf8")) as {
+        body: { sha256: string };
+      };
+      parsed.body.sha256 = "0".repeat(64);
+      socket.write(frame(parsed));
+    } else {
+      socket.write(header);
+    }
+    await readFrame(socket);
+    socket.write(body);
+    await waitForClose(socket);
+    expect(createNote).not.toHaveBeenCalled();
+    await expectLeaseReleased(budget);
+  });
 
   it("fails closed on a byte beyond the declared length in the same chunk", async () => {
     // Long deadlines, so only the overrun refusal can close this promptly.

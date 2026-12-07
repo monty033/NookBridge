@@ -1,5 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { noteHtmlReadonlyMarkdown, scanHtmlForTest } from "../src/core/note-html-readonly-markdown.js";
+import {
+  noteHtmlReadonlyMarkdown,
+  scanHtmlForTest,
+} from "../src/core/note-html-readonly-markdown.js";
 
 describe("read-only Notesnook HTML Markdown projection", () => {
   it("drops decoration and renders headings", () => {

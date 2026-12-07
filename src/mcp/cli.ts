@@ -95,7 +95,8 @@ function hasControlCharacter(value: string): boolean {
 
 /** Decode newline-delimited JSON messages for bounded diagnostics/tests. */
 export function decodeMcpJsonRpcMessages(input: Uint8Array): unknown[] {
-  if (input.byteLength > MCP_MESSAGE_BYTES) throw new TypeError("nook-mcp: message input too large");
+  if (input.byteLength > MCP_MESSAGE_BYTES)
+    throw new TypeError("nook-mcp: message input too large");
   const text = Buffer.from(input).toString("utf8");
   const messages: unknown[] = [];
   for (const line of text.split("\n")) {

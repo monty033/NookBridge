@@ -426,7 +426,8 @@ function validateSocketPath(value: string, testRoot?: string): string {
 
 /** Returns `value` when the operator socket accepts it, and throws otherwise. */
 export function validateSocketMode(value: number): number {
-  if (!ACCEPTED_OPERATOR_SOCKET_MODES.includes(value)) throw new Error("operator socket mode is invalid");
+  if (!ACCEPTED_OPERATOR_SOCKET_MODES.includes(value))
+    throw new Error("operator socket mode is invalid");
   return value;
 }
 
