@@ -277,6 +277,38 @@ describe("chunked decode", () => {
     }
   });
 
+  it("keeps the scan's fault when there is no range to restate it", () => {
+    // A container with a tolerated attribute and no child entries: the packer
+    // produces no spans, so no range is parsed and the scan's deferred fault is
+    // the only supply. Dropping the scan's merge turns this refusal into an
+    // accepted empty document, which is why the merge is not just a tie here.
+    const sources = [
+      '<div data-type="document" foo="1"></div>',
+      '<div data-type="document" spellcheck="false"></div>',
+      '<div data-type="document" foo="1">  \n</div>',
+    ];
+    for (const source of sources) {
+      const env = envelope(source);
+      expect(
+        reasonOf(() => whole(env)),
+        source,
+      ).toBe("attr_unrecognised");
+      for (const options of optionSet) {
+        expect(
+          reasonOf(() => chunked(env, options)),
+          `${source} @${options.spanTokens}`,
+        ).toBe("attr_unrecognised");
+      }
+    }
+    expect(compareChunkedProjection(envelope(sources[0]!), binding, { spanTokens: 1 })).toEqual({
+      scanned: true,
+      equal: false,
+      whole: "attr_unrecognised",
+      chunked: "attr_unrecognised",
+      retried: false,
+    });
+  });
+
   it("refuses with the decoder's reason when its block work is worse than the scan's fault", () => {
     // The scan tolerates the CRLF and walks to the end; validation then refuses
     // the oversized paragraph. A chunked decode that settled the scan's fault
@@ -378,7 +410,7 @@ describe("chunked decode", () => {
 });
 
 describe("chunked projection comparison", () => {
-  it("reports equal for accepting bodies and nothing else", () => {
+  it("reports equal for accepting bodies", () => {
     for (const source of [wrapText(body), body, wrapText("<hr><hr>")]) {
       // The default options are one span and one step, and have to take the same
       // path as any explicit scheduling.

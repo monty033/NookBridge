@@ -2515,8 +2515,8 @@ interface ChunkedOutcome {
 }
 
 /**
- * Scan the body, parse it range by range, and fold every range through one
- * decode session.
+ * Scan the body, parse every range into the nodes a whole-body parse gives, then
+ * fold the held ranges in order through one decode session.
  *
  * The scan is driven by its handle inside this decode's session, never by
  * `scanNativeSpans`: that wrapper opens its own session and settles the scan's
@@ -2553,12 +2553,13 @@ function chunkedOutcome(
       scannedSpans = true;
       // Body order across the three supplies: the scan's own tolerated fault
       // first (it read every token), then each range's in order, with `defer`
-      // keeping the first of equal severity. In this process the prologue's
-      // snapshot walk has already cleaned the body, and every parse-deferred
-      // fault inside a span is deferred again by its range, so the merge mostly
-      // ties; it is stated as the contract for a reader that receives the spans
-      // and ranges from separate work (C4d), not inferred from what happens to
-      // tie here.
+      // keeping the first of equal severity. A range restates the container's
+      // opening-tag fault, so where ranges exist the scan's copy usually ties;
+      // with no spans at all — a container with a tolerated attribute and no
+      // entries — the scan's copy is the only one, and dropping it would accept
+      // a body the whole decode refuses. The order matters most for C4d, where
+      // the scan and the ranges are separate work and arrival order must not
+      // decide.
       mergeDeferred(found.deferred);
       // The decoder's own `document_without_blocks` condition, kept beside the
       // scan's: a body with text and no entry is refused by both, and the two
@@ -2576,10 +2577,10 @@ function chunkedOutcome(
           : data.slice(found.container.start, found.container.openEnd);
       const spans: HtmlNode[][] = [];
       for (let index = 0; index < found.spans.length; index++) {
-        // One range per span: the shape C4d hands a span job. Parsing and
-        // folding each range inside the one session is what carries the text
-        // budget, the payload ordinals and the block records across the
-        // boundary.
+        // One range per span: the shape C4d hands a span job. Parsing happens
+        // here and folding after the loop, both inside the one session, which is
+        // what carries the text budget, the payload ordinals and the block
+        // records across the boundary.
         const range = parseNativeRanges(data, found, { from: index, to: index + 1 });
         spans.push(range.nodes);
         mergeDeferred(range.deferred);
@@ -2601,8 +2602,14 @@ function chunkedOutcome(
 
 /**
  * Same result shape and same refusals as `decodeNoteDocumentNative`, produced by
- * scanning the body, parsing it range by range and folding each range through
- * one decode session.
+ * scanning the body, parsing every range first, then folding them in order
+ * through one decode session.
+ *
+ * The ranges are held as nodes and folded after the last one is parsed, not
+ * streamed: the whole-document `mintText` retry folds the same nodes a second
+ * time, and re-scanning or re-parsing for it would decode different bytes.
+ * C4d's span-per-job reader cannot keep that shape, which is why the per-block
+ * retry (owner decision 6) belongs there.
  *
  * This is not called by production until C4d: every write and preimage decode
  * still takes the whole body as one span, so this path is proven equal before it
@@ -2622,7 +2629,7 @@ export function decodeNoteDocumentNativeChunked(
 export interface ChunkedProjectionComparison {
   /** True when the chunked decode got past the scan; false when the scan refused. */
   readonly scanned: boolean;
-  /** True only when both decodes accepted the body and produced the same document. */
+  /** True only when both decodes accepted the body and their canonical document JSON is identical. */
   readonly equal: boolean;
   /** The whole decode's refusal reason, present only when it refused. */
   readonly whole?: NativeFailureReason;
@@ -2640,10 +2647,18 @@ export interface ChunkedProjectionComparison {
  * Compare the whole decode with the scanned, range-folded one, as counts only.
  *
  * Measured on the same envelope and binding, so both sides mint the same opaque
- * tokens. A body that neither can decode is a refusal, not a difference, and is
- * reported as its reasons. This is the primitive the operator census will call
- * once C4d makes it actionable; it has no production caller yet, because a
- * measurement nobody can act on is not worth a contract change.
+ * tokens. `equal` is true only when both accept and their canonical document
+ * JSON is identical (the same normalisation the context baseline uses); it is
+ * not a digest, and it covers the document only, never the context, payloads or
+ * container, so every call serialises both documents in full on top of the two
+ * decodes. A body that neither can decode is a refusal, not a difference, and is
+ * reported as its reasons. A `stepTokens` that is not a positive whole number
+ * raises `RangeError` from the chunked side before any body is read, exactly as
+ * the decode options say, so a census caller must not pass a computed zero.
+ *
+ * This is the primitive the operator census will call once C4d makes it
+ * actionable; it has no production caller yet, because a measurement nobody can
+ * act on is not worth a contract change.
  */
 export function compareChunkedProjection(
   envelope: unknown,
