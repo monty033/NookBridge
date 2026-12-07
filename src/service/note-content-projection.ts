@@ -266,8 +266,21 @@ export function finishNoteProjection(
 export function classifyNoteContentProjection(
   input: ClassifyNoteContentInput,
 ): NoteProjectionClassification {
+  return classifyPreparedNoteProjection(input, prepareNoteProjection(input));
+}
+
+/**
+ * Steps 3-7 over an already-prepared projection.
+ *
+ * Split out for the census, which needs the prepared envelope and binding for
+ * its chunked comparison and must not read the note's metadata a second time
+ * to get them: a second read could see a different `locked` flag or revision.
+ */
+export function classifyPreparedNoteProjection(
+  input: ClassifyNoteContentInput,
+  prepared: PreparedNoteProjection,
+): NoteProjectionClassification {
   const nothing = { preservedBlocks: 0, preservedTaskLists: 0 } as const;
-  const prepared = prepareNoteProjection(input);
   if (prepared.kind === "locked") return { outcome: "locked", ...nothing };
   if (prepared.kind === "unavailable") return { outcome: "unavailable", ...nothing };
   return finishNoteProjection(input, projectStoredContent(prepared.input));

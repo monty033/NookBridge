@@ -218,15 +218,16 @@ export function createNotesCommandRuntimeFromOperatorSocket(
       mapOperatorView(await client.request("notes.get-view", { id: command.handle })),
     /**
      * Read-only census.  Only the opaque handle crosses the socket, as `id`,
-     * and the scoped result must echo that same handle back.
+     * plus the optional span budget, and the scoped result must echo that same
+     * handle back.
      */
-    editCensus: async (command: { readonly handle?: string }) => {
+    editCensus: async (command: { readonly handle?: string; readonly spanTokens?: number }) => {
       try {
         return mapOperatorEditCensus(
-          await client.request(
-            "notes.edit-census",
-            command.handle === undefined ? {} : { id: command.handle },
-          ),
+          await client.request("notes.edit-census", {
+            ...(command.handle === undefined ? {} : { id: command.handle }),
+            ...(command.spanTokens === undefined ? {} : { spanTokens: command.spanTokens }),
+          }),
           command.handle,
         );
       } catch {
@@ -416,6 +417,7 @@ const EDIT_CENSUS_WIRE_KEYS = [
   "projection",
   "preservedBlocks",
   "preservedTaskLists",
+  "chunked",
   "cap",
   "skipped",
   "truncated",
@@ -460,6 +462,7 @@ function mapOperatorEditCensus(
     projection: record.projection,
     preservedBlocks: record.preservedBlocks,
     preservedTaskLists: record.preservedTaskLists,
+    chunked: record.chunked,
     cap: record.cap,
     skipped: record.skipped,
     truncated: record.truncated,

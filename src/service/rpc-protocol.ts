@@ -141,6 +141,14 @@ stage5RpcLimits.maxTitleBytes = RPC_TITLE_BYTES;
 stage5RpcLimits.maxIdentifierBytes = RPC_IDENTIFIER_BYTES;
 export const STAGE5_RPC_LIMITS: Stage5RpcLimits = objectFreeze(stage5RpcLimits);
 
+/**
+ * The largest span budget a census request may carry, in tokens. The budget is
+ * a scheduling quantity, not a content bound, but an unbounded number would let
+ * a caller pass a value whose arithmetic stops being meaningful; one million is
+ * far above any span a real note needs and still a plain safe integer.
+ */
+export const MAX_EDIT_CENSUS_SPAN_TOKENS = 1_000_000;
+
 // ---------------------------------------------------------------------------
 // Wire envelope shapes.
 //
@@ -363,6 +371,11 @@ export interface RpcOperatorPageParams {
 /** Optional scoped-census address: an opaque operator handle, never a raw id. */
 export interface RpcOperatorEditCensusParams {
   readonly id?: string;
+  /**
+   * The chunked comparison's span budget in tokens. Absent means the census
+   * default. A scheduling quantity, never a refusal of a body.
+   */
+  readonly spanTokens?: number;
 }
 
 export interface RpcOperatorSearchParams extends RpcOperatorPageParams {
@@ -1004,6 +1017,31 @@ export interface RpcNotesEditCensusResult {
    */
   readonly preservedBlocks: number;
   readonly preservedTaskLists: number;
+  /**
+   * The chunked decode against the whole one, counts only and never content.
+   *
+   * `compared` is the notes whose scan finished; `equal`, `different` and
+   * `failedAfterScan` partition it. `different` means the chunked side accepted
+   * and the comparison is not equal (the documents diverged, or the whole side
+   * refused). `failedAfterScan` means the chunked side refused after the scan
+   * finished: the C2 gate for early exit. `refusedBoth` is the subset where the
+   * whole side refused with the same reason. `retried` counts accepted notes
+   * that needed the whole-document retry. `scanRefused` means the scan refused
+   * before any span; `notCompared` means there was no envelope (locked, refused,
+   * unavailable). `compared + scanRefused + notCompared === total`, and
+   * `spanTokens` echoes the budget the comparison was scheduled with.
+   */
+  readonly chunked: Readonly<{
+    readonly spanTokens: number;
+    readonly compared: number;
+    readonly equal: number;
+    readonly different: number;
+    readonly failedAfterScan: number;
+    readonly refusedBoth: number;
+    readonly retried: number;
+    readonly scanRefused: number;
+    readonly notCompared: number;
+  }>;
   /** The fixed per-run bound on counted notes. */
   readonly cap: number;
   /** Visible notes beyond `cap`, not decoded and in no other count. */
@@ -2171,13 +2209,14 @@ function parseRpcFrameInternal(input: Uint8Array, allowBody: boolean): RpcFrameR
         paramsObj.notebookPath = notebookPath;
     }
   } else if (method === "notes.edit-census") {
-    // Closed census params: the whole corpus (no fields) or one opaque handle.
-    if (paramKeys.length === 0) {
-      paramsObj = objectCreate(null) as Record<string, unknown>;
-    } else {
-      if (paramKeys.length !== 1 || paramKeys[0] !== "id") {
-        throw rpcProtocolError("rpc protocol: census params have unexpected fields");
-      }
+    // Closed census params: the whole corpus (no fields) or one opaque handle,
+    // each optionally with a span budget for the chunked comparison.
+    const allowedShapes = [[], ["id"], ["spanTokens"], ["id", "spanTokens"]];
+    if (!allowedShapes.some((shape) => keysAreExactly(paramKeys, shape))) {
+      throw rpcProtocolError("rpc protocol: census params have unexpected fields");
+    }
+    paramsObj = objectCreate(null) as Record<string, unknown>;
+    if (paramKeys.includes("id")) {
       const noteId = paramsRecord.id;
       if (
         typeof noteId !== "string" ||
@@ -2189,8 +2228,19 @@ function parseRpcFrameInternal(input: Uint8Array, allowBody: boolean): RpcFrameR
       ) {
         throw rpcProtocolError("rpc protocol: census note handle is invalid");
       }
-      paramsObj = objectCreate(null) as Record<string, unknown>;
       paramsObj.id = noteId;
+    }
+    if (paramKeys.includes("spanTokens")) {
+      const spanTokens = paramsRecord.spanTokens;
+      if (
+        typeof spanTokens !== "number" ||
+        !Number.isSafeInteger(spanTokens) ||
+        spanTokens <= 0 ||
+        spanTokens > MAX_EDIT_CENSUS_SPAN_TOKENS
+      ) {
+        throw rpcProtocolError("rpc protocol: census span budget is invalid");
+      }
+      paramsObj.spanTokens = spanTokens;
     }
   } else if (method === "notes.browse" || method === "notes.search-operator") {
     const allowedShapes =
@@ -3299,6 +3349,7 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
         "projection",
         "preservedBlocks",
         "preservedTaskLists",
+        "chunked",
         "cap",
         "skipped",
         "truncated",
@@ -3492,6 +3543,63 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
       )
         throw rpcProtocolError("rpc protocol: edit-census preserved counts are inconsistent");
 
+      // The chunked comparison: counts only, and every bucket must account for
+      // a note the census counted. A count that breaks these relations is not a
+      // measurement this protocol will carry.
+      const chunkedKeys = [
+        "spanTokens",
+        "compared",
+        "equal",
+        "different",
+        "failedAfterScan",
+        "refusedBoth",
+        "retried",
+        "scanRefused",
+        "notCompared",
+      ];
+      const chunked = resultRecord.chunked;
+      if (chunked === null || typeof chunked !== "object" || arrayIsArray(chunked))
+        throw rpcProtocolError("rpc protocol: edit-census chunked counts are invalid");
+      const chunkedRecord = chunked as Record<string, JsonValue>;
+      const chunkedCountKeys = validateClosedObject(
+        chunkedRecord,
+        chunkedKeys,
+        "rpc protocol: edit-census chunked counts have unexpected fields",
+      );
+      if (
+        chunkedCountKeys.length !== chunkedKeys.length ||
+        !keysAreExactly(chunkedCountKeys, chunkedKeys)
+      )
+        throw rpcProtocolError("rpc protocol: edit-census chunked counts are invalid");
+      const chunkedSpanTokens = chunkedRecord.spanTokens;
+      if (
+        !count(chunkedSpanTokens) ||
+        chunkedSpanTokens === 0 ||
+        chunkedSpanTokens > MAX_EDIT_CENSUS_SPAN_TOKENS
+      )
+        throw rpcProtocolError("rpc protocol: edit-census span budget is invalid");
+      const chunkedCounts: Record<string, number> = {};
+      for (const key of chunkedKeys) {
+        if (key === "spanTokens") continue;
+        const value = chunkedRecord[key];
+        if (!count(value))
+          throw rpcProtocolError("rpc protocol: edit-census chunked count is invalid");
+        chunkedCounts[key] = value;
+      }
+      if (
+        (chunkedCounts.compared as number) +
+          (chunkedCounts.scanRefused as number) +
+          (chunkedCounts.notCompared as number) !==
+          total ||
+        (chunkedCounts.equal as number) +
+          (chunkedCounts.different as number) +
+          (chunkedCounts.failedAfterScan as number) !==
+          (chunkedCounts.compared as number) ||
+        (chunkedCounts.refusedBoth as number) > (chunkedCounts.failedAfterScan as number) ||
+        (chunkedCounts.retried as number) > (chunkedCounts.compared as number)
+      )
+        throw rpcProtocolError("rpc protocol: edit-census chunked counts are inconsistent");
+
       const resultPayload = objectCreate(null) as {
         kind: "edit-census";
         scope: "corpus" | "note";
@@ -3505,6 +3613,7 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
         projection: Record<string, number>;
         preservedBlocks: number;
         preservedTaskLists: number;
+        chunked: Record<string, number>;
         cap: number;
         skipped: number;
         truncated: boolean;
@@ -3534,6 +3643,17 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
       };
       resultPayload.preservedBlocks = preservedBlocks;
       resultPayload.preservedTaskLists = preservedTaskLists;
+      resultPayload.chunked = {
+        spanTokens: chunkedSpanTokens,
+        compared: chunkedCounts.compared as number,
+        equal: chunkedCounts.equal as number,
+        different: chunkedCounts.different as number,
+        failedAfterScan: chunkedCounts.failedAfterScan as number,
+        refusedBoth: chunkedCounts.refusedBoth as number,
+        retried: chunkedCounts.retried as number,
+        scanRefused: chunkedCounts.scanRefused as number,
+        notCompared: chunkedCounts.notCompared as number,
+      };
       resultPayload.cap = cap;
       resultPayload.skipped = skipped;
       resultPayload.truncated = skipped > 0;

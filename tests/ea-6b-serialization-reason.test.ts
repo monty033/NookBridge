@@ -35,6 +35,19 @@ const serializationStages = (total: number) => ({
   unclassified: total,
 });
 
+/** A chunked section that accounts for `total` notes and claims nothing else. */
+const chunkedCounts = (total: number) => ({
+  spanTokens: 4_096,
+  compared: total,
+  equal: total,
+  different: 0,
+  failedAfterScan: 0,
+  refusedBoth: 0,
+  retried: 0,
+  scanRefused: 0,
+  notCompared: 0,
+});
+
 const note = {
   id: "n_ea6b",
   title: "Synthetic",
@@ -226,6 +239,7 @@ describe("EA-6b — the census wire shape stays closed", () => {
       },
       preservedBlocks: 1,
       preservedTaskLists: 0,
+      chunked: chunkedCounts(2),
       cap: 500,
       skipped: 0,
       truncated: false,
@@ -262,6 +276,7 @@ describe("EA-6b — the census wire shape stays closed", () => {
       },
       preservedBlocks: 0,
       preservedTaskLists: 0,
+      chunked: chunkedCounts(1),
       cap: 500,
       skipped: 0,
       truncated: false,
@@ -289,6 +304,7 @@ describe("EA-6b — the census wire shape stays closed", () => {
       },
       preservedBlocks: 0,
       preservedTaskLists: 0,
+      chunked: chunkedCounts(1),
       cap: 500,
       skipped: 0,
       truncated: false,
@@ -319,6 +335,7 @@ describe("EA-6b — the census wire shape stays closed", () => {
       },
       preservedBlocks: 0,
       preservedTaskLists: 0,
+      chunked: chunkedCounts(1),
       cap: 500,
       skipped: 0,
       truncated: false,
@@ -346,6 +363,7 @@ describe("EA-6b — the census wire shape stays closed", () => {
       },
       preservedBlocks: 2,
       preservedTaskLists: 0,
+      chunked: chunkedCounts(1),
       cap: 500,
       skipped: 0,
       truncated: false,
@@ -395,6 +413,7 @@ describe("EA-6b — the census wire shape stays closed", () => {
       },
       preservedBlocks: 0,
       preservedTaskLists: 0,
+      chunked: chunkedCounts(codes.length),
       cap: 500,
       skipped: 0,
       truncated: false,
@@ -591,6 +610,7 @@ describe("EA-6b — a refusal that turns out to be over budget is not a serializ
         },
         preservedBlocks: census.preservedBlocks,
         preservedTaskLists: census.preservedTaskLists,
+        chunked: census.chunked,
         cap: census.cap,
         skipped: census.skipped,
         truncated: census.truncated,

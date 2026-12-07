@@ -160,13 +160,13 @@ export function createOperatorDiscoveryRuntime(
         peer,
       );
     },
-    editCensus: async ({ id }, peer) => {
+    editCensus: async ({ id, spanTokens }, peer) => {
       requirePeer(peer);
       if (census === undefined) throw new Error("census unavailable");
-      if (id === undefined) return census.corpus();
+      if (id === undefined) return census.corpus(spanTokens);
       const noteId = registry.resolve(id, peer);
       if (noteId === undefined) throw new OperatorWriteError("not_found");
-      const measured = await census.note(noteId, id);
+      const measured = await census.note(noteId, id, spanTokens);
       if (measured === undefined) throw new OperatorWriteError("not_found");
       return measured;
     },

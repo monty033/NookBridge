@@ -36,6 +36,7 @@ import {
 } from "../src/service/rpc-protocol.js";
 import {
   createNotesEditCensus,
+  DEFAULT_EDIT_CENSUS_SPAN_TOKENS,
   MAX_EDIT_CENSUS_NOTES_PER_RUN,
   NotesEditCensusUnavailableError,
 } from "../src/service/notes-edit-census.js";
@@ -260,6 +261,36 @@ describe("EA-2 — the census counts the synthetic corpus", () => {
     expect(result.cap).toBe(MAX_EDIT_CENSUS_NOTES_PER_RUN);
     expect(result.skipped).toBe(0);
     expect(result.truncated).toBe(false);
+    // The chunked comparison runs over the notes the census already visits:
+    // three accept and agree, one (the preserved/attr note) is refused after
+    // the scan by both sides with the same reason, and two are refused by the
+    // scan itself before a span exists.
+    expect(result.chunked).toEqual({
+      spanTokens: DEFAULT_EDIT_CENSUS_SPAN_TOKENS,
+      compared: 4,
+      equal: 3,
+      different: 0,
+      failedAfterScan: 1,
+      refusedBoth: 1,
+      retried: 0,
+      scanRefused: 2,
+      notCompared: 0,
+    });
+    // Counts only: no body, title or raw id crossed into the comparison.
+    const wire = JSON.stringify(result);
+    expect(wire).not.toContain("Synthetic");
+    expect(wire).not.toContain("n-strict");
+    expect(wire).not.toContain("alert");
+  });
+
+  it("echoes a requested span budget without changing any count", async () => {
+    const { runtime } = await startDaemon(SEEDS);
+    const { handler } = await censusHarness(runtime);
+    const baseline = await callCensus(handler, {});
+    const measured = await callCensus(handler, { spanTokens: 77 });
+
+    expect(measured.chunked.spanTokens).toBe(77);
+    expect(measured.chunked).toEqual({ ...baseline.chunked, spanTokens: 77 });
   });
 
   it("reports unknown visibility as unavailable, never as an empty corpus", async () => {
@@ -604,6 +635,139 @@ describe("EA-2 — a scoped census decides visibility for the named note", () =>
   });
 });
 
+/**
+ * The native chunked tests' retry fixture: a callout whose own byte cap is
+ * reached by its children's text, so the decode succeeds only on the second
+ * (whole-document) fold. Both decodes agree on the document.
+ */
+const tallPreserved = () => `<h4><span style="color:red">${"note ".repeat(800)}</span></h4>`;
+const oversizedCallout = () =>
+  `<div data-type="callout" data-variant="info">${`<p>${"word ".repeat(1400)}</p>`.repeat(9)}${tallPreserved().repeat(3)}</div>`;
+const retriedFixture = () =>
+  `<p>before</p>${tallPreserved()}<p>between</p>${oversizedCallout()}<p>after</p>${tallPreserved()}`;
+
+describe("EA-2 — the chunked comparison is counted", () => {
+  const CENSUS_HANDLE = `h_${"c".repeat(24)}`;
+  const snapshot = (id: string, data: string, locked = false) => ({
+    metadata: { id, locked, revision: `rev_${"0".repeat(32)}` },
+    content: { type: "tiptap" as const, data },
+  });
+
+  it("partitions every measured note and pins each bucket", async () => {
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [
+        { id: "n-equal" },
+        { id: "n-refused-after-scan" },
+        { id: "n-scan-refused" },
+        { id: "n-retried" },
+        { id: "n-locked" },
+      ],
+      readNoteSnapshot: async (id) => {
+        switch (id) {
+          case "n-equal":
+            return snapshot(id, STRICT);
+          // The scan reads every token, then the fold refuses the CRLF that the
+          // whole decode also refuses: a failure after the scan, same reason.
+          case "n-refused-after-scan":
+            return snapshot(id, "<p>a</p>\r\n");
+          // The scan raises before any range exists, so nothing was scanned.
+          case "n-scan-refused":
+            return snapshot(id, "<p>a</p></p>");
+          case "n-retried":
+            return snapshot(id, retriedFixture());
+          default:
+            // Locked: policy answers before any envelope is compared.
+            return snapshot(id, STRICT, true);
+        }
+      },
+    });
+
+    const result = await census.corpus();
+
+    expect(result.total).toBe(5);
+    expect(result.projection.locked).toBe(1);
+    expect(result.chunked).toEqual({
+      spanTokens: DEFAULT_EDIT_CENSUS_SPAN_TOKENS,
+      compared: 3,
+      equal: 2,
+      different: 0,
+      failedAfterScan: 1,
+      refusedBoth: 1,
+      retried: 1,
+      scanRefused: 1,
+      notCompared: 1,
+    });
+    // Every counted note is in exactly one of the three top buckets.
+    expect(result.chunked.compared + result.chunked.scanRefused + result.chunked.notCompared).toBe(
+      result.total,
+    );
+    expect(result.chunked.equal + result.chunked.different + result.chunked.failedAfterScan).toBe(
+      result.chunked.compared,
+    );
+    expect(() => serializeRpcResponse({ id: "r", ok: true, result } as never)).not.toThrow();
+    // Counts only: the bodies never enter the result.
+    const wire = JSON.stringify(result);
+    expect(wire).not.toContain("before");
+    expect(wire).not.toContain("Synthetic");
+  });
+
+  it("uses the requested span budget and echoes it", async () => {
+    const seen: number[] = [];
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [{ id: "n-budget" }],
+      readNoteSnapshot: async (id) => snapshot(id, STRICT),
+      compareChunked: (_envelope, _binding, options) => {
+        seen.push(options.spanTokens);
+        return { scanned: true, equal: true, retried: false };
+      },
+    });
+
+    expect((await census.corpus(77)).chunked.spanTokens).toBe(77);
+    expect((await census.note("n-budget", CENSUS_HANDLE, 88))?.chunked.spanTokens).toBe(88);
+    expect(seen).toEqual([77, 88]);
+  });
+
+  it("defaults the budget and refuses a budget that is not a positive whole number", async () => {
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [{ id: "n-default" }],
+      readNoteSnapshot: async (id) => snapshot(id, STRICT),
+      compareChunked: () => ({ scanned: true, equal: true, retried: false }),
+    });
+
+    expect((await census.corpus()).chunked.spanTokens).toBe(DEFAULT_EDIT_CENSUS_SPAN_TOKENS);
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(census.corpus(bad)).rejects.toBeInstanceOf(RangeError);
+      await expect(census.note("n-default", CENSUS_HANDLE, bad)).rejects.toBeInstanceOf(RangeError);
+    }
+  });
+
+  it("counts a divergence on an accepted chunked side as different", async () => {
+    // The real primitive cannot honestly produce this: C4c's contract is that
+    // two accepted documents are identical. So no fixture diverges; the
+    // aggregation of the one outcome the primitive forbids is pinned with a
+    // stub, and the real equal/failed-after-scan/scan-refused/retried rows
+    // above come from the primitive itself.
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [{ id: "n-diverges" }],
+      readNoteSnapshot: async (id) => snapshot(id, STRICT),
+      compareChunked: () => ({ scanned: true, equal: false, retried: false }),
+    });
+
+    const result = await census.corpus();
+    expect(result.chunked).toEqual({
+      spanTokens: DEFAULT_EDIT_CENSUS_SPAN_TOKENS,
+      compared: 1,
+      equal: 0,
+      different: 1,
+      failedAfterScan: 0,
+      refusedBoth: 0,
+      retried: 0,
+      scanRefused: 0,
+      notCompared: 0,
+    });
+  });
+});
+
 describe("EA-2 — the census is capped per run", () => {
   it("decodes at most the cap, in listing order, and reports the rest as skipped", async () => {
     expect(MAX_EDIT_CENSUS_NOTES_PER_RUN).toBe(500);
@@ -751,6 +915,17 @@ describe("EA-2 — the reasons bucket counts only refusal reasons", () => {
       },
       preservedBlocks: 0,
       preservedTaskLists: 0,
+      chunked: {
+        spanTokens: 4_096,
+        compared: 1,
+        equal: 1,
+        different: 0,
+        failedAfterScan: 0,
+        refusedBoth: 0,
+        retried: 0,
+        scanRefused: 0,
+        notCompared: 0,
+      },
     };
     const envelope = (result: object) => ({ id: "r", ok: true, result }) as never;
     expect(() => serializeRpcResponse(envelope(base))).not.toThrow();
@@ -885,6 +1060,17 @@ describe("EA-2 — the reasons bucket counts only refusal reasons", () => {
       },
       preservedBlocks: 0,
       preservedTaskLists: 0,
+      chunked: {
+        spanTokens: 4_096,
+        compared: 2,
+        equal: 2,
+        different: 0,
+        failedAfterScan: 0,
+        refusedBoth: 0,
+        retried: 0,
+        scanRefused: 0,
+        notCompared: 0,
+      },
     };
     const envelope = (result: object) => ({ id: "r", ok: true, result }) as never;
     expect(() => serializeRpcResponse(envelope(base))).not.toThrow();
@@ -937,6 +1123,26 @@ describe("EA-2 — the census is RPC-invisible", () => {
       frame({ id: "r", method: "notes.edit-census", params: { id: "h_abcdefghijklmnop" } }),
     );
     expect(parsed.method).toBe("notes.edit-census");
+
+    // The span budget is a closed, positive, bounded whole number.
+    expect(
+      parseRpcFrame(
+        frame({
+          id: "r",
+          method: "notes.edit-census",
+          params: { id: "h_abcdefghijklmnop", spanTokens: 77 },
+        }),
+      ).params,
+    ).toEqual({ id: "h_abcdefghijklmnop", spanTokens: 77 });
+    expect(
+      parseRpcFrame(frame({ id: "r", method: "notes.edit-census", params: { spanTokens: 1 } }))
+        .params,
+    ).toEqual({ spanTokens: 1 });
+    for (const spanTokens of [0, -1, 1.5, Number.NaN, 1_000_001]) {
+      expect(() =>
+        parseRpcFrame(frame({ id: "r", method: "notes.edit-census", params: { spanTokens } })),
+      ).toThrow();
+    }
 
     // The daemon handler's structural allowlist is the closed set that does NOT
     // contain it; the connection-level `isOperatorOnlyMethod` refusal follows
