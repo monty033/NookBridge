@@ -746,7 +746,10 @@ function coerceNoteContent(value: unknown): NotesnookReadOnlyNoteContent {
   const record = value as Record<string, unknown>;
   if ((record.type !== "html" && record.type !== "tiptap") || typeof record.data !== "string")
     throw readOnlyAdapterError("Notesnook read-only adapter: note content is invalid");
-  if (record.data.length === 0 || Buffer.byteLength(record.data, "utf8") > STORED_CONTENT_READ_BYTES)
+  if (
+    record.data.length === 0 ||
+    Buffer.byteLength(record.data, "utf8") > STORED_CONTENT_READ_BYTES
+  )
     throw readOnlyAdapterError("Notesnook read-only adapter: note content is invalid");
   if (/\p{Cc}/u.test(record.data))
     throw readOnlyAdapterError("Notesnook read-only adapter: note content is invalid");

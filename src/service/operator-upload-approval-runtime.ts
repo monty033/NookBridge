@@ -6,9 +6,7 @@
  * coordinator supplies the bounded count result and persists the approval.
  */
 
-import {
-  isNotesnookWriteContractError,
-} from "../core/notesnook-write-contract.js";
+import { isNotesnookWriteContractError } from "../core/notesnook-write-contract.js";
 import type {
   SyncApproveResult,
   SyncBlockingSummary,
@@ -74,7 +72,9 @@ export function createOperatorUploadApprovalRuntime(
       } catch (error) {
         if (error instanceof OperatorWriteError) throw error;
         if (isNotesnookWriteContractError(error)) {
-          throw new OperatorWriteError(error.code === "sync_failed" ? "sync_failed" : "invalid_request");
+          throw new OperatorWriteError(
+            error.code === "sync_failed" ? "sync_failed" : "invalid_request",
+          );
         }
         throw new OperatorWriteError("service_unavailable");
       }

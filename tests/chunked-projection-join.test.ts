@@ -36,9 +36,15 @@ function spanSizes(document: NoteDocumentV1, size: number): string[] {
 const mixed: NoteDocumentV1 = {
   version: 1,
   blocks: [
-    { type: "paragraph", inlines: [{ text: "paragraph with " }, { text: "bold", marks: ["bold"] }] },
+    {
+      type: "paragraph",
+      inlines: [{ text: "paragraph with " }, { text: "bold", marks: ["bold"] }],
+    },
     { type: "heading", level: 2, inlines: [{ text: "heading" }] },
-    { type: "bullet-list", items: [{ inlines: [{ text: "item a" }] }, { inlines: [{ text: "item b" }] }] },
+    {
+      type: "bullet-list",
+      items: [{ inlines: [{ text: "item a" }] }, { inlines: [{ text: "item b" }] }],
+    },
     { type: "blockquote", blocks: [{ type: "paragraph", inlines: [{ text: "quote" }] }] },
     { type: "code-block", language: "ts", text: "const a = 1;\nconst b = 2;" },
     { type: "paragraph", inlines: [] },

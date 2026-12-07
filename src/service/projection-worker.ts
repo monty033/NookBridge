@@ -136,7 +136,10 @@ const PROJECTION_WORKER_ENTRY_MISSING = "projection worker entry is missing from
  * file is the built output, `.ts` when the suite runs the sources.
  */
 export function projectionWorkerEntryUrl(moduleUrl: string = import.meta.url): URL {
-  return new URL(`./projection-worker-entry${moduleUrl.endsWith(".ts") ? ".ts" : ".js"}`, moduleUrl);
+  return new URL(
+    `./projection-worker-entry${moduleUrl.endsWith(".ts") ? ".ts" : ".js"}`,
+    moduleUrl,
+  );
 }
 
 /**
@@ -347,7 +350,9 @@ export function createProjectionWorkerHost(
     }
   }
 
-  const project = (input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined> => {
+  const project = (
+    input: ProjectStoredContentInput,
+  ): Promise<StoredContentProjection | undefined> => {
     if (closed) return Promise.resolve(undefined);
     if (now() < unavailableUntil) return Promise.resolve(undefined);
     return new Promise((resolve) => {

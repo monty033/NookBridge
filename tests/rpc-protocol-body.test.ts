@@ -59,9 +59,7 @@ describe("protocol 2 request body declarations", () => {
 
   it("parses a well-formed declaration only when the parser allows bodies", () => {
     const declaration = { field: "content", bytes: 128, sha256: SHA256 };
-    const request = createRpcFrameParser({ allowBody: true })(
-      frame(createWithBody(declaration)),
-    );
+    const request = createRpcFrameParser({ allowBody: true })(frame(createWithBody(declaration)));
     expect(request.body).toEqual(declaration);
     expect(request.params).toEqual({ title: "Title" });
     expect(Object.isFrozen(request.body)).toBe(true);
@@ -114,7 +112,12 @@ describe("request body wire bound", () => {
   it("does not classify a malformed declaration as a size refusal", () => {
     let thrown: unknown;
     try {
-      parser(frame({ ...(declaration(4) as object), body: { field: "content", bytes: 0, sha256: SHA256 } }));
+      parser(
+        frame({
+          ...(declaration(4) as object),
+          body: { field: "content", bytes: 0, sha256: SHA256 },
+        }),
+      );
     } catch (error) {
       thrown = error;
     }
@@ -267,13 +270,25 @@ describe("legacy response serializer", () => {
     // has to be serialisable on the legacy path or negotiation never starts.
     expect(
       decode(
-        serializeRpcResponse({ id: "probe", ok: true, result: { kind: "capabilities", protocol: 2 } }),
+        serializeRpcResponse({
+          id: "probe",
+          ok: true,
+          result: { kind: "capabilities", protocol: 2 },
+        }),
       ),
     ).toEqual({ id: "probe", ok: true, result: { kind: "capabilities", protocol: 2 } });
   });
 
   it.each([
-    ["an outgoing body", { id: "r", ok: true, result: { kind: "note" }, body: { field: "markdown", bytes: 4, sha256: SHA256 } }],
+    [
+      "an outgoing body",
+      {
+        id: "r",
+        ok: true,
+        result: { kind: "note" },
+        body: { field: "markdown", bytes: 4, sha256: SHA256 },
+      },
+    ],
     ["body_continue", { id: "r", ok: true, result: { kind: "body_continue", bytes: 4 } }],
   ] as const)("refuses %s without the protocol-2 policy", (_name, envelope) => {
     expect(() => serializeRpcResponse(envelope as unknown as RpcAnyResponseEnvelope)).toThrow(
