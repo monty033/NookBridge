@@ -320,6 +320,18 @@ function settle(): void {
   const active = session;
   if (active !== undefined && active.deferred !== undefined) fail(active.deferred);
 }
+/**
+ * Record a fault a scan or a range already chose, through the same severity rule
+ * as any other deferral.
+ *
+ * The reason arrives as data rather than as a literal, which is why this is a
+ * named helper: the source-level exhaustiveness check over `fail("…")` and
+ * `defer("…")` must still see every reason that is introduced at a literal
+ * site, and only plumbing may re-raise a reason it was handed.
+ */
+function mergeDeferred(reason: NativeFailureReason | undefined): void {
+  if (reason !== undefined) defer(reason);
+}
 /** Run a whole-document decode under the worst-fault rule. */
 function scanned<T>(run: () => T): T {
   const previous = session;
@@ -2306,6 +2318,128 @@ function spanTopLevel(content: HtmlNode[], spanNodes: number | undefined): HtmlN
   return spans;
 }
 
+/** What a decode knows before it reads any body. */
+interface DecodeInput {
+  readonly key: string;
+  readonly data: string;
+  readonly original: NotesnookStoredContent;
+}
+
+/**
+ * The envelope prologue every decode runs before it reads a body: the binding
+ * key, the snapshot walk, and the stored content an unedited echo hands back.
+ *
+ * Shared with the chunked entry point so that the two cannot classify an
+ * envelope, or a binding, differently from one another.
+ */
+function decodeInput(envelope: unknown, binding: NativeNoteBinding): DecodeInput {
+  const key = bindingKey(binding, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES);
+  const r = record(snapshot(envelope, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES), ["type", "data"]);
+  if ((r.type !== "html" && r.type !== "tiptap") || typeof r.data !== "string")
+    defer("envelope_shape");
+  // A string body under an unknown type is still scanned as markup, so its
+  // class is certified like any other; with no string body there is none.
+  const data = typeof r.data === "string" ? r.data : "";
+  const original = bounded(
+    { type: r.type as NotesnookStoredContent["type"], data },
+    MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
+  );
+  return { key, data, original };
+}
+
+/** One fold's document and the carried state a context keeps. */
+interface Folded {
+  readonly document: NoteDocumentV1;
+  readonly payloads: Map<string, string>;
+  readonly blocks: readonly BlockRecord[];
+}
+
+/**
+ * Fold consecutive spans of whole top-level nodes through the installed decode
+ * session.
+ *
+ * This is the only decode path for blocks. The carried state — the text budget,
+ * the minted payloads (whose `Map.size` is the opaque ordinal) and the per-block
+ * records — is reset once here and accumulated across spans, so a span boundary
+ * is a scheduling decision and nothing else. The caller supplies the spans; how
+ * they were produced is not this function's concern, which is what lets the
+ * whole parse and the range parse share it.
+ */
+function foldSpans(key: string, spans: readonly HtmlNode[][], mintText: boolean): Folded {
+  const active = session!;
+  active.textBudget.remaining = MAX_NOTE_DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES;
+  active.payloads.clear();
+  active.blocks.length = 0;
+  const blocks: NoteBlock[] = [];
+  for (const span of spans) {
+    // Pushed one at a time, not spread: `push(...blocks)` throws RangeError
+    // past ~120k arguments, and #337 raises the node caps past that.
+    for (const block of decodeBlocks(
+      span,
+      active.payloads,
+      key,
+      true,
+      active.blocks,
+      active.textBudget,
+      mintText,
+    )) {
+      blocks.push(block);
+    }
+  }
+  const document: NoteDocumentV1 = { version: 1, blocks };
+  return { document, payloads: active.payloads, blocks: active.blocks };
+}
+
+/**
+ * Fold, validate, retry once without readable text on a bound failure, and
+ * record the context the serializer reads.
+ *
+ * Readable `text` is minted first, on the assumption that the note fits. A
+ * container whose own byte cap is now reached by its children's text would make
+ * `validated` reject a document the decoder itself produced, so the decode is
+ * retried once with the text left out. The retry depends only on the input (the
+ * held spans are re-folded, never re-read), so the read decode and the write
+ * decode still agree. `retried` reports that the accepted document came from
+ * the second fold.
+ */
+function finishDecode(
+  key: string,
+  spans: readonly HtmlNode[][],
+  container: string | undefined,
+  original: NotesnookStoredContent,
+): {
+  readonly document: NoteDocumentV1;
+  readonly context: NativeNoteContext;
+  readonly retried: boolean;
+} {
+  let built = foldSpans(key, spans, true);
+  let retried = false;
+  try {
+    validated(built.document);
+  } catch (error) {
+    // Only a bound failure can be caused by the text itself: a container's
+    // byte cap counts its children, and readable text makes children big.
+    const boundExceeded =
+      error instanceof NoteDocumentNativeError && error.reason === "document_bounds_exceeded";
+    if (!boundExceeded) throw error;
+    built = foldSpans(key, spans, false);
+    validated(built.document);
+    retried = true;
+  }
+  const { document, payloads, blocks } = built;
+  const context: NativeNoteContext = Object.freeze({ version: 1 });
+  contexts.set(context, {
+    binding: key,
+    original,
+    container,
+    baseline: fingerprint(document),
+    refs: references(document),
+    payloads,
+    blocks,
+  });
+  return { document, context, retried };
+}
+
 export function decodeNoteDocumentNative(
   envelope: unknown,
   binding: NativeNoteBinding,
@@ -2313,26 +2447,15 @@ export function decodeNoteDocumentNative(
    * How many top-level nodes (including whitespace text nodes) go into one fold
    * step. Omitted, `undefined` or a value that is not a positive safe integer
    * means the whole document is a single span, which is what every production
-   * caller gets today; this exists so tests can prove the fold, and C3 will take
+   * caller gets today; this exists so tests can prove the fold, and C4 takes
    * explicit boundaries instead. A scheduling size is never a refusal: every
    * valid value decodes the same document.
    */
   spanNodes?: number,
 ): { readonly document: NoteDocumentV1; readonly context: NativeNoteContext } {
   return scanned(() => {
-    const key = bindingKey(binding, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES);
-    const r = record(snapshot(envelope, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES), ["type", "data"]);
-    if ((r.type !== "html" && r.type !== "tiptap") || typeof r.data !== "string")
-      defer("envelope_shape");
-    // A string body under an unknown type is still scanned as markup, so its
-    // class is certified like any other; with no string body there is none.
-    const data = typeof r.data === "string" ? r.data : "";
-    const original = bounded(
-      { type: r.type as NotesnookStoredContent["type"], data },
-      MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
-    );
-    const nodes = parseHtml(data);
-    const roots = elements(nodes);
+    const { key, data, original } = decodeInput(envelope, binding);
+    const roots = elements(parseHtml(data));
     if (!roots.length && data.trim()) defer("document_without_blocks");
     let content: HtmlNode[] = roots;
     let container: string | undefined;
@@ -2348,75 +2471,222 @@ export function decodeNoteDocumentNative(
       content = roots[0]!.children;
       container = roots[0]!.open;
     }
-    // Readable `text` is minted first, on the assumption that the note fits.
-    // A container whose own byte cap is now reached by its children's text
-    // would make `validated` reject a document the decoder itself produced, so
-    // the decode is retried once with the text left out. The retry depends only
-    // on the input, so the read decode and the write decode still agree.
-    //
-    // The fold is the only decode path. With no span size the body is one span,
-    // which is what every production caller gets today; the parameter is a test
-    // seam for the fold, not the shape the scanner will produce (that is a run of
-    // whole blocks whose counted nodes fit a budget). The carried state — the
-    // text budget, the minted payloads and the per-block records — is accumulated
-    // across spans, so folding cannot disagree with a single pass.
-    //
-    // Not all of C2 is here. Section 6 of the design also lists a per-block
-    // mintText retry (the one below re-runs every span, which a span-per-job
-    // reader cannot do), the codec profile as a parameter, and a census
-    // comparison of the whole projection against the folded one. C3/C4 need the
-    // first before they can use the fold.
-    const active = session!;
-    const fold = (mintText: boolean, spans: readonly HtmlNode[][]) => {
-      active.textBudget.remaining = MAX_NOTE_DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES;
-      active.payloads.clear();
-      active.blocks.length = 0;
-      const blocks: NoteBlock[] = [];
-      for (const span of spans) {
-        // Pushed one at a time, not spread: `push(...blocks)` throws RangeError
-        // past ~120k arguments, and #337 raises the node caps past that.
-        for (const block of decodeBlocks(
-          span,
-          active.payloads,
-          key,
-          true,
-          active.blocks,
-          active.textBudget,
-          mintText,
-        )) {
-          blocks.push(block);
-        }
-      }
-      const document: NoteDocumentV1 = { version: 1, blocks };
-      return { document, payloads: active.payloads, blocks: active.blocks };
-    };
-    const spans = spanTopLevel(content, spanNodes);
-    let built = fold(true, spans);
-    try {
-      validated(built.document);
-    } catch (error) {
-      // Only a bound failure can be caused by the text itself: a container's
-      // byte cap counts its children, and readable text makes children big.
-      const boundExceeded =
-        error instanceof NoteDocumentNativeError && error.reason === "document_bounds_exceeded";
-      if (!boundExceeded) throw error;
-      built = fold(false, spans);
-      validated(built.document);
-    }
-    const { document, payloads, blocks } = built;
-    const context: NativeNoteContext = Object.freeze({ version: 1 });
-    contexts.set(context, {
-      binding: key,
-      original,
+    const { document, context } = finishDecode(
+      key,
+      spanTopLevel(content, spanNodes),
       container,
-      baseline: fingerprint(document),
-      refs: references(document),
-      payloads,
-      blocks,
-    });
+      original,
+    );
     return Object.freeze({ document, context });
   });
 }
+
+/** How the chunked decode schedules its own work. Neither option is a refusal of a body. */
+export interface NativeChunkedDecodeOptions {
+  /**
+   * Scan budget in tokens. Omitted, zero or non-positive means one span: a scan
+   * budget is a scheduling quantity, and a caller that computes zero has merely
+   * failed to cap anything.
+   */
+  readonly spanTokens?: number;
+  /**
+   * Tokens one scan step may consume before the scan yields; omitted means one
+   * step. A value that is not a positive safe integer raises a `RangeError`
+   * before any body is read.
+   */
+  readonly stepTokens?: number;
+}
+
+/**
+ * A chunked decode's outcome, including the observations `compareChunkedProjection`
+ * counts and the entry point itself discards.
+ */
+interface ChunkedOutcome {
+  readonly document?: NoteDocumentV1;
+  readonly context?: NativeNoteContext;
+  readonly reason?: NativeFailureReason;
+  /**
+   * True when the scan finished and handed its spans back; false when the decode
+   * refused before or during the scan.
+   */
+  readonly scanned: boolean;
+  /** True when the accepted document came from the whole-document retry. */
+  readonly retried: boolean;
+}
+
+/**
+ * Scan the body, parse every range into the nodes a whole-body parse gives, then
+ * fold the held ranges in order through one decode session.
+ *
+ * The scan is driven by its handle inside this decode's session, never by
+ * `scanNativeSpans`: that wrapper opens its own session and settles the scan's
+ * fault before any block work, so a later `document_bounds_exceeded` would
+ * answer with the scan's tolerant reason instead of the decoder's worse one.
+ *
+ * Faults merge in body order across the three supplies: the scan's deferred
+ * fault first (it read every token), then each range's in order. `defer` records
+ * the first of equal severity, so a fault a range restates — including the
+ * container's opening tag, which every range rebuilds — can only tie, never
+ * replace.
+ */
+function chunkedOutcome(
+  envelope: unknown,
+  binding: NativeNoteBinding,
+  options: NativeChunkedDecodeOptions,
+): ChunkedOutcome {
+  const { spanTokens, stepTokens = Number.POSITIVE_INFINITY } = options;
+  // A zero or fractional step is the caller's mistake, not the body's, exactly
+  // as in `scanNativeSpans`. Checked before a session opens because `guard`
+  // would otherwise class it as the body's unclassified internal failure.
+  if (
+    stepTokens !== Number.POSITIVE_INFINITY &&
+    (!Number.isSafeInteger(stepTokens) || stepTokens <= 0)
+  )
+    throw new RangeError("a step must consume a positive whole number of tokens");
+  let scannedSpans = false;
+  try {
+    const decoded = scanned(() => {
+      const { key, data, original } = decodeInput(envelope, binding);
+      const scan = startNativeSpanScan(data, spanTokens ?? 0);
+      while (!scan.step(stepTokens));
+      const found = scan.take();
+      scannedSpans = true;
+      // Body order across the three supplies: the scan's own tolerated fault
+      // first (it read every token), then each range's in order, with `defer`
+      // keeping the first of equal severity. A range restates the container's
+      // opening-tag fault, so where ranges exist the scan's copy usually ties;
+      // with no spans at all — a container with a tolerated attribute and no
+      // entries — the scan's copy is the only one, and dropping it would accept
+      // a body the whole decode refuses. The order matters most for C4d, where
+      // the scan and the ranges are separate work and arrival order must not
+      // decide.
+      mergeDeferred(found.deferred);
+      // The decoder's own `document_without_blocks` condition, kept beside the
+      // scan's: a body with text and no entry is refused by both, and the two
+      // reasons are the same class, so this can only tie the scan's copy. It
+      // still has to run because the scan's condition is about a raw text run
+      // while the decoder's is about an element root, and they must not drift.
+      if (found.container === undefined && !found.spans.length && data.trim())
+        defer("document_without_blocks");
+      // The scan reported offsets, not an element. Its container test is the
+      // decoder's (`isDocumentContainer`), so these are exactly the bytes the
+      // whole decode keeps as `roots[0].open`.
+      const container =
+        found.container === undefined
+          ? undefined
+          : data.slice(found.container.start, found.container.openEnd);
+      const spans: HtmlNode[][] = [];
+      for (let index = 0; index < found.spans.length; index++) {
+        // One range per span: the shape C4d hands a span job. Parsing happens
+        // here and folding after the loop, both inside the one session, which is
+        // what carries the text budget, the payload ordinals and the block
+        // records across the boundary.
+        const range = parseNativeRanges(data, found, { from: index, to: index + 1 });
+        spans.push(range.nodes);
+        mergeDeferred(range.deferred);
+      }
+      const { document, context, retried } = finishDecode(key, spans, container, original);
+      return Object.freeze({ document, context, retried });
+    });
+    return {
+      document: decoded.document,
+      context: decoded.context,
+      scanned: scannedSpans,
+      retried: decoded.retried,
+    };
+  } catch (error) {
+    if (!(error instanceof NoteDocumentNativeError)) throw error;
+    return { reason: error.reason, scanned: scannedSpans, retried: false };
+  }
+}
+
+/**
+ * Same result shape and same refusals as `decodeNoteDocumentNative`, produced by
+ * scanning the body, parsing every range first, then folding them in order
+ * through one decode session.
+ *
+ * The ranges are held as nodes and folded after the last one is parsed, not
+ * streamed: the whole-document `mintText` retry folds the same nodes a second
+ * time, and re-scanning or re-parsing for it would decode different bytes.
+ * C4d's span-per-job reader cannot keep that shape, which is why the per-block
+ * retry (owner decision 6) belongs there.
+ *
+ * This is not called by production until C4d: every write and preimage decode
+ * still takes the whole body as one span, so this path is proven equal before it
+ * is used rather than changed under the edit contract.
+ */
+export function decodeNoteDocumentNativeChunked(
+  envelope: unknown,
+  binding: NativeNoteBinding,
+  options: NativeChunkedDecodeOptions = {},
+): { readonly document: NoteDocumentV1; readonly context: NativeNoteContext } {
+  const outcome = chunkedOutcome(envelope, binding, options);
+  if (outcome.reason !== undefined) throw new NoteDocumentNativeError(outcome.reason);
+  return Object.freeze({ document: outcome.document!, context: outcome.context! });
+}
+
+/** Counts only; never content. Everything a census needs, nothing a note holds. */
+export interface ChunkedProjectionComparison {
+  /** True when the chunked decode got past the scan; false when the scan refused. */
+  readonly scanned: boolean;
+  /** True only when both decodes accepted the body and their canonical document JSON is identical. */
+  readonly equal: boolean;
+  /** The whole decode's refusal reason, present only when it refused. */
+  readonly whole?: NativeFailureReason;
+  /** The chunked decode's refusal reason, present only when it refused. */
+  readonly chunked?: NativeFailureReason;
+  /**
+   * True when the chunked decode was accepted only after the whole-document
+   * `mintText` retry. This is an upper bound on the notes a per-block retry
+   * could change; it is not that count.
+   */
+  readonly retried: boolean;
+}
+
+/**
+ * Compare the whole decode with the scanned, range-folded one, as counts only.
+ *
+ * Measured on the same envelope and binding, so both sides mint the same opaque
+ * tokens. `equal` is true only when both accept and their canonical document
+ * JSON is identical (the same normalisation the context baseline uses); it is
+ * not a digest, and it covers the document only, never the context, payloads or
+ * container, so every call serialises both documents in full on top of the two
+ * decodes. A body that neither can decode is a refusal, not a difference, and is
+ * reported as its reasons. A `stepTokens` that is not a positive whole number
+ * raises `RangeError` from the chunked side before any body is read, exactly as
+ * the decode options say, so a census caller must not pass a computed zero.
+ *
+ * This is the primitive the operator census will call once C4d makes it
+ * actionable; it has no production caller yet, because a measurement nobody can
+ * act on is not worth a contract change.
+ */
+export function compareChunkedProjection(
+  envelope: unknown,
+  binding: NativeNoteBinding,
+  options: NativeChunkedDecodeOptions = {},
+): ChunkedProjectionComparison {
+  let whole: NativeFailureReason | undefined;
+  let wholeDocument: NoteDocumentV1 | undefined;
+  try {
+    wholeDocument = decodeNoteDocumentNative(envelope, binding).document;
+  } catch (error) {
+    if (!(error instanceof NoteDocumentNativeError)) throw error;
+    whole = error.reason;
+  }
+  const chunked = chunkedOutcome(envelope, binding, options);
+  const equal =
+    whole === undefined &&
+    chunked.reason === undefined &&
+    fingerprint(wholeDocument!) === fingerprint(chunked.document!);
+  return {
+    scanned: chunked.scanned,
+    equal,
+    ...(whole === undefined ? {} : { whole }),
+    ...(chunked.reason === undefined ? {} : { chunked: chunked.reason }),
+    retried: chunked.retried,
+  };
+}
+
 function renderInline(inlines: readonly NoteInline[]): string {
   return canonicalRuns(inlines)
     .map((run) => {
