@@ -20,12 +20,30 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
-import { opaquePlaceholderKeyBytes } from "../core/note-document-native.js";
+import {
+  createNativeFoldRecord,
+  mergeNativeSpanFaults,
+  opaquePlaceholderKeyBytes,
+  type NativeFailureReason,
+  type NativeFoldRecord,
+  type NativeSpanScanResult,
+} from "../core/note-document-native.js";
+import type {
+  NoteDocumentErrorCode,
+  NoteDocumentSerializationStage,
+} from "../core/note-document.js";
 import type {
   ProjectStoredContentInput,
   StoredContentProjection,
 } from "./stored-content-projection.js";
-import type { ProjectionWorkerReply } from "./projection-worker-entry.js";
+import type {
+  JobRefusalReply,
+  ProjectionWorkerReply,
+  ScanJobInput,
+  ScanJobReply,
+  SpanJobInput,
+  SpanJobReply,
+} from "./projection-worker-entry.js";
 
 /** Why a worker ended. Closed vocabulary: no message, stack, or payload. */
 export type ProjectionWorkerExitReason = "timeout" | "heap" | "crash";
@@ -99,9 +117,66 @@ export interface ProjectionWorkerHost {
    * worker problem is not a request fault.
    */
   project(input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined>;
+  /**
+   * Read one row as a scan job followed by one span job per span. Additive and
+   * unwired: production still calls `project`.
+   *
+   * A native refusal is a job answer (`{ok:false, reason}`). A worker that
+   * cannot answer any job — timed out, died, breaker open — rejects with
+   * `ProjectionWorkerUnavailableError`, which carries no note data; the caller
+   * treats it exactly as `undefined` from `project`. A refusal is never a
+   * death, and a death here counts exactly one death in the same breaker a
+   * project job uses, so it changes nothing about how `project` reads behave.
+   */
+  projectChunked(
+    input: ProjectStoredContentInput,
+    options?: ChunkedProjectionOptions,
+  ): Promise<ChunkedProjectionOutcome>;
   /** Drain the in-flight job, then stop the worker. */
   shutdown(): Promise<void>;
 }
+
+/** The worker could not answer a chunked read. Fixed message, never note data. */
+export class ProjectionWorkerUnavailableError extends Error {
+  constructor() {
+    super("projection worker unavailable");
+    this.name = "ProjectionWorkerUnavailableError";
+  }
+}
+
+/** How a chunked read schedules its jobs. Neither option is a refusal of a body. */
+export interface ChunkedProjectionOptions {
+  /** Scan budget in tokens; omitted or zero means one span. */
+  readonly spanTokens?: number;
+  /**
+   * Tokens one scan step may consume. Omitted or `Infinity` means one step,
+   * exactly as the scan and the chunked decode read it; zero, negative,
+   * fractional and `NaN` are caller errors.
+   */
+  readonly stepTokens?: number;
+}
+
+/** One span's Markdown piece. A missing piece is a per-span signal, not a verdict. */
+export interface ChunkedSpanMarkdown {
+  /** The piece's bytes, owned by this thread. Undefined when the serializer refused it. */
+  readonly markdown: Uint8Array | undefined;
+  readonly serializationReason?: NoteDocumentErrorCode | "unclassified";
+  readonly serializationStage?: NoteDocumentSerializationStage;
+}
+
+/**
+ * What one chunked read produced. The document is not among it: the pieces are
+ * the Markdown, and C4d-4 decides the strict/fallback verdict and joins them.
+ */
+export type ChunkedProjectionOutcome =
+  | {
+      readonly ok: true;
+      /** Span order. */
+      readonly pieces: readonly ChunkedSpanMarkdown[];
+      /** The carried record after the last span; its fault already decided `ok`. */
+      readonly record: NativeFoldRecord;
+    }
+  | { readonly ok: false; readonly reason: NativeFailureReason };
 
 const DEFAULT_ENTRY_URL = projectionWorkerEntryUrl();
 const DEFAULT_JOB_TIMEOUT_MS = 8_000;
@@ -175,10 +250,36 @@ function startRealWorker(
 
 interface ParkedJob {
   readonly id: number;
-  readonly input: ProjectStoredContentInput;
+  readonly kind: ProjectionJobKind;
+  readonly input: ProjectionJobInput;
   /** Set when the job is dispatched: waiting in the queue must not spend it. */
   deadline: number;
-  settle(projection: StoredContentProjection | undefined): void;
+  settle(reply: ProjectionJobReply | undefined): void;
+}
+
+type ProjectionJobKind = "project" | "scan" | "span";
+type ProjectionJobInput = ProjectStoredContentInput | ScanJobInput | SpanJobInput;
+type ProjectionJobReply = ProjectionWorkerReply | ScanJobReply | SpanJobReply | JobRefusalReply;
+
+/** The old project answer: an unusable reply is no answer, exactly as before. */
+function projectionOf(reply: ProjectionJobReply | undefined): StoredContentProjection | undefined {
+  if (reply === undefined || !("projection" in reply) || reply.ok !== true) return undefined;
+  return reply.projection;
+}
+
+/**
+ * The row's own string body, for cutting span jobs out of it. The descriptor
+ * walk never invokes an accessor: a getter must not run on this thread just
+ * because a read is being split. The worker's scan still runs the envelope
+ * prologue; if this string ever differed from the one it scanned, the scan
+ * would have returned no spans or `parseRange` would refuse `internal_failure`,
+ * so it can never make the fold decode different bytes.
+ */
+function storedBody(envelope: unknown): string {
+  if (envelope === null || typeof envelope !== "object") return "";
+  const descriptor = Object.getOwnPropertyDescriptor(envelope, "data");
+  if (descriptor === undefined || !("value" in descriptor)) return "";
+  return typeof descriptor.value === "string" ? descriptor.value : "";
 }
 
 export function createProjectionWorkerHost(
@@ -235,13 +336,13 @@ export function createProjectionWorkerHost(
     timer = undefined;
   };
 
-  const settleCurrent = (projection: StoredContentProjection | undefined): void => {
+  const settleCurrent = (reply: ProjectionJobReply | undefined): void => {
     const job = inFlight;
     inFlight = undefined;
     clearTimer();
     const release = releaseJobDone;
     releaseJobDone = undefined;
-    job?.settle(projection);
+    job?.settle(reply);
     release?.();
   };
 
@@ -270,10 +371,13 @@ export function createProjectionWorkerHost(
 
   const onReply = (message: unknown): void => {
     if (typeof message !== "object" || message === null) return;
-    const reply = message as Partial<ProjectionWorkerReply>;
+    const reply = message as { readonly id?: unknown; readonly kind?: unknown };
     const job = inFlight;
     if (job === undefined || reply.id !== job.id) return;
-    settleCurrent(reply.ok === true ? reply.projection : undefined);
+    // A project reply has no kind, as it never has; the chunked kinds must name
+    // their own, so a mismatched answer cannot settle a job it did not do.
+    if (job.kind !== "project" && reply.kind !== job.kind) return;
+    settleCurrent(reply as ProjectionJobReply);
     dispatch();
   };
 
@@ -344,7 +448,13 @@ export function createProjectionWorkerHost(
       Math.max(1, job.deadline - now()),
     );
     try {
-      started.postMessage({ id: job.id, input: job.input });
+      // The project job keeps its original shape: no discriminant, so a host
+      // and a worker from different commits still agree.
+      started.postMessage(
+        job.kind === "project"
+          ? { id: job.id, input: job.input }
+          : { kind: job.kind, id: job.id, input: job.input },
+      );
     } catch {
       noteDeath("crash");
     }
@@ -356,9 +466,123 @@ export function createProjectionWorkerHost(
     if (closed) return Promise.resolve(undefined);
     if (now() < unavailableUntil) return Promise.resolve(undefined);
     return new Promise((resolve) => {
-      queue.push({ id: nextId++, input, deadline: 0, settle: resolve });
+      queue.push({
+        id: nextId++,
+        kind: "project",
+        input,
+        deadline: 0,
+        settle: (reply) => resolve(projectionOf(reply)),
+      });
       dispatch();
     });
+  };
+
+  /** One job of a chunked read. `undefined` means the worker gave no answer. */
+  const runJob = <R extends ProjectionJobReply>(
+    kind: "scan" | "span",
+    input: ScanJobInput | SpanJobInput,
+  ): Promise<R | undefined> => {
+    if (closed || now() < unavailableUntil) return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+      queue.push({
+        id: nextId++,
+        kind,
+        input,
+        deadline: 0,
+        settle: (reply) => resolve(reply as R | undefined),
+      });
+      dispatch();
+    });
+  };
+
+  const projectChunked = async (
+    input: ProjectStoredContentInput,
+    options: ChunkedProjectionOptions = {},
+  ): Promise<ChunkedProjectionOutcome> => {
+    const { spanTokens = 0, stepTokens } = options;
+    // The same caller-error rule the scan applies, but before a job is posted:
+    // `Infinity` is the scan's "one step" sentinel, and a zero step is a
+    // deliberate slicing request that could consume no token.
+    if (
+      stepTokens !== undefined &&
+      stepTokens !== Number.POSITIVE_INFINITY &&
+      (!Number.isSafeInteger(stepTokens) || stepTokens <= 0)
+    )
+      throw new RangeError("a step must consume a positive whole number of tokens");
+
+    const scanReply = await runJob<ScanJobReply | JobRefusalReply>("scan", {
+      envelope: input.envelope,
+      binding: input.binding,
+      spanTokens,
+      ...(stepTokens === undefined ? {} : { stepTokens }),
+    });
+    if (scanReply === undefined) throw new ProjectionWorkerUnavailableError();
+    if (scanReply.ok !== true) {
+      if (scanReply.reason !== undefined) return { ok: false, reason: scanReply.reason };
+      // A refusal without a closed reason is outside the job's contract; it is
+      // not an answer a read may turn into a verdict.
+      throw new ProjectionWorkerUnavailableError();
+    }
+
+    const scan: NativeSpanScanResult = scanReply.scan;
+    const body = storedBody(input.envelope);
+    const open =
+      scan.container === undefined ? "" : body.slice(scan.container.start, scan.container.openEnd);
+    // The scan's fault seeds the carried record, exactly as the by-span driver's
+    // initial record does; each span then restates the container's fault, which
+    // can only tie.
+    let record: NativeFoldRecord = { ...createNativeFoldRecord(), deferred: scan.deferred };
+    const pieces: ChunkedSpanMarkdown[] = [];
+    const deferredBySpan = new Map<number, NativeFailureReason | undefined>();
+
+    for (let index = 0; index < scan.spans.length; index += 1) {
+      const span = scan.spans[index]!;
+      const bytes = body.slice(span.start, span.end);
+      const localBody = open + bytes;
+      // The one-span scan is rebased onto the buffer; `tokens` and `count` are
+      // the scan's, so the range parse starts at the same token as the whole one.
+      const container =
+        scan.container === undefined ? undefined : { start: 0, openEnd: open.length };
+      const localScan: NativeSpanScanResult = {
+        container,
+        spans: [{ ...span, start: open.length, end: open.length + bytes.length }],
+        deferred: undefined,
+      };
+      // `postMessage` clones the record (and the body slice); the worker gets
+      // its own copy and this read never sees a mutation.
+      const reply = await runJob<SpanJobReply | JobRefusalReply>("span", {
+        body: localBody,
+        binding: input.binding,
+        container,
+        span: localScan.spans[0]!,
+        fold: record,
+      });
+      if (reply === undefined) throw new ProjectionWorkerUnavailableError();
+      if (reply.ok !== true) {
+        if (reply.reason !== undefined) return { ok: false, reason: reply.reason };
+        throw new ProjectionWorkerUnavailableError();
+      }
+      deferredBySpan.set(index, reply.deferred);
+      pieces.push({
+        markdown: reply.markdown,
+        ...(reply.serializationReason === undefined
+          ? {}
+          : { serializationReason: reply.serializationReason }),
+        ...(reply.serializationStage === undefined
+          ? {}
+          : { serializationStage: reply.serializationStage }),
+      });
+      record = reply.record;
+    }
+
+    // Body order, not arrival: the scan's copy first, then spans by index.
+    const merged = mergeNativeSpanFaults(scan.deferred, deferredBySpan);
+    // The by-span driver settles the record's fault from that merge, not from
+    // the last span's own accumulation. On an accepted read it is undefined; on
+    // a refused one the read returns the reason instead of the record.
+    const settled: NativeFoldRecord = { ...record, deferred: merged };
+    if (merged !== undefined) return { ok: false, reason: merged };
+    return { ok: true, pieces: Object.freeze(pieces), record: settled };
   };
 
   const shutdown = async (): Promise<void> => {
@@ -369,5 +593,5 @@ export function createProjectionWorkerHost(
     stopWorker();
   };
 
-  return Object.freeze({ project, shutdown });
+  return Object.freeze({ project, projectChunked, shutdown });
 }
