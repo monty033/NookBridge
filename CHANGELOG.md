@@ -103,6 +103,12 @@ release entries describe the supported boundary at the time of the release.
 
 ### Fixed
 
+- The systemd installer created `/var/lib/nookbridge` mode 0750 while the unit it
+  installs declares `StateDirectoryMode=0700`, so a fresh install's state
+  directory changed mode at the first service start. The installer now writes
+  the unit's mode. Provisioning and sync run as the service user, recovery has
+  to run as that user or as root, and every state file inside is already mode
+  0600, so the private group's group bits had no user.
 - An operator request refused after the caller is admitted is now attributable
   in the daemon log. The reply code alone could not distinguish "the daemon
   never built that capability" from "it built it and the call failed" — both

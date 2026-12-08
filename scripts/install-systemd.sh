@@ -514,8 +514,18 @@ install_artifact() {
   chmod o+x "$ETC_DIR"
   if [ -z "${NOOKBRIDGE_FAKE_ROOT:-}" ]; then
     chown "$SERVICE_USER:$PRIVATE_GROUP" "$STATE_DIR" "$RUNTIME_DIR"
-    chmod 0750 "$STATE_DIR" "$RUNTIME_DIR"
   fi
+  # Each directory carries the mode its unit declaration names, so the first
+  # start does not change what the installer wrote.  The state directory is 0700
+  # (StateDirectoryMode=): only the service user and root touch it, and every
+  # state file inside is mode 0600.  The runtime directory is 0750
+  # (RuntimeDirectoryMode=): the socket group needs to traverse it to reach the
+  # sockets inside, and since it holds only those sockets the read bit that
+  # comes with 0750 exposes nothing.  These run in fake-root mode too, so the
+  # contract test can compare the modes the installer writes with the ones the
+  # unit declares; only the chown needs root.
+  chmod 0700 "$STATE_DIR"
+  chmod 0750 "$RUNTIME_DIR"
   activate_release "$version" "$release_dir"
   transaction_activated=1
   write_service_config

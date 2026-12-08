@@ -77,7 +77,7 @@ is deleted by the installer.
   settings.json            optional, mode 0640
   db-key                   optional, mode 0400
   installer-state.json
-/var/lib/nookbridge/       daemon state, mode 0750 at install, 0700 once started
+/var/lib/nookbridge/       daemon state, mode 0700 at install and after start
 /run/nookbridge/           runtime directory, mode 0750
 ```
 
@@ -109,10 +109,14 @@ The installer creates three groups:
 | `nookbridge-operators` | the operator listener — every operator method, reads and mutations alike |
 
 `/var/lib/nookbridge` is created by the installer as `nookbridge:nookbridge`
-mode 0750. When the service starts, systemd re-owns it to
-`nookbridge:nookbridge-clients` and sets mode 0700 from the unit's `Group=` and
-`StateDirectoryMode=`. State files are created mode 0600 either way, so the
-group grants no read of their contents.
+mode 0700, the same mode the unit's `StateDirectoryMode=` declares, so the first
+start does not change it. Systemd re-owns it to
+`nookbridge:nookbridge-clients` at start from the unit's `Group=` and keeps mode
+0700. State files are created mode 0600 as well. Provisioning and sync run as
+the `nookbridge` user through the installed wrappers, and recovery has to run as
+that user or as root because it opens those 0600 files, so nothing outside the
+owner and root needs to traverse the directory, and the private group's group
+bits had no user.
 
 `nookbridge-operators` is created but nobody is added to it. That is deliberate:
 membership is what allows a peer to reach the operator listener at all - reads
