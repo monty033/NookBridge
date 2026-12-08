@@ -89,6 +89,15 @@ export interface ProjectionWorkerHostOptions {
   readonly audit?: (event: ProjectionWorkerAuditEvent) => void;
   readonly now?: () => number;
   /**
+   * Injected by tests to observe the read-deadline timer. Defaults to
+   * `node:timers`; the per-job timeout timer is unaffected.
+   */
+  readonly setDeadlineTimer?: (
+    callback: () => void,
+    delayMs: number,
+  ) => ReturnType<typeof setTimer>;
+  readonly clearDeadlineTimer?: (handle: ReturnType<typeof setTimer>) => void;
+  /**
    * How long one job may take, measured from its dispatch. The caller derives it
    * from the request deadline less a margin, so it keeps one projection from
    * consuming a request's whole budget; it bounds the projection, not the
@@ -144,7 +153,7 @@ export class ProjectionWorkerUnavailableError extends Error {
   }
 }
 
-/** How a chunked read schedules its jobs. Neither option is a refusal of a body. */
+/** How a chunked read schedules its jobs. None of these options refuses a body. */
 export interface ChunkedProjectionOptions {
   /** Scan budget in tokens; omitted or zero means one span. */
   readonly spanTokens?: number;
@@ -154,6 +163,21 @@ export interface ChunkedProjectionOptions {
    * fractional and `NaN` are caller errors.
    */
   readonly stepTokens?: number;
+  /**
+   * Wall-clock bound for the whole read, measured from this call. Omitted or
+   * `Infinity` means no read deadline: `T_max` is still an owner decision, so
+   * this slice chooses no production value. Any other value must be a positive
+   * finite number of milliseconds; zero, negative and `NaN` are caller errors.
+   *
+   * Expiry is not a worker death. The read rejects `ProjectionWorkerUnavailableError`,
+   * nothing more is posted for it, its still-queued jobs are removed, and a job
+   * already in flight is left to finish under its own job timeout (its reply is
+   * discarded). The worker stays up for the next job, no audit event is emitted
+   * (the closed `timeout|heap|crash` vocabulary describes worker exits, and a
+   * deadline is not one), and the breaker is untouched. A very long deadline is
+   * armed in clamped slices and re-checked, so it never expires early.
+   */
+  readonly deadlineMs?: number;
 }
 
 /** One span's Markdown piece. A missing piece is a per-span signal, not a verdict. */
@@ -183,6 +207,8 @@ const DEFAULT_JOB_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_DEATHS = 3;
 const DEFAULT_DEATH_WINDOW_MS = 60_000;
 const DEFAULT_COOLDOWN_MS = 30_000;
+/** Node clamps a `setTimeout` delay above 2^31−1 ms to 1 ms. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 function isOutOfMemory(error: unknown): boolean {
   try {
@@ -248,10 +274,17 @@ function startRealWorker(
   };
 }
 
+/** One chunked read's cancellation state; a read deadline sets `cancelled`. */
+interface ReadCancellation {
+  cancelled: boolean;
+}
+
 interface ParkedJob {
   readonly id: number;
   readonly kind: ProjectionJobKind;
   readonly input: ProjectionJobInput;
+  /** The chunked read this job belongs to; project jobs have none. */
+  readonly read?: ReadCancellation;
   /** Set when the job is dispatched: waiting in the queue must not spend it. */
   deadline: number;
   settle(reply: ProjectionJobReply | undefined): void;
@@ -294,6 +327,8 @@ export function createProjectionWorkerHost(
     ((url: URL, keyBytes: Uint8Array, workerOptions: RealWorkerOptions) =>
       startRealWorker(url, keyBytes, workerOptions.resourceLimits));
   const now = options.now ?? (() => Date.now());
+  const setDeadlineTimer = options.setDeadlineTimer ?? setTimer;
+  const clearDeadlineTimer = options.clearDeadlineTimer ?? clearTimerHandle;
   const jobTimeoutMs = options.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
   const maxDeaths = options.maxDeaths ?? DEFAULT_MAX_DEATHS;
   const deathWindowMs = options.deathWindowMs ?? DEFAULT_DEATH_WINDOW_MS;
@@ -367,6 +402,22 @@ export function createProjectionWorkerHost(
     emit(reason);
     recordDeath();
     dispatch();
+  };
+
+  /**
+   * Abandon one read without touching the worker. Its queued jobs are removed
+   * and settled `undefined` so the loop can leave; a job already in flight is
+   * deliberately left alone — it is not a death, its worker stays up, and its
+   * reply is discarded when the cancelled loop resumes.
+   */
+  const cancelRead = (read: ReadCancellation): void => {
+    read.cancelled = true;
+    for (let index = queue.length - 1; index >= 0; index -= 1) {
+      const queued = queue[index]!;
+      if (queued.read !== read) continue;
+      queue.splice(index, 1);
+      queued.settle(undefined);
+    }
   };
 
   const onReply = (message: unknown): void => {
@@ -481,13 +532,15 @@ export function createProjectionWorkerHost(
   const runJob = <R extends ProjectionJobReply>(
     kind: "scan" | "span",
     input: ScanJobInput | SpanJobInput,
+    read: ReadCancellation,
   ): Promise<R | undefined> => {
-    if (closed || now() < unavailableUntil) return Promise.resolve(undefined);
+    if (closed || read.cancelled || now() < unavailableUntil) return Promise.resolve(undefined);
     return new Promise((resolve) => {
       queue.push({
         id: nextId++,
         kind,
         input,
+        read,
         deadline: 0,
         settle: (reply) => resolve(reply as R | undefined),
       });
@@ -499,7 +552,7 @@ export function createProjectionWorkerHost(
     input: ProjectStoredContentInput,
     options: ChunkedProjectionOptions = {},
   ): Promise<ChunkedProjectionOutcome> => {
-    const { spanTokens = 0, stepTokens } = options;
+    const { spanTokens = 0, stepTokens, deadlineMs } = options;
     // The same caller-error rule the scan applies, but before a job is posted:
     // `Infinity` is the scan's "one step" sentinel, and a zero step is a
     // deliberate slicing request that could consume no token.
@@ -509,80 +562,175 @@ export function createProjectionWorkerHost(
       (!Number.isSafeInteger(stepTokens) || stepTokens <= 0)
     )
       throw new RangeError("a step must consume a positive whole number of tokens");
+    if (
+      deadlineMs !== undefined &&
+      deadlineMs !== Number.POSITIVE_INFINITY &&
+      (!Number.isFinite(deadlineMs) || deadlineMs <= 0)
+    )
+      throw new RangeError(
+        "a read deadline must be a positive, finite number of milliseconds, or Infinity",
+      );
+    // `Infinity` is the "unbounded" sentinel, as it is for `stepTokens`: it means
+    // the same as omitting the option, and no timer is created at all.
+    const boundedDeadlineMs =
+      deadlineMs === undefined || deadlineMs === Number.POSITIVE_INFINITY ? undefined : deadlineMs;
 
-    const scanReply = await runJob<ScanJobReply | JobRefusalReply>("scan", {
-      envelope: input.envelope,
-      binding: input.binding,
-      spanTokens,
-      ...(stepTokens === undefined ? {} : { stepTokens }),
-    });
-    if (scanReply === undefined) throw new ProjectionWorkerUnavailableError();
-    if (scanReply.ok !== true) {
-      if (scanReply.reason !== undefined) return { ok: false, reason: scanReply.reason };
-      // A refusal without a closed reason is outside the job's contract; it is
-      // not an answer a read may turn into a verdict.
-      throw new ProjectionWorkerUnavailableError();
-    }
+    // Mirror `project`: a closed host, or an open breaker, answers without a
+    // job. `project` resolves `undefined`; a chunked read has no answer to
+    // resolve to, so it rejects the same categorical error.
+    if (closed || now() < unavailableUntil) throw new ProjectionWorkerUnavailableError();
 
-    const scan: NativeSpanScanResult = scanReply.scan;
-    const body = storedBody(input.envelope);
-    const open =
-      scan.container === undefined ? "" : body.slice(scan.container.start, scan.container.openEnd);
-    // The scan's fault seeds the carried record, exactly as the by-span driver's
-    // initial record does; each span then restates the container's fault, which
-    // can only tie.
-    let record: NativeFoldRecord = { ...createNativeFoldRecord(), deferred: scan.deferred };
-    const pieces: ChunkedSpanMarkdown[] = [];
-    const deferredBySpan = new Map<number, NativeFailureReason | undefined>();
+    const read: ReadCancellation = { cancelled: false };
+    const deadlineAt = boundedDeadlineMs === undefined ? undefined : now() + boundedDeadlineMs;
+    const pastDeadline = (): boolean => deadlineAt !== undefined && now() >= deadlineAt;
 
-    for (let index = 0; index < scan.spans.length; index += 1) {
-      const span = scan.spans[index]!;
-      const bytes = body.slice(span.start, span.end);
-      const localBody = open + bytes;
-      // The one-span scan is rebased onto the buffer; `tokens` and `count` are
-      // the scan's, so the range parse starts at the same token as the whole one.
-      const container =
-        scan.container === undefined ? undefined : { start: 0, openEnd: open.length };
-      const localScan: NativeSpanScanResult = {
-        container,
-        spans: [{ ...span, start: open.length, end: open.length + bytes.length }],
-        deferred: undefined,
-      };
-      // `postMessage` clones the record (and the body slice); the worker gets
-      // its own copy and this read never sees a mutation.
-      const reply = await runJob<SpanJobReply | JobRefusalReply>("span", {
-        body: localBody,
-        binding: input.binding,
-        container,
-        span: localScan.spans[0]!,
-        fold: record,
-      });
-      if (reply === undefined) throw new ProjectionWorkerUnavailableError();
-      if (reply.ok !== true) {
-        if (reply.reason !== undefined) return { ok: false, reason: reply.reason };
+    let deadlineTimer: ReturnType<typeof setTimer> | undefined;
+    let rejectDeadline: ((reason: unknown) => void) | undefined;
+
+    // Node clamps a `setTimeout` delay above 2^31−1 ms to 1 ms, so a long
+    // deadline is armed in clamped slices and re-checked: only a clock that has
+    // actually reached `deadlineAt` expires the read.
+    const armDeadline = (): void => {
+      if (read.cancelled) return;
+      const remaining = deadlineAt! - now();
+      if (remaining > 0) {
+        deadlineTimer = setDeadlineTimer(
+          armDeadline,
+          Math.max(1, Math.min(remaining, MAX_TIMER_DELAY_MS)),
+        );
+        return;
+      }
+      // No audit event: a read deadline is not a worker exit, and the closed
+      // `timeout|heap|crash` vocabulary describes only those.
+      cancelRead(read);
+      rejectDeadline?.(new ProjectionWorkerUnavailableError());
+    };
+
+    const deadlinePromise =
+      deadlineAt === undefined
+        ? undefined
+        : new Promise<never>((_resolve, reject) => {
+            rejectDeadline = reject;
+            deadlineTimer = setDeadlineTimer(
+              armDeadline,
+              Math.max(1, Math.min(deadlineAt - now(), MAX_TIMER_DELAY_MS)),
+            );
+          });
+
+    const loop = async (): Promise<ChunkedProjectionOutcome> => {
+      // Checked between jobs: a deadline already passed at a boundary posts no
+      // further job, even if its timer has not fired yet.
+      if (read.cancelled || pastDeadline()) {
+        cancelRead(read);
         throw new ProjectionWorkerUnavailableError();
       }
-      deferredBySpan.set(index, reply.deferred);
-      pieces.push({
-        markdown: reply.markdown,
-        ...(reply.serializationReason === undefined
-          ? {}
-          : { serializationReason: reply.serializationReason }),
-        ...(reply.serializationStage === undefined
-          ? {}
-          : { serializationStage: reply.serializationStage }),
-      });
-      record = reply.record;
-    }
+      const scanReply = await runJob<ScanJobReply | JobRefusalReply>(
+        "scan",
+        {
+          envelope: input.envelope,
+          binding: input.binding,
+          spanTokens,
+          ...(stepTokens === undefined ? {} : { stepTokens }),
+        },
+        read,
+      );
+      // A cancelled read's late reply is discarded: it neither answers nor posts
+      // the next job.
+      if (read.cancelled) throw new ProjectionWorkerUnavailableError();
+      if (scanReply === undefined) throw new ProjectionWorkerUnavailableError();
+      if (scanReply.ok !== true) {
+        if (scanReply.reason !== undefined) return { ok: false, reason: scanReply.reason };
+        // A refusal without a closed reason is outside the job's contract; it is
+        // not an answer a read may turn into a verdict.
+        throw new ProjectionWorkerUnavailableError();
+      }
 
-    // Body order, not arrival: the scan's copy first, then spans by index.
-    const merged = mergeNativeSpanFaults(scan.deferred, deferredBySpan);
-    // The by-span driver settles the record's fault from that merge, not from
-    // the last span's own accumulation. On an accepted read it is undefined; on
-    // a refused one the read returns the reason instead of the record.
-    const settled: NativeFoldRecord = { ...record, deferred: merged };
-    if (merged !== undefined) return { ok: false, reason: merged };
-    return { ok: true, pieces: Object.freeze(pieces), record: settled };
+      const scan: NativeSpanScanResult = scanReply.scan;
+      const body = storedBody(input.envelope);
+      const open =
+        scan.container === undefined
+          ? ""
+          : body.slice(scan.container.start, scan.container.openEnd);
+      // The scan's fault seeds the carried record, exactly as the by-span driver's
+      // initial record does; each span then restates the container's fault, which
+      // can only tie.
+      let record: NativeFoldRecord = { ...createNativeFoldRecord(), deferred: scan.deferred };
+      const pieces: ChunkedSpanMarkdown[] = [];
+      const deferredBySpan = new Map<number, NativeFailureReason | undefined>();
+
+      for (let index = 0; index < scan.spans.length; index += 1) {
+        if (read.cancelled || pastDeadline()) {
+          cancelRead(read);
+          throw new ProjectionWorkerUnavailableError();
+        }
+        const span = scan.spans[index]!;
+        const bytes = body.slice(span.start, span.end);
+        const localBody = open + bytes;
+        // The one-span scan is rebased onto the buffer; `tokens` and `count` are
+        // the scan's, so the range parse starts at the same token as the whole one.
+        const container =
+          scan.container === undefined ? undefined : { start: 0, openEnd: open.length };
+        const localScan: NativeSpanScanResult = {
+          container,
+          spans: [{ ...span, start: open.length, end: open.length + bytes.length }],
+          deferred: undefined,
+        };
+        // `postMessage` clones the record (and the body slice); the worker gets
+        // its own copy and this read never sees a mutation.
+        const reply = await runJob<SpanJobReply | JobRefusalReply>(
+          "span",
+          {
+            body: localBody,
+            binding: input.binding,
+            container,
+            span: localScan.spans[0]!,
+            fold: record,
+          },
+          read,
+        );
+        if (read.cancelled) throw new ProjectionWorkerUnavailableError();
+        if (reply === undefined) throw new ProjectionWorkerUnavailableError();
+        if (reply.ok !== true) {
+          if (reply.reason !== undefined) return { ok: false, reason: reply.reason };
+          throw new ProjectionWorkerUnavailableError();
+        }
+        deferredBySpan.set(index, reply.deferred);
+        pieces.push({
+          markdown: reply.markdown,
+          ...(reply.serializationReason === undefined
+            ? {}
+            : { serializationReason: reply.serializationReason }),
+          ...(reply.serializationStage === undefined
+            ? {}
+            : { serializationStage: reply.serializationStage }),
+        });
+        record = reply.record;
+      }
+
+      // A deadline that passed while the last job ran is still an expiry.
+      if (read.cancelled || pastDeadline()) {
+        cancelRead(read);
+        throw new ProjectionWorkerUnavailableError();
+      }
+      // Body order, not arrival: the scan's copy first, then spans by index.
+      const merged = mergeNativeSpanFaults(scan.deferred, deferredBySpan);
+      // The by-span driver settles the record's fault from that merge, not from
+      // the last span's own accumulation. On an accepted read it is undefined; on
+      // a refused one the read returns the reason instead of the record.
+      const settled: NativeFoldRecord = { ...record, deferred: merged };
+      if (merged !== undefined) return { ok: false, reason: merged };
+      return { ok: true, pieces: Object.freeze(pieces), record: settled };
+    };
+
+    try {
+      // The timer rejects the read while it waits; the loop's own boundary
+      // checks stop it before posting again once the read is cancelled.
+      return deadlinePromise === undefined
+        ? await loop()
+        : await Promise.race([loop(), deadlinePromise]);
+    } finally {
+      if (deadlineTimer !== undefined) clearDeadlineTimer(deadlineTimer);
+    }
   };
 
   const shutdown = async (): Promise<void> => {
