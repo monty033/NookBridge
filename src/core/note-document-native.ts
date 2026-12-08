@@ -2423,6 +2423,11 @@ function failsOwnBounds(block: NoteBlock): boolean {
  * block's ordinal moves. `mintText` is false for the re-decoded block only, so
  * the shared text budget is neither reset nor charged again and the blocks after
  * it are never walked a second time.
+ *
+ * C4d-3 must keep what this function needs across the last span: the offending
+ * block's node/bytes and its starting ordinal, addressable per top-level block.
+ * A `NativeSpan` is a run of blocks, so the span-job fold record needs either
+ * per-block addressing or the span's retained nodes.
  */
 function retryBlocks(
   key: string,
@@ -2740,8 +2745,10 @@ export interface ChunkedProjectionComparison {
   readonly chunked?: NativeFailureReason;
   /**
    * True when the chunked decode was accepted only after a `mintText` retry,
-   * whether that retry was per block or whole document. It is a lower bound on
-   * the notes the per-block retry changed, not the count of affected blocks.
+   * whether that retry was per block or whole document. For an accepted note it
+   * is exact — a successful retry always changed at least one block — and the
+   * census's count of it is the number of accepted notes that needed a retry,
+   * not a count of re-decoded blocks.
    */
   readonly retried: boolean;
 }

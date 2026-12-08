@@ -42,7 +42,9 @@ release entries describe the supported boundary at the time of the release.
   text it minted, and opaque-token ordinals do not move, so the read decode and
   the write decode still agree. A validation that still fails a document-wide
   bound falls back to the previous whole-document retry until C6 removes those
-  bounds. The census that backed owner decision 6 saw no affected note in 190
+  bounds. For a note whose retry outcome changes, an edit preimage minted by the
+  previous decoder fails closed (`context_references_mismatch`) until the note is
+  re-read. The census that backed owner decision 6 saw no affected note in 190
   (compared 187, equal 182, different 0, `retried` 0), so this changes no note
   observed so far; it is the shape C4d needs.
 - The edit census also compares the chunked decode against the whole one, as

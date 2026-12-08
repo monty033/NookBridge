@@ -6,12 +6,15 @@
  * whole-document retry rescues today is never turned into a refusal while
  * document-wide bounds still exist (they go at C6).
  *
- * At today's constants the validator's only document-wide check
+ * At today's constants the only document-wide check readable text can cause
  * (`totalBytes > MAX_NOTE_DOCUMENT_BLOCKS * MAX_NOTE_DOCUMENT_BLOCK_BYTES`, with
  * at most `MAX_NOTE_DOCUMENT_BLOCKS` top-level blocks) cannot fire while every
  * block is under its own cap — the product of the two caps is exactly the total
- * ceiling — so a realistic fixture cannot make the real validator take this
- * branch. This file instruments `validateNoteDocument` to take it: while
+ * ceiling — so a realistic fixture cannot make the real validator take *that*
+ * branch. (The block-count check is document-wide too and is reachable; the
+ * 4,097-block test in `native-chunked-decode.test.ts` enters step 5 through it
+ * and still refuses.) This file instruments `validateNoteDocument` to take the
+ * text-driven branch: while
  * `control.forced` is set, any document with more than one block and any
  * readable opaque text is treated as over a document-wide bound, while a single
  * block validates normally. That is exactly the shape step 5 exists for — text

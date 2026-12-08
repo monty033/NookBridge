@@ -148,9 +148,12 @@ describe("decoder fold", () => {
     ).toBe(true);
     const outsideCallout = reference.document.blocks
       .filter((block) => block !== calloutBlock)
-      .flatMap((block) => opaqueTexts({ version: 1, blocks: [block] } as NoteDocumentV1))
-      .filter((text) => text !== undefined);
-    expect(outsideCallout.length, "other blocks keep their text").toBeGreaterThan(0);
+      .flatMap((block) => opaqueTexts({ version: 1, blocks: [block] } as NoteDocumentV1));
+    expect(outsideCallout.length, "preserved regions outside the retried block").toBeGreaterThan(0);
+    expect(
+      outsideCallout.every((text) => text !== undefined),
+      "every block outside the retried one keeps its text",
+    ).toBe(true);
     expect(opaqueTexts(whole(noRetryFixture()).document).some((text) => text !== undefined)).toBe(
       true,
     );

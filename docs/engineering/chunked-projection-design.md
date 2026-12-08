@@ -285,7 +285,10 @@ The staging caps split into four groups:
   ordinals they already had, so no other block's tokens move. While C6's
   document-wide bounds still exist, a still-failing validation falls back to the
   whole-document retry, which is expected to become unreachable when those
-  bounds go and must be revisited then. The C2 census set the size of the
+  bounds go and must be revisited then. For a note whose retry outcome changes,
+  an edit preimage minted by the old decoder fails closed
+  (`context_references_mismatch`) until the note is re-read; the census found no
+  such note. The C2 census set the size of the
   change: 190 notes at span budget 128, compared 187, equal 182, different 0,
   failed-after-scan 5 (refused-both 5), `retried` 0, scan-refused 3. About zero
   was right; the rule is still pinned by fixtures for the notes it will serve.
