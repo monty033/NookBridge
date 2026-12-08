@@ -30,12 +30,14 @@ import {
 import {
   MAX_NOTE_DOCUMENT_BLOCKS,
   MAX_NOTE_DOCUMENT_BLOCK_BYTES,
+  noteDocumentDocumentBytes,
   validateNoteDocument,
   type NoteBlock,
   type NoteDocumentV1,
 } from "../src/core/note-document.js";
 import { NOTE_DOCUMENT_MARKDOWN_HEADER as HEADER } from "../src/core/note-document-markdown.js";
 import { serializeNoteDocumentMarkdown } from "../src/core/note-document-markdown.js";
+import { projectStoredContent } from "../src/service/stored-content-projection.js";
 
 configureOpaquePlaceholderKeyBytes(Buffer.alloc(32, 9));
 
@@ -88,6 +90,8 @@ const parityBodies: readonly string[] = [
   wrapText("<blockquote><p>q</p></blockquote><pre><code>x = 1;</code></pre><hr><h2>t</h2>"),
   '<div class="note" data-type="document"><p>a</p><p>b</p></div>',
   wrapText("<hr><hr>"),
+  // An opaque list region, so preservedTaskLists is not vacuously zero.
+  wrapText('<ul class="checklist simple-checklist"><li><p>x</p></li></ul><p>after</p>'),
 ];
 
 const refusing: readonly string[] = [
@@ -188,6 +192,13 @@ describe("span-by-span decode", () => {
     for (const source of [...parityBodies, ...edgeBodies, ...refusing]) {
       const env = envelope(source);
       const expected = reasonOf(() => whole(env));
+      // The census's own counting, on the same note and whole document. This is
+      // a separate implementation from the span fold's accumulator.
+      const census =
+        expected === undefined ? projectStoredContent({ envelope: env, binding }) : undefined;
+      if (source.includes("simple-checklist")) {
+        expect(census!.preservedTaskLists, `${source}: opaque list fixture`).toBeGreaterThan(0);
+      }
       for (const spanTokens of budgets) {
         const label = `${source.slice(0, 24)} @${spanTokens}`;
         expect(
@@ -210,6 +221,16 @@ describe("span-by-span decode", () => {
         );
         expect(run.record.ordinal, `${label}: ordinal is the payload count`).toBe(
           tokensOf(run.document).length,
+        );
+        expect(run.record.preservedBlocks, `${label}: census preserved blocks`).toBe(
+          census!.preservedBlocks,
+        );
+        expect(run.record.preservedTaskLists, `${label}: census preserved task lists`).toBe(
+          census!.preservedTaskLists,
+        );
+        expect(run.record.blockCount, `${label}: block count`).toBe(run.document.blocks.length);
+        expect(run.record.blockBytes, `${label}: validator document bytes`).toBe(
+          noteDocumentDocumentBytes(run.document.blocks),
         );
         expect(joinPieces(run.pieces), `${label}: C0 join`).toBe(
           serializeNoteDocumentMarkdown(run.document).slice(HEADER.length),
@@ -255,6 +276,49 @@ describe("span-by-span decode", () => {
       const run = bySpan(env, { spanTokens });
       expect(tokensOf(run.document), `@${spanTokens}`).toEqual(wholeTokens);
       expect(run.record.ordinal, `@${spanTokens}`).toBe(2);
+    }
+  });
+
+  it("folds a span from the container tag plus its own bytes exactly", () => {
+    // C4d-3b's transport decision: a span job receives the container's opening
+    // tag, the span's bytes, and a rebased one-span scan. The fold must be the
+    // same as the full-body fold for every span of every source.
+    const sources: readonly string[] = [
+      wrapText(body),
+      wrapText(`\n ${body}`),
+      body,
+      "<p>a</p><p>b</p><p>c</p>",
+      wrapText("<hr><hr>"),
+      '<div class="note" data-type="document"><p>a</p><p>b</p></div>',
+    ];
+    for (const source of sources) {
+      for (const spanTokens of budgets) {
+        const scan = scanOf(source, spanTokens);
+        let record = createNativeFoldRecord();
+        for (let index = 0; index < scan.spans.length; index += 1) {
+          const span = scan.spans[index]!;
+          const open =
+            scan.container === undefined
+              ? ""
+              : source.slice(scan.container.start, scan.container.openEnd);
+          const bytes = source.slice(span.start, span.end);
+          const localBody = open + bytes;
+          const localScan: NativeSpanScanResult = {
+            container:
+              scan.container === undefined ? undefined : { start: 0, openEnd: open.length },
+            spans: [{ ...span, start: open.length, end: open.length + bytes.length }],
+            deferred: undefined,
+          };
+          const label = `${source.slice(0, 18)} @${spanTokens} span ${index}`;
+          const full = foldNativeSpan(source, scan, index, record, binding);
+          const local = foldNativeSpan(localBody, localScan, 0, record, binding);
+          expect(local.blocks, label).toEqual(full.blocks);
+          expect(local.markdown, label).toBe(full.markdown);
+          expect(local.record, label).toEqual(full.record);
+          expect(local.deferred, label).toBe(full.deferred);
+          record = full.record;
+        }
+      }
     }
   });
 

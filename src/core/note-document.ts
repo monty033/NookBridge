@@ -995,6 +995,18 @@ export function noteDocumentBlockBytes(value: unknown): number {
   return serialisedBlockBytes(value);
 }
 
+/**
+ * The validator's own whole-document serialised byte measure.
+ *
+ * This is exactly the total {@link validateNoteDocument} compares with its
+ * document-wide cap. It is exported so the span fold's carried `blockBytes`
+ * total can be checked against the validator itself rather than only against
+ * the same accumulator that produced it.
+ */
+export function noteDocumentDocumentBytes(blocks: readonly unknown[]): number {
+  return serialisedDocumentBytes(blocks);
+}
+
 function serialisedDocumentBytes(blocks: readonly unknown[]): number {
   let total = 0;
   for (const block of blocks) {
