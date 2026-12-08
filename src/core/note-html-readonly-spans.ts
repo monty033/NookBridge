@@ -24,7 +24,7 @@ export interface ReadonlySpan {
   readonly end: number;
   /** Tokens this span costs, including the bytes between its entries. */
   readonly tokens: number;
-  /** Tokens consumed before the span's first entry. Seed a reader with this. */
+  /** Tokens consumed before this span's first byte, as the walk counted them. Seed a reader with this. */
   readonly count: number;
 }
 
