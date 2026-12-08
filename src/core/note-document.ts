@@ -984,6 +984,29 @@ function serialisedBlockBytes(value: unknown): number {
   return canonicalByteLength(value);
 }
 
+/**
+ * The validator's own serialised byte measure for one block.
+ *
+ * The span fold carries a running total of this measure so it can apply the
+ * document-wide `oversize_document` check without holding every block. It is
+ * the same function {@link validateNoteDocument} uses, so the two cannot drift.
+ */
+export function noteDocumentBlockBytes(value: unknown): number {
+  return serialisedBlockBytes(value);
+}
+
+/**
+ * The validator's own whole-document serialised byte measure.
+ *
+ * This is exactly the total {@link validateNoteDocument} compares with its
+ * document-wide cap. It is exported so the span fold's carried `blockBytes`
+ * total can be checked against the validator itself rather than only against
+ * the same accumulator that produced it.
+ */
+export function noteDocumentDocumentBytes(blocks: readonly unknown[]): number {
+  return serialisedDocumentBytes(blocks);
+}
+
 function serialisedDocumentBytes(blocks: readonly unknown[]): number {
   let total = 0;
   for (const block of blocks) {
