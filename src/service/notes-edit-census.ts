@@ -39,8 +39,9 @@
  *     `failedAfterScan - refusedBoth`: every remaining note passed the scan and
  *     then refused for a reason the whole decode did not share, which a
  *     size-based early exit could have answered as `oversize` instead.
- *   - `retried` — the chunked side accepted only after the whole-document
- *     `mintText` retry. An upper bound on what a per-block retry could change.
+ *   - `retried` — the chunked side accepted only after a `mintText` retry,
+ *     whether the retry was per block or whole document. It counts notes, not
+ *     re-decoded blocks.
  *   - `scanRefused` — the scan itself refused before producing a span, so no
  *     comparison exists (the task's "skipped" note). Never counted as compared.
  *   - `notCompared` — the note was classified but had no decodable envelope to
