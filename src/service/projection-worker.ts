@@ -148,7 +148,11 @@ export class ProjectionWorkerUnavailableError extends Error {
 export interface ChunkedProjectionOptions {
   /** Scan budget in tokens; omitted or zero means one span. */
   readonly spanTokens?: number;
-  /** Tokens one scan step may consume; the same caller-error rule as the scan. */
+  /**
+   * Tokens one scan step may consume. Omitted or `Infinity` means one step,
+   * exactly as the scan and the chunked decode read it; zero, negative,
+   * fractional and `NaN` are caller errors.
+   */
   readonly stepTokens?: number;
 }
 
@@ -497,8 +501,13 @@ export function createProjectionWorkerHost(
   ): Promise<ChunkedProjectionOutcome> => {
     const { spanTokens = 0, stepTokens } = options;
     // The same caller-error rule the scan applies, but before a job is posted:
-    // a zero step is a deliberate slicing request that could consume no token.
-    if (stepTokens !== undefined && (!Number.isSafeInteger(stepTokens) || stepTokens <= 0))
+    // `Infinity` is the scan's "one step" sentinel, and a zero step is a
+    // deliberate slicing request that could consume no token.
+    if (
+      stepTokens !== undefined &&
+      stepTokens !== Number.POSITIVE_INFINITY &&
+      (!Number.isSafeInteger(stepTokens) || stepTokens <= 0)
+    )
       throw new RangeError("a step must consume a positive whole number of tokens");
 
     const scanReply = await runJob<ScanJobReply | JobRefusalReply>("scan", {

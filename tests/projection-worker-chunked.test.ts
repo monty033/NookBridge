@@ -395,6 +395,36 @@ describe("chunked projection through the real worker", () => {
       await host.shutdown();
     }
   });
+
+  it("accepts an unbounded step exactly as the scan does", async () => {
+    // `Infinity` is the scan's "one step" sentinel, so the host must not turn
+    // it into a caller error; omitted means the same thing.
+    const data = wrapText(body);
+    const reference = decodeNoteDocumentNativeBySpan(envelope(data), BINDING, {
+      spanTokens: 3,
+      stepTokens: Number.POSITIVE_INFINITY,
+    });
+    const host = built.createProjectionWorkerHost({ keyBytes: KEY, jobTimeoutMs: 60_000 });
+    try {
+      for (const stepTokens of [Number.POSITIVE_INFINITY, undefined]) {
+        const outcome = await host.projectChunked(input(data), {
+          spanTokens: 3,
+          ...(stepTokens === undefined ? {} : { stepTokens }),
+        });
+        expect(outcome.ok, `stepTokens ${String(stepTokens)}`).toBe(true);
+        if (!outcome.ok) continue;
+        expect(outcome.record, `stepTokens ${String(stepTokens)}: record`).toEqual(
+          reference.record,
+        );
+        expect(
+          joinPieces(outcome.pieces.map((piece) => new TextDecoder().decode(piece.markdown))),
+          `stepTokens ${String(stepTokens)}: C0 join`,
+        ).toBe(serializeNoteDocumentMarkdown(reference.document).slice(HEADER.length));
+      }
+    } finally {
+      await host.shutdown();
+    }
+  });
 });
 
 describe("the scan half carries its fault instead of settling", () => {
