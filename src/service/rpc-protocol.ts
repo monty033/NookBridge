@@ -1032,7 +1032,8 @@ export interface RpcNotesEditCensusResult {
    * after the scan finished; `refusedBoth` is the subset where the whole side
    * refused with the same reason. The C2 early-exit gate is
    * `failedAfterScan - refusedBoth`, not `failedAfterScan` alone. `retried`
-   * counts accepted notes that needed the whole-document retry. `scanRefused`
+   * counts accepted notes that needed a `mintText` retry, per block or whole
+   * document. `scanRefused`
    * means the scan refused before any span; `notCompared` means there was no
    * envelope (locked, refused, unavailable) or the large-row route had no slot.
    * `compared + scanRefused + notCompared === total`, and `spanTokens` echoes

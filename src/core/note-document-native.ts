@@ -2352,6 +2352,11 @@ interface Folded {
   readonly document: NoteDocumentV1;
   readonly payloads: Map<string, string>;
   readonly blocks: readonly BlockRecord[];
+  /**
+   * The opaque ordinal each top-level block started at, in document order. A
+   * per-block retry reuses its entry so the block's tokens do not move.
+   */
+  readonly blockOrdinals: readonly number[];
 }
 
 /**
@@ -2364,6 +2369,11 @@ interface Folded {
  * is a scheduling decision and nothing else. The caller supplies the spans; how
  * they were produced is not this function's concern, which is what lets the
  * whole parse and the range parse share it.
+ *
+ * One top-level node is folded at a time rather than one span at a time: the
+ * walk, its order and every piece of carried state are unchanged, but the fold
+ * also records where each block's opaque ordinals begin, which is what a
+ * per-block retry needs to mint the same tokens again.
  */
 function foldSpans(key: string, spans: readonly HtmlNode[][], mintText: boolean): Folded {
   const active = session!;
@@ -2371,36 +2381,116 @@ function foldSpans(key: string, spans: readonly HtmlNode[][], mintText: boolean)
   active.payloads.clear();
   active.blocks.length = 0;
   const blocks: NoteBlock[] = [];
+  const blockOrdinals: number[] = [];
   for (const span of spans) {
-    // Pushed one at a time, not spread: `push(...blocks)` throws RangeError
-    // past ~120k arguments, and #337 raises the node caps past that.
-    for (const block of decodeBlocks(
-      span,
-      active.payloads,
-      key,
-      true,
-      active.blocks,
-      active.textBudget,
-      mintText,
-    )) {
-      blocks.push(block);
+    for (const node of elements(span)) {
+      // Pushed one at a time, not spread: `push(...blocks)` throws RangeError
+      // past ~120k arguments, and #337 raises the node caps past that.
+      blockOrdinals.push(active.payloads.size);
+      const [block] = decodeBlocks(
+        [node],
+        active.payloads,
+        key,
+        true,
+        active.blocks,
+        active.textBudget,
+        mintText,
+      );
+      blocks.push(block!);
     }
   }
   const document: NoteDocumentV1 = { version: 1, blocks };
-  return { document, payloads: active.payloads, blocks: active.blocks };
+  return { document, payloads: active.payloads, blocks: active.blocks, blockOrdinals };
+}
+
+/** True when this top-level block alone violates the document validator's bounds. */
+function failsOwnBounds(block: NoteBlock): boolean {
+  try {
+    validateNoteDocument({ version: 1, blocks: [block] });
+    return false;
+  } catch (error) {
+    return isNoteDocumentError(error) && VALIDATOR_BOUND_CODES.has(error.code);
+  }
 }
 
 /**
- * Fold, validate, retry once without readable text on a bound failure, and
- * record the context the serializer reads.
+ * Re-fold only the top-level blocks at `offending` with readable text left out,
+ * keeping every other block exactly as the first fold produced it.
+ *
+ * A re-decoded block keeps its place in the document and starts at the opaque
+ * ordinal it started at in the first fold (the prefix of the first fold's
+ * payload map), so it mints the tokens that map already holds and no other
+ * block's ordinal moves. `mintText` is false for the re-decoded block only, so
+ * the shared text budget is neither reset nor charged again and the blocks after
+ * it are never walked a second time.
+ *
+ * C4d-3 must keep what this function needs across the last span: the offending
+ * block's node/bytes and its starting ordinal, addressable per top-level block.
+ * A `NativeSpan` is a run of blocks, so the span-job fold record needs either
+ * per-block addressing or the span's retained nodes.
+ */
+function retryBlocks(
+  key: string,
+  spans: readonly HtmlNode[][],
+  first: Folded,
+  offending: ReadonlySet<number>,
+): Folded {
+  if (offending.size === 0) return first;
+  const nodes = spans.flatMap((span) => elements(span));
+  const blocks = first.document.blocks.slice();
+  const records = first.blocks.slice();
+  for (const index of offending) {
+    const node = nodes[index];
+    if (node === undefined) continue;
+    const start = first.blockOrdinals[index]!;
+    // Only the ordinals this block had already minted are needed, and the map's
+    // insertion order is the traversal order; the rest of the payloads stay in
+    // the first fold's map, which the returned context keeps.
+    let ordinal = 0;
+    const localPayloads = new Map<string, string>();
+    for (const [token, raw] of first.payloads) {
+      if (ordinal >= start) break;
+      localPayloads.set(token, raw);
+      ordinal += 1;
+    }
+    const localRecords: BlockRecord[] = [];
+    const [block] = decodeBlocks(
+      [node],
+      localPayloads,
+      key,
+      true,
+      localRecords,
+      { remaining: 0 },
+      false,
+    );
+    blocks[index] = block!;
+    records[index] = localRecords[0]!;
+  }
+  return {
+    document: { version: 1, blocks },
+    payloads: first.payloads,
+    blocks: records,
+    blockOrdinals: first.blockOrdinals,
+  };
+}
+
+/**
+ * Fold, validate, retry without readable text on a bound failure, and record the
+ * context the serializer reads.
  *
  * Readable `text` is minted first, on the assumption that the note fits. A
  * container whose own byte cap is now reached by its children's text would make
- * `validated` reject a document the decoder itself produced, so the decode is
- * retried once with the text left out. The retry depends only on the input (the
- * held spans are re-folded, never re-read), so the read decode and the write
- * decode still agree. `retried` reports that the accepted document came from
- * the second fold.
+ * `validated` reject a document the decoder itself produced. The retry is
+ * per block, so a note whose text alone breaks one container keeps the readable
+ * text of every other block: only the top-level blocks that fail their own
+ * bounds are re-folded without text. Whole-document bounds still exist until C6,
+ * so if the per-block retry still fails them the decode falls back to the
+ * whole-document retry, which is what today's build does; that branch is
+ * expected to become unreachable when C6 removes the document-wide bounds and
+ * must be revisited then. The retry depends only on the input (the held spans
+ * are re-folded, never re-read), so the read decode and the write decode still
+ * agree. `retried` reports that the accepted document came from a retry, whether
+ * per block or whole document.
  */
 function finishDecode(
   key: string,
@@ -2422,9 +2512,26 @@ function finishDecode(
     const boundExceeded =
       error instanceof NoteDocumentNativeError && error.reason === "document_bounds_exceeded";
     if (!boundExceeded) throw error;
-    built = foldSpans(key, spans, false);
-    validated(built.document);
     retried = true;
+    const offending = new Set<number>();
+    built.document.blocks.forEach((block, index) => {
+      if (failsOwnBounds(block)) offending.add(index);
+    });
+    built = retryBlocks(key, spans, built, offending);
+    try {
+      validated(built.document);
+    } catch (retryError) {
+      // A document-wide bound is not any block's own, so no per-block retry can
+      // clear it. Today's whole-document retry still can; keep it until C6
+      // removes the document-wide bounds (then this branch should be
+      // unreachable and must be revisited).
+      const stillBounds =
+        retryError instanceof NoteDocumentNativeError &&
+        retryError.reason === "document_bounds_exceeded";
+      if (!stillBounds) throw retryError;
+      built = foldSpans(key, spans, false);
+      validated(built.document);
+    }
   }
   const { document, payloads, blocks } = built;
   const context: NativeNoteContext = Object.freeze({ version: 1 });
@@ -2510,7 +2617,7 @@ interface ChunkedOutcome {
    * refused before or during the scan.
    */
   readonly scanned: boolean;
-  /** True when the accepted document came from the whole-document retry. */
+  /** True when the accepted document came from any `mintText` retry, per block or whole. */
   readonly retried: boolean;
 }
 
@@ -2606,10 +2713,11 @@ function chunkedOutcome(
  * through one decode session.
  *
  * The ranges are held as nodes and folded after the last one is parsed, not
- * streamed: the whole-document `mintText` retry folds the same nodes a second
- * time, and re-scanning or re-parsing for it would decode different bytes.
- * C4d's span-per-job reader cannot keep that shape, which is why the per-block
- * retry (owner decision 6) belongs there.
+ * streamed: the `mintText` retry re-folds only the offending top-level blocks,
+ * and re-scanning or re-parsing for it would decode different bytes. C4d's
+ * span-per-job reader must keep that shape: it carries each block's original
+ * opaque ordinal into the retry rather than re-minting from a reset counter.
+ * (owner decision 6).
  *
  * This is not called by production until C4d: every write and preimage decode
  * still takes the whole body as one span, so this path is proven equal before it
@@ -2636,9 +2744,11 @@ export interface ChunkedProjectionComparison {
   /** The chunked decode's refusal reason, present only when it refused. */
   readonly chunked?: NativeFailureReason;
   /**
-   * True when the chunked decode was accepted only after the whole-document
-   * `mintText` retry. This is an upper bound on the notes a per-block retry
-   * could change; it is not that count.
+   * True when the chunked decode was accepted only after a `mintText` retry,
+   * whether that retry was per block or whole document. For an accepted note it
+   * is exact — a successful retry always changed at least one block — and the
+   * census's count of it is the number of accepted notes that needed a retry,
+   * not a count of re-decoded blocks.
    */
   readonly retried: boolean;
 }

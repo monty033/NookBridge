@@ -36,9 +36,21 @@ release entries describe the supported boundary at the time of the release.
   policy, and a note whose row it could not project is reported `unavailable`
   rather than decoded inline with no permit. It routes on `WORKER_ROUTING_CHARS`
   and gates on `MAIN_THREAD_ROW_CHARS`, the same two numbers a read uses.
+- The decoder's readable-text retry is now per top-level block. When a note
+  validates only after readable `text` is dropped, only the blocks whose own byte
+  cap the text reached are decoded again without it; every other block keeps the
+  text it minted, and opaque-token ordinals do not move, so the read decode and
+  the write decode still agree. A validation that still fails a document-wide
+  bound falls back to the previous whole-document retry until C6 removes those
+  bounds. For a note whose retry outcome changes, an edit preimage minted by the
+  previous decoder fails closed (`context_references_mismatch`) until the note is
+  re-read. The census that backed owner decision 6 saw no affected note in 190
+  (compared 187, equal 182, different 0, `retried` 0), so this changes no note
+  observed so far; it is the shape C4d needs.
 - The edit census also compares the chunked decode against the whole one, as
   counts only: `equal`, `different` (with its `wholeRefused` subset),
-  `failedAfterScan` (with its `refusedBoth` subset), `retried`, `scanRefused`,
+  `failedAfterScan` (with its `refusedBoth` subset), `retried` (accepted only
+  after a `mintText` retry, per block or whole document), `scanRefused`,
   `notCompared` and the span budget. The early-exit gate is
   `failedAfterScan - refusedBoth`. `nookctl notes edit-census` prints the new
   `chunked-*` lines and takes `--span-tokens` (1 to 30000, default 128). A note

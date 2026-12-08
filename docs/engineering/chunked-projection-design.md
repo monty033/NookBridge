@@ -278,11 +278,20 @@ The staging caps split into four groups:
   its tokenizer is more lenient and the strict scanner's boundaries cannot be
   trusted on a note that failed strict parsing. It gets the same join proof
   (C4).
-- **The `mintText` retry: per block.** Once whole-document bounds are gone, the
-  only trigger is a container whose own cap is reached by its children's text.
-  Make the retry per top-level block, which stays local, rather than per
-  document. Notes whose Markdown changes are counted by C2's census. Expect
-  about zero; it is still a fidelity change for those notes.
+- **The `mintText` retry: per block** (owner decision 6, accepted 2026-12-07;
+  implemented in C4d-1). A note whose readable text pushes one container over
+  its own byte cap keeps the text of every other block: only the top-level
+  blocks that fail their own bounds are re-folded without text, at the opaque
+  ordinals they already had, so no other block's tokens move. While C6's
+  document-wide bounds still exist, a still-failing validation falls back to the
+  whole-document retry, which is expected to become unreachable when those
+  bounds go and must be revisited then. For a note whose retry outcome changes,
+  an edit preimage minted by the old decoder fails closed
+  (`context_references_mismatch`) until the note is re-read; the census found no
+  such note. The C2 census set the size of the
+  change: 190 notes at span budget 128, compared 187, equal 182, different 0,
+  failed-after-scan 5 (refused-both 5), `retried` 0, scan-refused 3. About zero
+  was right; the rule is still pinned by fixtures for the notes it will serve.
 - **`RESPONSE_BODY_BYTES` / `LARGE_BODY_SLOT_BYTES`** are derived from the
   ceiling times the measured inflation, not from the stored-row threshold.
 
@@ -364,7 +373,8 @@ decision.
   folded one. It returns counts only, and ships more buckets than the three
   this slice originally named: `equal`, `different` (with `wholeRefused` as its
   subset where the whole side refused), and `failed-after-scan` (with
-  `refusedBoth` as its matching-reason subset), plus `retried`, `scanRefused`,
+  `refusedBoth` as its matching-reason subset), plus `retried` (accepted only
+  after any `mintText` retry, per block or whole document), `scanRefused`,
   `notCompared` and the span budget. `scanRefused` and `notCompared` exist so
   the section partitions `total`; `refusedBoth` exists so the C2 early-exit gate
   is readable as `failed-after-scan - refusedBoth`. The operator surface is
@@ -427,7 +437,10 @@ decision.
    go stale (§4).
 5. **Depth:** what Notesnook produces, and whether "preserve beyond stack-safe
    depth" counts as readable (§4).
-6. **Whether a per-block `mintText` retry is acceptable,** pending C2's count.
+6. **Whether a per-block `mintText` retry is acceptable** — **accepted
+   2026-12-07 (decision 6).** C2's census, 190 notes at span budget 128:
+   compared 187, equal 182, different 0, failed-after-scan 5 (refused-both 5),
+   `retried` 0, scan-refused 3. Per-block retry is implemented in C4d-1.
 7. **Measurements still open:**
    - M3, transfer cost;
    - M5, RSS including rows in flight;
