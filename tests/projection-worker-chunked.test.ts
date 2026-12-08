@@ -26,6 +26,7 @@ import {
   decodeNoteDocumentNativeBySpan,
   mergeNativeSpanFaults,
   NoteDocumentNativeError,
+  scanNoteDocumentNativeBySpan,
   startNativeSpanScan,
   type NativeFoldRecord,
   type NativeSpanScanResult,
@@ -35,8 +36,8 @@ import type * as Markdown from "../src/core/note-document-markdown.js";
 import { NOTE_DOCUMENT_MARKDOWN_HEADER as HEADER } from "../src/core/note-document-markdown.js";
 import { serializeNoteDocumentMarkdown } from "../src/core/note-document-markdown.js";
 import { projectStoredContent } from "../src/service/stored-content-projection.js";
-import type { ProjectionWorkerLike } from "../src/service/projection-worker.js";
-import { runSpanJob } from "../src/service/projection-worker-jobs.js";
+import type { ProjectionWorkerLike, RealWorkerOptions } from "../src/service/projection-worker.js";
+import { runScanJob, runSpanJob } from "../src/service/projection-worker-jobs.js";
 import type * as ProjectionWorkerModule from "../src/service/projection-worker.js";
 
 /** The serializer refusal this file injects; only the refusal test sets it. */
@@ -151,6 +152,14 @@ const fixtures: readonly { readonly name: string; readonly data: string }[] = [
     data: '<div class="note" data-type="document"><p>a</p><p>b</p></div>',
   },
   { name: "retry", data: retrySource() },
+  // The host-specific edges: no body, a body that is only whitespace, a body
+  // that trims to text but has no element, an empty container, and a container
+  // whose only fault is tolerated and which has no spans at all.
+  { name: "empty", data: "" },
+  { name: "whitespace", data: "   " },
+  { name: "entity-only", data: "&nbsp;" },
+  { name: "empty-container", data: '<div data-type="document"></div>' },
+  { name: "tolerated-empty-container", data: '<div data-type="document" foo="1"></div>' },
 ];
 
 const joinPieces = (pieces: readonly string[]): string =>
@@ -184,6 +193,51 @@ function spanJobInput(
 }
 
 const tick = (): Promise<void> => new Promise((resolveTick) => setImmediate(resolveTick));
+
+const reasonOf = (run: () => unknown): string | undefined => {
+  try {
+    run();
+    return undefined;
+  } catch (error) {
+    return error instanceof NoteDocumentNativeError ? error.reason : "unexpected";
+  }
+};
+
+/**
+ * A real worker behind a recorder. The host still owns the thread, the timeout
+ * and the queue; the test only sees what was posted and what came back, so the
+ * scan reply's own fault and the transfer are observable without a fake.
+ */
+function recordingWorker() {
+  const posted: { kind?: string; id: number; input: Record<string, unknown> }[] = [];
+  const received: unknown[] = [];
+  const createWorker = (
+    entryUrl: URL,
+    keyBytes: Uint8Array,
+    options: RealWorkerOptions,
+  ): ProjectionWorkerLike => {
+    const real = new Worker(entryUrl, {
+      workerData: Object.freeze({ placeholderKeyBytes: keyBytes }),
+      ...(options.resourceLimits === undefined ? {} : { resourceLimits: options.resourceLimits }),
+    });
+    return {
+      postMessage: (message) => {
+        posted.push(message as { kind?: string; id: number; input: Record<string, unknown> });
+        real.postMessage(message);
+      },
+      onMessage: (listener) => {
+        real.on("message", (message: unknown) => {
+          received.push(message);
+          listener(message);
+        });
+      },
+      onError: (listener) => void real.on("error", listener),
+      onExit: (listener) => void real.on("exit", listener),
+      terminate: () => void real.terminate(),
+    };
+  };
+  return { posted, received, createWorker };
+}
 
 describe("chunked projection through the real worker", () => {
   it("equals the in-process by-span decode at every budget", async () => {
@@ -241,27 +295,7 @@ describe("chunked projection through the real worker", () => {
   }, 180_000);
 
   it("sends the body once to the scan and only tag+span bytes to a span job", async () => {
-    const posted: { kind?: string; id: number; input: Record<string, unknown> }[] = [];
-    const createWorker = (
-      entryUrl: URL,
-      keyBytes: Uint8Array,
-      options: { resourceLimits?: Record<string, number> },
-    ): ProjectionWorkerLike => {
-      const real = new Worker(entryUrl, {
-        workerData: Object.freeze({ placeholderKeyBytes: keyBytes }),
-        ...(options.resourceLimits === undefined ? {} : { resourceLimits: options.resourceLimits }),
-      });
-      return {
-        postMessage: (message) => {
-          posted.push(message as { kind?: string; id: number; input: Record<string, unknown> });
-          real.postMessage(message);
-        },
-        onMessage: (listener) => void real.on("message", listener),
-        onError: (listener) => void real.on("error", listener),
-        onExit: (listener) => void real.on("exit", listener),
-        terminate: () => void real.terminate(),
-      };
-    };
+    const { posted, createWorker } = recordingWorker();
     const canary = "CANARY-c4d3b-9f3a";
     const data = wrapText(`<p>first</p><p>second</p><p>${canary}</p><p>fourth</p>`);
     const host = built.createProjectionWorkerHost({
@@ -335,6 +369,100 @@ describe("chunked projection through the real worker", () => {
     try {
       const outcome = await host.projectChunked(input(data), { spanTokens: 1 });
       expect(outcome).toEqual({ ok: false, reason: "dir_unrecognised" });
+    } finally {
+      await host.shutdown();
+    }
+  }, 60_000);
+
+  it("rejects an invalid step budget before any job is posted", async () => {
+    const { posted, createWorker } = recordingWorker();
+    const audits: unknown[] = [];
+    const host = built.createProjectionWorkerHost({
+      keyBytes: KEY,
+      createWorker,
+      audit: (event) => audits.push(event),
+    });
+    try {
+      for (const stepTokens of [0, -1, 1.5, Number.NaN]) {
+        await expect(
+          host.projectChunked(input(wrapText(body)), { stepTokens }),
+        ).rejects.toBeInstanceOf(RangeError);
+      }
+      // A caller error is not a job and not a death.
+      expect(posted).toEqual([]);
+      expect(audits).toEqual([]);
+    } finally {
+      await host.shutdown();
+    }
+  });
+});
+
+describe("the scan half carries its fault instead of settling", () => {
+  // A tolerated fault the scan can see but no span can fix, then a second span
+  // whose own block bound is worse. The read must refuse with the span's
+  // `document_bounds_exceeded`, not the scan's `attr_unrecognised`.
+  const tolerated = '<p foo="1">a</p>';
+  const worse = `<p foo="1">a</p><p>${"a".repeat(70_000)}</p>`;
+
+  it("returns the scan's deferred rather than throwing", () => {
+    const small = scanNoteDocumentNativeBySpan(envelope(tolerated), BINDING, { spanTokens: 1 });
+    expect(small.deferred, "the small body's scan fault").toBe("attr_unrecognised");
+    expect(small.spans).toHaveLength(1);
+
+    const large = scanNoteDocumentNativeBySpan(envelope(worse), BINDING, { spanTokens: 1 });
+    expect(large.deferred, "the worse body's scan fault").toBe("attr_unrecognised");
+    expect(large.spans).toHaveLength(2);
+
+    // The driver still refuses the small body with the tolerated fault: the
+    // scan carries it, so the refusal is the same answer, reached later.
+    expect(
+      reasonOf(() =>
+        decodeNoteDocumentNativeBySpan(envelope(tolerated), BINDING, { spanTokens: 1 }),
+      ),
+    ).toBe("attr_unrecognised");
+  });
+
+  it("replies ok from the scan job with the deferred", () => {
+    const result = runScanJob(7, {
+      envelope: envelope(worse),
+      binding: BINDING,
+      spanTokens: 1,
+    });
+    expect(result.reply.kind).toBe("scan");
+    expect(result.reply.ok).toBe(true);
+    if (!result.reply.ok) return;
+    expect(result.reply.scan.deferred).toBe("attr_unrecognised");
+    expect(result.reply.scan.spans).toHaveLength(2);
+    expect(result.transfer).toEqual([]);
+  });
+
+  it("refuses the read with the span's worse fault through the real worker", async () => {
+    const { received, createWorker } = recordingWorker();
+    const host = built.createProjectionWorkerHost({
+      keyBytes: KEY,
+      jobTimeoutMs: 60_000,
+      createWorker,
+    });
+    try {
+      // The in-process oracle: the span's own bound is worse than the tolerated
+      // scan fault, so the read refuses with the span's reason.
+      expect(
+        reasonOf(() => decodeNoteDocumentNativeBySpan(envelope(worse), BINDING, { spanTokens: 1 })),
+      ).toBe("document_bounds_exceeded");
+
+      const outcome = await host.projectChunked(input(worse), { spanTokens: 1 });
+      expect(outcome).toEqual({ ok: false, reason: "document_bounds_exceeded" });
+
+      // The scan job answered, carrying its tolerated fault; it did not settle.
+      const scanReply = received.find(
+        (message) => (message as { kind?: unknown }).kind === "scan",
+      ) as { ok?: boolean; scan?: { deferred?: string } } | undefined;
+      expect(scanReply?.ok, "the scan job answered").toBe(true);
+      expect(scanReply?.scan?.deferred, "the scan's tolerated fault").toBe("attr_unrecognised");
+
+      // With no span worse than the scan, the same fault is the read's refusal.
+      const small = await host.projectChunked(input(tolerated), { spanTokens: 1 });
+      expect(small).toEqual({ ok: false, reason: "attr_unrecognised" });
     } finally {
       await host.shutdown();
     }
