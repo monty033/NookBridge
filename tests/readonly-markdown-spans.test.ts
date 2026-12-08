@@ -138,7 +138,13 @@ const fixtures: ReadonlyArray<readonly [string, string]> = [
   ["back-to-back blocks", "<p>a</p><p>b</p><p>c</p>"],
 ];
 
-/** Every offset at which the fallback tokenizer starts a whole top-level entry. */
+/**
+ * Every offset at which the fallback tokenizer starts a whole top-level entry.
+ *
+ * This oracle is the scanner's own sink, so on its own it can only pin internal
+ * consistency. The independent proof that a boundary is a whole top-level entry
+ * is the join-equals-whole test: a cut inside an entry changes the render.
+ */
 function entryStarts(html: string): number[] {
   const starts: number[] = [];
   const walk = startReadonlyHtmlWalk(html, READONLY_HTML_LIMITS, {
@@ -178,11 +184,32 @@ describe("read-only fallback span scan", () => {
       const starts = entryStarts(html);
       for (let index = 1; index < spans.length; index++) {
         expect(spans[index]!.start).toBe(spans[index - 1]!.end);
+        // Sink-oracle consistency; the join test is the independent boundary proof.
         expect(starts).toContain(spans[index]!.start);
       }
       for (const span of spans) {
         expect(span.end).toBeGreaterThan(span.start);
         expect(span.tokens).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it("pins each span's token count as the seed for the next span", () => {
+    for (const [name, html] of fixtures) {
+      for (const budget of BUDGETS) {
+        const { spans } = scanReadonlySpans(html, budget);
+        if (spans.length === 0) continue;
+        expect(spans[0]!.count, `${name}: first span count`).toBe(0);
+        for (let index = 1; index < spans.length; index++)
+          expect(spans[index]!.count, `${name}: budget ${budget}, span ${index}`).toBe(
+            spans[index - 1]!.count + spans[index - 1]!.tokens,
+          );
+        const walk = startReadonlyHtmlWalk(html, READONLY_HTML_LIMITS);
+        while (!walk.step(Number.POSITIVE_INFINITY)) {
+          // One whole-body step.
+        }
+        const last = spans.at(-1)!;
+        expect(last.count + last.tokens, `${name}: budget ${budget}, last span`).toBe(walk.tokens);
       }
     }
   });

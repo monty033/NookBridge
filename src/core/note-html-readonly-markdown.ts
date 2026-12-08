@@ -566,6 +566,9 @@ export function readonlySpanMarkdown(
  * Join rendered spans the way the whole renderer joins blocks: each span's
  * blocks abut with one blank line, then the renderer's own collapse and trim
  * run over the lot. A span that renders nothing disappears under that collapse.
+ *
+ * C4d-4: a streaming join must carry the trailing newline run between pieces,
+ * because the `\n{3,}` collapse can span a piece boundary.
  */
 export function readonlySpansMarkdown(
   html: string,
