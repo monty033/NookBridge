@@ -764,6 +764,11 @@ function deadlineHarness(
     readonly maxDeaths?: number;
     readonly deathWindowMs?: number;
     readonly cooldownMs?: number;
+    readonly setDeadlineTimer?: (
+      callback: () => void,
+      delayMs: number,
+    ) => ReturnType<typeof setTimeout>;
+    readonly clearDeadlineTimer?: (handle: ReturnType<typeof setTimeout>) => void;
   } = {},
 ) {
   const builtWorkers: ScriptedWorker[] = [];
@@ -783,6 +788,12 @@ function deadlineHarness(
     ...(options.maxDeaths === undefined ? {} : { maxDeaths: options.maxDeaths }),
     ...(options.deathWindowMs === undefined ? {} : { deathWindowMs: options.deathWindowMs }),
     ...(options.cooldownMs === undefined ? {} : { cooldownMs: options.cooldownMs }),
+    ...(options.setDeadlineTimer === undefined
+      ? {}
+      : { setDeadlineTimer: options.setDeadlineTimer }),
+    ...(options.clearDeadlineTimer === undefined
+      ? {}
+      : { clearDeadlineTimer: options.clearDeadlineTimer }),
   });
   return {
     host,
@@ -817,6 +828,47 @@ const autoReply = (scan: NativeSpanScanResult, delayMs = 0): OnPost => {
     });
   };
 };
+
+/** A deadline timer registry the test can count, inspect and fire by hand. */
+function observingDeadlineTimers() {
+  let nextHandle = 1;
+  let armed = 0;
+  const pending = new Map<number, { callback: () => void; delayMs: number }>();
+
+  const setDeadlineTimer = (
+    callback: () => void,
+    delayMs: number,
+  ): ReturnType<typeof setTimeout> => {
+    armed += 1;
+    const handle = nextHandle++;
+    pending.set(handle, { callback, delayMs });
+    return handle as unknown as ReturnType<typeof setTimeout>;
+  };
+  const clearDeadlineTimer = (handle: ReturnType<typeof setTimeout>): void => {
+    pending.delete(handle as unknown as number);
+  };
+
+  return {
+    setDeadlineTimer,
+    clearDeadlineTimer,
+    get count(): number {
+      return pending.size;
+    },
+    get armed(): number {
+      return armed;
+    },
+    delays(): number[] {
+      return [...pending.values()].map((entry) => entry.delayMs);
+    },
+    fireNext(): void {
+      const first = pending.entries().next();
+      if (first.done) return;
+      const [handle, entry] = first.value;
+      pending.delete(handle);
+      entry.callback();
+    },
+  };
+}
 
 describe("a chunked read's own deadline and the shared breaker", () => {
   it("stops between jobs when the deadline has passed and leaves the worker up", async () => {
@@ -1069,6 +1121,185 @@ describe("a chunked read's own deadline and the shared breaker", () => {
       expect(harness.audits).toEqual([]);
       expect(harness.builtWorkers).toHaveLength(1);
       expect(harness.builtWorkers[0]!.terminations).toBe(0);
+    } finally {
+      await harness.host.shutdown();
+    }
+  });
+
+  it("creates no deadline timer for an omitted or infinite deadline", async () => {
+    const timers = observingDeadlineTimers();
+    const harness = deadlineHarness({
+      setDeadlineTimer: timers.setDeadlineTimer,
+      clearDeadlineTimer: timers.clearDeadlineTimer,
+    });
+    const data = wrapText("<p>unbounded</p><p>read</p>");
+    const scan = scanOf(data, 1);
+    try {
+      harness.setOnPost(autoReply(scan));
+      for (const deadlineMs of [Number.POSITIVE_INFINITY, undefined]) {
+        const read = harness.host.projectChunked(input(data), {
+          spanTokens: 1,
+          ...(deadlineMs === undefined ? {} : { deadlineMs }),
+        });
+        await expect(read).resolves.toMatchObject({ ok: true });
+        expect(timers.armed, `deadlineMs ${String(deadlineMs)}`).toBe(0);
+        expect(timers.count).toBe(0);
+      }
+      expect(harness.audits).toEqual([]);
+    } finally {
+      await harness.host.shutdown();
+    }
+  });
+
+  it("rejects an invalid deadline before any job or worker start", async () => {
+    const timers = observingDeadlineTimers();
+    const harness = deadlineHarness({
+      setDeadlineTimer: timers.setDeadlineTimer,
+      clearDeadlineTimer: timers.clearDeadlineTimer,
+    });
+    try {
+      const invalid = [0, -1, Number.NaN, Number.NEGATIVE_INFINITY, "5" as unknown as number];
+      for (const deadlineMs of invalid) {
+        await expect(
+          harness.host.projectChunked(input(wrapText("<p>x</p>")), { deadlineMs }),
+        ).rejects.toBeInstanceOf(RangeError);
+      }
+      // A caller error is neither a job, a worker start, nor a death.
+      expect(harness.builtWorkers).toHaveLength(0);
+      expect(harness.audits).toEqual([]);
+      expect(timers.armed).toBe(0);
+    } finally {
+      await harness.host.shutdown();
+    }
+  });
+
+  it("clears the deadline timer when the read settles by reply", async () => {
+    const timers = observingDeadlineTimers();
+    const harness = deadlineHarness({
+      setDeadlineTimer: timers.setDeadlineTimer,
+      clearDeadlineTimer: timers.clearDeadlineTimer,
+    });
+    const data = wrapText("<p>reply</p><p>before</p><p>deadline</p>");
+    const scan = scanOf(data, 1);
+    try {
+      harness.setOnPost(autoReply(scan));
+      const read = harness.host.projectChunked(input(data), {
+        spanTokens: 1,
+        deadlineMs: 60_000,
+      });
+      await expect(read).resolves.toMatchObject({ ok: true });
+      // Armed once and cleared by the read's `finally`.
+      expect(timers.armed).toBe(1);
+      expect(timers.count).toBe(0);
+    } finally {
+      await harness.host.shutdown();
+    }
+  });
+
+  it("clears the deadline timer when it expires at a job boundary", async () => {
+    let clock = 0;
+    const timers = observingDeadlineTimers();
+    const harness = deadlineHarness({
+      now: () => clock,
+      setDeadlineTimer: timers.setDeadlineTimer,
+      clearDeadlineTimer: timers.clearDeadlineTimer,
+    });
+    const data = wrapText("<p>boundary</p><p>expiry</p>");
+    const scan = scanOf(data, 1);
+    try {
+      const read = harness.host.projectChunked(input(data), {
+        spanTokens: 1,
+        deadlineMs: 10_000,
+      });
+      await tick();
+      const worker = harness.builtWorkers[0]!;
+      expect(timers.count).toBe(1);
+      // The clock passes the deadline before the timer fires; the boundary check
+      // rejects and the `finally` clears the still-pending timer.
+      clock = 20_000;
+      worker.reply({ kind: "scan", id: worker.lastId, ok: true, scan });
+      await expect(read).rejects.toBeInstanceOf(built.ProjectionWorkerUnavailableError);
+      expect(timers.count).toBe(0);
+    } finally {
+      await harness.host.shutdown();
+    }
+  });
+
+  it("does not expire a deadline beyond the setTimeout clamp early", async () => {
+    const maxDelay = 2_147_483_647;
+    let clock = 0;
+    const timers = observingDeadlineTimers();
+    const harness = deadlineHarness({
+      now: () => clock,
+      jobTimeoutMs: 50,
+      setDeadlineTimer: timers.setDeadlineTimer,
+      clearDeadlineTimer: timers.clearDeadlineTimer,
+    });
+    const data = wrapText("<p>long</p><p>deadline</p>");
+    try {
+      const read = harness.host.projectChunked(input(data), {
+        spanTokens: 1,
+        deadlineMs: maxDelay + 5_000,
+      });
+      let rejected = false;
+      void read.catch(() => {
+        rejected = true;
+      });
+      await tick();
+      expect(timers.armed).toBe(1);
+      // The initial arm is clamped to Node's maximum delay.
+      expect(timers.delays()).toEqual([maxDelay]);
+
+      // Firing the clamped timer before the clock reaches the deadline re-arms
+      // instead of expiring the read.
+      timers.fireNext();
+      await tick();
+      expect(rejected).toBe(false);
+      expect(timers.count).toBe(1);
+      expect(timers.delays()).toEqual([maxDelay]);
+
+      // Once the clock reaches the deadline, the next firing expires it.
+      clock = maxDelay + 5_000;
+      timers.fireNext();
+      await expect(read).rejects.toBeInstanceOf(built.ProjectionWorkerUnavailableError);
+      expect(rejected).toBe(true);
+      expect(timers.count).toBe(0);
+    } finally {
+      await harness.host.shutdown();
+    }
+  });
+
+  it("records one death when the deadline expires and the in-flight job then times out", async () => {
+    const harness = deadlineHarness({ jobTimeoutMs: 15, maxDeaths: 3, cooldownMs: 100 });
+    const canary = "CANARY-c4d3c-combined";
+    const data = wrapText(`<p>${canary}</p>`);
+    const scan = scanOf(data, 1);
+    try {
+      const read = harness.host.projectChunked(input(data), {
+        spanTokens: 1,
+        deadlineMs: 5,
+      });
+      const error = await read.then(
+        () => undefined,
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(built.ProjectionWorkerUnavailableError);
+      expect(String((error as Error).message)).not.toContain(canary);
+      // The deadline is not a death.
+      expect(harness.audits).toEqual([]);
+      expect(harness.builtWorkers).toHaveLength(1);
+
+      // The job it left in flight now reaches its own timeout: one real death.
+      await new Promise<void>((resolve) => setTimeout(resolve, 40));
+      expect(harness.audits.map((event) => event.reason)).toEqual(["timeout"]);
+      expect(harness.builtWorkers[0]!.terminations).toBe(1);
+      expect(JSON.stringify(harness.audits)).not.toContain(canary);
+
+      // The read rejected once; a fresh read works on the restarted worker.
+      harness.setOnPost(autoReply(scan));
+      const next = await harness.host.projectChunked(input(data), { spanTokens: 1 });
+      expect(next.ok).toBe(true);
+      expect(harness.builtWorkers).toHaveLength(2);
     } finally {
       await harness.host.shutdown();
     }

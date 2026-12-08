@@ -89,6 +89,15 @@ export interface ProjectionWorkerHostOptions {
   readonly audit?: (event: ProjectionWorkerAuditEvent) => void;
   readonly now?: () => number;
   /**
+   * Injected by tests to observe the read-deadline timer. Defaults to
+   * `node:timers`; the per-job timeout timer is unaffected.
+   */
+  readonly setDeadlineTimer?: (
+    callback: () => void,
+    delayMs: number,
+  ) => ReturnType<typeof setTimer>;
+  readonly clearDeadlineTimer?: (handle: ReturnType<typeof setTimer>) => void;
+  /**
    * How long one job may take, measured from its dispatch. The caller derives it
    * from the request deadline less a margin, so it keeps one projection from
    * consuming a request's whole budget; it bounds the projection, not the
@@ -155,16 +164,18 @@ export interface ChunkedProjectionOptions {
    */
   readonly stepTokens?: number;
   /**
-   * Wall-clock bound for the whole read, measured from this call; a positive,
-   * finite number of milliseconds. Omitted means no read deadline: `T_max` is
-   * still an owner decision, so this slice chooses no production value.
+   * Wall-clock bound for the whole read, measured from this call. Omitted or
+   * `Infinity` means no read deadline: `T_max` is still an owner decision, so
+   * this slice chooses no production value. Any other value must be a positive
+   * finite number of milliseconds; zero, negative and `NaN` are caller errors.
    *
    * Expiry is not a worker death. The read rejects `ProjectionWorkerUnavailableError`,
    * nothing more is posted for it, its still-queued jobs are removed, and a job
    * already in flight is left to finish under its own job timeout (its reply is
    * discarded). The worker stays up for the next job, no audit event is emitted
    * (the closed `timeout|heap|crash` vocabulary describes worker exits, and a
-   * deadline is not one), and the breaker is untouched.
+   * deadline is not one), and the breaker is untouched. A very long deadline is
+   * armed in clamped slices and re-checked, so it never expires early.
    */
   readonly deadlineMs?: number;
 }
@@ -196,6 +207,8 @@ const DEFAULT_JOB_TIMEOUT_MS = 8_000;
 const DEFAULT_MAX_DEATHS = 3;
 const DEFAULT_DEATH_WINDOW_MS = 60_000;
 const DEFAULT_COOLDOWN_MS = 30_000;
+/** Node clamps a `setTimeout` delay above 2^31−1 ms to 1 ms. */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 function isOutOfMemory(error: unknown): boolean {
   try {
@@ -314,6 +327,8 @@ export function createProjectionWorkerHost(
     ((url: URL, keyBytes: Uint8Array, workerOptions: RealWorkerOptions) =>
       startRealWorker(url, keyBytes, workerOptions.resourceLimits));
   const now = options.now ?? (() => Date.now());
+  const setDeadlineTimer = options.setDeadlineTimer ?? setTimer;
+  const clearDeadlineTimer = options.clearDeadlineTimer ?? clearTimerHandle;
   const jobTimeoutMs = options.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
   const maxDeaths = options.maxDeaths ?? DEFAULT_MAX_DEATHS;
   const deathWindowMs = options.deathWindowMs ?? DEFAULT_DEATH_WINDOW_MS;
@@ -547,8 +562,18 @@ export function createProjectionWorkerHost(
       (!Number.isSafeInteger(stepTokens) || stepTokens <= 0)
     )
       throw new RangeError("a step must consume a positive whole number of tokens");
-    if (deadlineMs !== undefined && (!Number.isFinite(deadlineMs) || deadlineMs <= 0))
-      throw new RangeError("a read deadline must be a positive, finite number of milliseconds");
+    if (
+      deadlineMs !== undefined &&
+      deadlineMs !== Number.POSITIVE_INFINITY &&
+      (!Number.isFinite(deadlineMs) || deadlineMs <= 0)
+    )
+      throw new RangeError(
+        "a read deadline must be a positive, finite number of milliseconds, or Infinity",
+      );
+    // `Infinity` is the "unbounded" sentinel, as it is for `stepTokens`: it means
+    // the same as omitting the option, and no timer is created at all.
+    const boundedDeadlineMs =
+      deadlineMs === undefined || deadlineMs === Number.POSITIVE_INFINITY ? undefined : deadlineMs;
 
     // Mirror `project`: a closed host, or an open breaker, answers without a
     // job. `project` resolves `undefined`; a chunked read has no answer to
@@ -556,25 +581,39 @@ export function createProjectionWorkerHost(
     if (closed || now() < unavailableUntil) throw new ProjectionWorkerUnavailableError();
 
     const read: ReadCancellation = { cancelled: false };
-    const deadlineAt = deadlineMs === undefined ? undefined : now() + deadlineMs;
+    const deadlineAt = boundedDeadlineMs === undefined ? undefined : now() + boundedDeadlineMs;
     const pastDeadline = (): boolean => deadlineAt !== undefined && now() >= deadlineAt;
 
     let deadlineTimer: ReturnType<typeof setTimer> | undefined;
     let rejectDeadline: ((reason: unknown) => void) | undefined;
+
+    // Node clamps a `setTimeout` delay above 2^31−1 ms to 1 ms, so a long
+    // deadline is armed in clamped slices and re-checked: only a clock that has
+    // actually reached `deadlineAt` expires the read.
+    const armDeadline = (): void => {
+      if (read.cancelled) return;
+      const remaining = deadlineAt! - now();
+      if (remaining > 0) {
+        deadlineTimer = setDeadlineTimer(
+          armDeadline,
+          Math.max(1, Math.min(remaining, MAX_TIMER_DELAY_MS)),
+        );
+        return;
+      }
+      // No audit event: a read deadline is not a worker exit, and the closed
+      // `timeout|heap|crash` vocabulary describes only those.
+      cancelRead(read);
+      rejectDeadline?.(new ProjectionWorkerUnavailableError());
+    };
+
     const deadlinePromise =
-      deadlineMs === undefined
+      deadlineAt === undefined
         ? undefined
         : new Promise<never>((_resolve, reject) => {
             rejectDeadline = reject;
-            deadlineTimer = setTimer(
-              () => {
-                if (read.cancelled) return;
-                // No audit event: a read deadline is not a worker exit, and the
-                // closed `timeout|heap|crash` vocabulary describes only those.
-                cancelRead(read);
-                rejectDeadline?.(new ProjectionWorkerUnavailableError());
-              },
-              Math.max(1, deadlineMs),
+            deadlineTimer = setDeadlineTimer(
+              armDeadline,
+              Math.max(1, Math.min(deadlineAt - now(), MAX_TIMER_DELAY_MS)),
             );
           });
 
@@ -690,7 +729,7 @@ export function createProjectionWorkerHost(
         ? await loop()
         : await Promise.race([loop(), deadlinePromise]);
     } finally {
-      if (deadlineTimer !== undefined) clearTimerHandle(deadlineTimer);
+      if (deadlineTimer !== undefined) clearDeadlineTimer(deadlineTimer);
     }
   };
 
