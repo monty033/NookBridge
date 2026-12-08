@@ -519,8 +519,9 @@ install_artifact() {
   # start does not change what the installer wrote.  The state directory is 0700
   # (StateDirectoryMode=): only the service user and root touch it, and every
   # state file inside is mode 0600.  The runtime directory is 0750
-  # (RuntimeDirectoryMode=): the socket group needs traversal, not listing, to
-  # reach the sockets inside it.  These run in fake-root mode too, so the
+  # (RuntimeDirectoryMode=): the socket group needs to traverse it to reach the
+  # sockets inside, and since it holds only those sockets the read bit that
+  # comes with 0750 exposes nothing.  These run in fake-root mode too, so the
   # contract test can compare the modes the installer writes with the ones the
   # unit declares; only the chown needs root.
   chmod 0700 "$STATE_DIR"
