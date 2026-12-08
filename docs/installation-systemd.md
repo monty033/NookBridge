@@ -93,10 +93,10 @@ nookbridge-health --socket /run/nookbridge/nookbridge.sock
 systemctl status nookd.service --no-pager
 ```
 
-The long-running process runs as `nookbridge`, uses the private state group plus
-the `nookbridge-clients` supplementary boundary, and binds the Unix socket at
-`/run/nookbridge/nookbridge.sock`. This installer does not create a TCP or HTTP
-listener.
+The long-running process runs as `nookbridge` with the `nookbridge-clients`
+service group and `nookbridge` as a supplementary group, and binds the Unix
+socket at `/run/nookbridge/nookbridge.sock` in the `nookbridge-clients` group
+(mode 0770). This installer does not create a TCP or HTTP listener.
 
 ### The operator group is the mutation capability
 
@@ -104,9 +104,12 @@ The installer creates three groups:
 
 | group | purpose |
 | --- | --- |
-| `nookbridge` | private state group; owns the state directory |
-| `nookbridge-clients` | the daemon-socket client group — access to the daemon socket, subject to the service readPolicy |
+| `nookbridge` | supplementary group for the service |
+| `nookbridge-clients` | the service's primary group and the daemon-socket client group — access to the daemon socket, subject to the service readPolicy |
 | `nookbridge-operators` | the operator listener — every operator method, reads and mutations alike |
+
+`/var/lib/nookbridge` is owned by `nookbridge:nookbridge-clients`. State files
+are created mode 0600, so the group grants no read of their contents.
 
 `nookbridge-operators` is created but nobody is added to it. That is deliberate:
 membership is what allows a peer to reach the operator listener at all - reads
