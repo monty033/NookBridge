@@ -326,6 +326,38 @@ export const LARGE_BODY_SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_
 export const WORKER_ROUTING_CHARS = 32_768;
 
 /**
+ * V8 old-generation heap cap for the one projection worker, in MiB.
+ *
+ * The worker is a second V8 isolate inside a service capped by a cgroup
+ * (`MemoryMax=4G`). Node's default old space per isolate is ~4 GiB — measured
+ * at 4,144 MiB of `heap_size_limit` — which already exceeds that cgroup, so
+ * without this cap a runaway decode grows until the kernel OOM-kills the whole
+ * daemon instead of the worker dying alone as a `heap` worker death (which the
+ * host already classifies and the breaker already counts).
+ *
+ * Sized from measurements, not from the note ceiling. The worst row the read
+ * path accepts today (~4,096 dense blocks, ~262 KB) needs ~22 MiB of worker
+ * heap; a chunked span at a 4,096-token budget needs at most ~57 MiB; a whole
+ * dense decode at Notesnook's ceiling needs 4–7.5 GiB and is deliberately not
+ * something one job may do. 256 MiB leaves ~2.4× headroom over the worst span.
+ *
+ * Staging value: #337/C6 re-measures it once C1's span budget `N` is fixed.
+ */
+export const PROJECTION_WORKER_OLD_GENERATION_MB = 256;
+
+/** V8 young-generation heap cap for the one projection worker, in MiB. */
+export const PROJECTION_WORKER_YOUNG_GENERATION_MB = 32;
+
+/**
+ * Stack cap for the one projection worker, in MiB.
+ *
+ * The decoder, renderer and Markdown parser recurse, so this is the stack
+ * safety bound the design reasons about. Default worker stacks are 4 MiB;
+ * 8 MiB covers the deepest shapes the read path admits with room to spare.
+ */
+export const PROJECTION_WORKER_STACK_MB = 8;
+
+/**
  * Stored row size above which one read at a time may hold its row on the main
  * thread.
  *
@@ -530,6 +562,9 @@ export const SIZE_LIMITS = Object.freeze({
   LARGE_BODY_SLOT_BYTES,
   MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
+  PROJECTION_WORKER_OLD_GENERATION_MB,
+  PROJECTION_WORKER_YOUNG_GENERATION_MB,
+  PROJECTION_WORKER_STACK_MB,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   BODY_RECEIVE_TIMEOUT_MS,
