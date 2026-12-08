@@ -339,7 +339,9 @@ export const WORKER_ROUTING_CHARS = 32_768;
  * path accepts today (~4,096 dense blocks, ~262 KB) needs ~22 MiB of worker
  * heap; a chunked span at a 4,096-token budget needs at most ~57 MiB; a whole
  * dense decode at Notesnook's ceiling needs 4–7.5 GiB and is deliberately not
- * something one job may do. 256 MiB leaves ~2.4× headroom over the worst span.
+ * something one job may do. 256 MiB is ~4.5× the measured chunked span at a
+ * 4,096-token budget (~57 MiB) and ~2.4× the lifted one-block 11.79 MB span
+ * (~108 MiB).
  *
  * Staging value: #337/C6 re-measures it once C1's span budget `N` is fixed.
  */

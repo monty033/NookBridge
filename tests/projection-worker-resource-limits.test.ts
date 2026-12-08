@@ -19,7 +19,7 @@ import { dirname, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { LoadServiceConfigResult, ServiceConfig } from "../src/config/service-config.js";
 import {
@@ -30,6 +30,7 @@ import {
 import type { SecureKeyStore } from "../src/keystore/keystore.js";
 import { startNookd, type NookdStartupFactories, type NookdStartupRuntime } from "../src/nookd.js";
 import type {
+  ProjectionWorkerAuditEvent,
   ProjectionWorkerHost,
   ProjectionWorkerHostOptions,
 } from "../src/service/projection-worker.js";
@@ -101,6 +102,10 @@ beforeAll(async () => {
   )) as typeof ProjectionWorkerModule;
 }, 320_000);
 
+afterAll(() => {
+  rmSync(OUT, { recursive: true, force: true });
+});
+
 describe("the projection worker's heap limits", () => {
   it("lets a real OOM die as one heap death and keeps the parent serving", async () => {
     const audits: unknown[] = [];
@@ -120,6 +125,43 @@ describe("the projection worker's heap limits", () => {
       const next = await host.project(smallInput);
       expect(next?.outcome).toBe("strict");
       expect(next?.markdown).toContain("small");
+    } finally {
+      await host.shutdown();
+    }
+  }, 60_000);
+
+  it("opens the breaker after three real heap deaths and recovers after its cooldown", async () => {
+    // Injected clock: the three deaths and the open window land at one instant,
+    // so the test is deterministic and does not wait 30 s.
+    let clock = 1_000;
+    const audits: ProjectionWorkerAuditEvent[] = [];
+    const host = built.createProjectionWorkerHost({
+      keyBytes: Uint8Array.from(Buffer.alloc(32, 7)),
+      resourceLimits: { maxOldGenerationSizeMb: 12, maxYoungGenerationSizeMb: 16 },
+      jobTimeoutMs: 60_000,
+      now: () => clock,
+      maxDeaths: 3,
+      deathWindowMs: 60_000,
+      cooldownMs: 30_000,
+      audit: (event) => audits.push(event),
+    });
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        await expect(host.project(denseInput)).resolves.toBeUndefined();
+      }
+      expect(audits.map((event) => event.reason)).toEqual(["heap", "heap", "heap"]);
+
+      // The breaker is open. A job that would otherwise succeed resolves
+      // `undefined` without being posted: no fourth worker starts and no fourth
+      // death is recorded. A breaker that failed to open would answer `strict`.
+      await expect(host.project(smallInput)).resolves.toBeUndefined();
+      expect(audits).toHaveLength(3);
+
+      // Past the cooldown the same job succeeds on a fresh worker.
+      clock += 30_001;
+      const recovered = await host.project(smallInput);
+      expect(recovered?.outcome).toBe("strict");
+      expect(audits).toHaveLength(3);
     } finally {
       await host.shutdown();
     }
