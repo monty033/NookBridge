@@ -1,0 +1,593 @@
+/**
+ * C4d-3b — the chunked-read worker protocol.
+ *
+ * A chunked read is a scan job followed by one span job per span. Through the
+ * real built worker it must equal the in-process by-span decode; each span job
+ * must carry only the container tag and its own bytes; the Markdown piece must
+ * be transferred, not cloned. The project job is untouched and must keep
+ * working beside the new jobs on the same host.
+ */
+
+import { Buffer } from "node:buffer";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import process from "node:process";
+import { setImmediate } from "node:timers";
+import { fileURLToPath, pathToFileURL, type URL } from "node:url";
+import { TextDecoder, TextEncoder } from "node:util";
+import { MessageChannel, Worker } from "node:worker_threads";
+
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+
+import {
+  configureOpaquePlaceholderKeyBytes,
+  createNativeFoldRecord,
+  decodeNoteDocumentNativeBySpan,
+  mergeNativeSpanFaults,
+  NoteDocumentNativeError,
+  startNativeSpanScan,
+  type NativeFoldRecord,
+  type NativeSpanScanResult,
+} from "../src/core/note-document-native.js";
+import type { NoteDocumentErrorCode } from "../src/core/note-document.js";
+import type * as Markdown from "../src/core/note-document-markdown.js";
+import { NOTE_DOCUMENT_MARKDOWN_HEADER as HEADER } from "../src/core/note-document-markdown.js";
+import { serializeNoteDocumentMarkdown } from "../src/core/note-document-markdown.js";
+import { projectStoredContent } from "../src/service/stored-content-projection.js";
+import type { ProjectionWorkerLike } from "../src/service/projection-worker.js";
+import { runSpanJob } from "../src/service/projection-worker-jobs.js";
+import type * as ProjectionWorkerModule from "../src/service/projection-worker.js";
+
+/** The serializer refusal this file injects; only the refusal test sets it. */
+const injected = vi.hoisted(() => ({ refuse: false }));
+
+// Delegate by default, so the in-process oracle and the fold are untouched;
+// when the flag is raised, the strict serializer refuses every span.
+vi.mock("../src/core/note-document-markdown.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof Markdown>();
+  const { NoteDocumentError } = await import("../src/core/note-document.js");
+  return {
+    ...actual,
+    serializeNoteDocumentMarkdown: (
+      document: Parameters<typeof actual.serializeNoteDocumentMarkdown>[0],
+    ) => {
+      if (injected.refuse) throw new NoteDocumentError("malformed_link", "markdown_emission");
+      return actual.serializeNoteDocumentMarkdown(document);
+    },
+  };
+});
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+// A private build, so this file never races the entry test's `dist` build and
+// mutations in `src` are always what the worker runs. Ignored by git.
+const OUT = resolve(ROOT, "node_modules/.cache/nb-c4d3b-test-dist");
+const ENTRY = resolve(OUT, "service/projection-worker-entry.js");
+const KEY = Buffer.alloc(32, 11);
+const BINDING = { noteId: "note-c4d3b", revision: "rev_c4d3b" } as const;
+
+configureOpaquePlaceholderKeyBytes(KEY);
+
+let built: typeof ProjectionWorkerModule;
+
+beforeAll(async () => {
+  rmSync(OUT, { recursive: true, force: true });
+  mkdirSync(OUT, { recursive: true });
+  execFileSync(
+    process.execPath,
+    [
+      resolve(ROOT, "node_modules/typescript/bin/tsc"),
+      "-p",
+      "tsconfig.build.json",
+      "--outDir",
+      OUT,
+    ],
+    { cwd: ROOT, stdio: "ignore", timeout: 300_000 },
+  );
+  if (!existsSync(ENTRY)) throw new Error("the build did not emit the worker entry");
+  built = (await import(
+    pathToFileURL(resolve(OUT, "service/projection-worker.js")).href
+  )) as typeof ProjectionWorkerModule;
+}, 320_000);
+
+afterAll(() => {
+  rmSync(OUT, { recursive: true, force: true });
+});
+
+const wrapText = (body: string): string => `<div data-type="document">${body}</div>`;
+const envelope = (data: string): unknown => ({ type: "tiptap" as const, data });
+const input = (data: string) => ({ envelope: envelope(data), binding: BINDING });
+const budgets: readonly number[] = [1, 2, 3, 7, Number.POSITIVE_INFINITY];
+
+const body = [
+  "<h1>Title</h1>",
+  "<p>First paragraph with a <strong>mark</strong>.</p>",
+  "<ul><li><p>one</p></li><li><p>two</p></li></ul>",
+  "<blockquote><p>quoted</p></blockquote>",
+  "<pre><code>const a = 1;</code></pre>",
+  "<hr>",
+  "<p>Tail paragraph.</p>",
+].join("");
+
+const tallPreserved = () => `<h4><span style="color:red">${"note ".repeat(800)}</span></h4>`;
+const oversizedCallout = () =>
+  `<div data-type="callout" data-variant="info">${`<p>${"word ".repeat(1400)}</p>`.repeat(9)}${tallPreserved().repeat(3)}</div>`;
+const retrySource = () =>
+  `<p>before</p>${tallPreserved()}<p>between</p>${oversizedCallout()}<p>after</p>${tallPreserved()}`;
+
+/**
+ * Shapes chosen in the existing worker test: escaping, a refused lone
+ * surrogate, many tiny blocks, a span whose strict Markdown is refused, opaque
+ * content, the read-only-only shape, the retry fixture and the two container
+ * forms. Each is compared at every budget.
+ */
+const fixtures: readonly { readonly name: string; readonly data: string }[] = [
+  { name: "mixed-document", data: wrapText(body) },
+  { name: "leading-gap", data: wrapText(`\n ${body}`) },
+  { name: "bare-body", data: body },
+  { name: "bare-paragraphs", data: "<p>a</p><p>b</p><p>c</p>" },
+  {
+    name: "escape-dense",
+    data: wrapText('<p>quotes "and" backslashes \\ and &lt;tags&gt;</p>'),
+  },
+  { name: "lone-surrogate", data: wrapText("<p>a\uD800b</p>") },
+  { name: "many-tiny-blocks", data: wrapText("<p>x</p>".repeat(200)) },
+  {
+    name: "over-the-strict-bound",
+    data: wrapText(`<p>${"y".repeat(60_000)}</p>`),
+  },
+  {
+    name: "opaque-heavy",
+    data: wrapText('<p><span data-type="opaque">o</span></p>'.repeat(50)),
+  },
+  { name: "fallback-only", data: wrapText('<video src="x"></video><p>after</p>') },
+  {
+    name: "opaque-list",
+    data: wrapText('<ul class="checklist simple-checklist"><li><p>x</p></li></ul><p>after</p>'),
+  },
+  { name: "opaque-pair", data: wrapText("<hr><hr>") },
+  {
+    name: "tolerated-container",
+    data: '<div class="note" data-type="document"><p>a</p><p>b</p></div>',
+  },
+  { name: "retry", data: retrySource() },
+];
+
+const joinPieces = (pieces: readonly string[]): string =>
+  pieces.map((piece) => `${piece.replace(/\n+$/, "")}\n`).join("");
+
+const scanOf = (data: string, tokens: number): NativeSpanScanResult => {
+  const scan = startNativeSpanScan(data, tokens);
+  while (!scan.step(1));
+  return scan.take();
+};
+
+/** The one-span job the by-span transport rule describes. */
+function spanJobInput(
+  data: string,
+  scan: NativeSpanScanResult,
+  index: number,
+  fold: NativeFoldRecord,
+) {
+  const span = scan.spans[index]!;
+  const open =
+    scan.container === undefined ? "" : data.slice(scan.container.start, scan.container.openEnd);
+  const bytes = data.slice(span.start, span.end);
+  const container = scan.container === undefined ? undefined : { start: 0, openEnd: open.length };
+  return {
+    body: open + bytes,
+    binding: BINDING,
+    container,
+    span: { ...span, start: open.length, end: open.length + bytes.length },
+    fold,
+  };
+}
+
+const tick = (): Promise<void> => new Promise((resolveTick) => setImmediate(resolveTick));
+
+describe("chunked projection through the real worker", () => {
+  it("equals the in-process by-span decode at every budget", async () => {
+    const host = built.createProjectionWorkerHost({ keyBytes: KEY, jobTimeoutMs: 60_000 });
+    try {
+      for (const fixture of fixtures) {
+        for (const spanTokens of budgets) {
+          const label = `${fixture.name} @${spanTokens}`;
+          let reference:
+            | { readonly run: ReturnType<typeof decodeNoteDocumentNativeBySpan> }
+            | { readonly reason: string };
+          try {
+            reference = {
+              run: decodeNoteDocumentNativeBySpan(envelope(fixture.data), BINDING, { spanTokens }),
+            };
+          } catch (error) {
+            reference = {
+              reason: error instanceof NoteDocumentNativeError ? error.reason : "unexpected",
+            };
+          }
+          const outcome = await host.projectChunked(input(fixture.data), { spanTokens });
+          if (!("run" in reference)) {
+            expect(outcome, `${label}: refusal`).toEqual({ ok: false, reason: reference.reason });
+            continue;
+          }
+          expect(outcome.ok, `${label}: accepted`).toBe(true);
+          if (!outcome.ok) continue;
+          const run = reference.run;
+          expect(outcome.pieces.length, `${label}: span count`).toBe(run.pieces.length);
+          for (let index = 0; index < run.pieces.length; index += 1) {
+            const piece = outcome.pieces[index]!;
+            if (run.pieces[index] === undefined) {
+              expect(piece.markdown, `${label}: span ${index} has no Markdown`).toBeUndefined();
+              continue;
+            }
+            expect(piece.markdown, `${label}: span ${index} bytes`).toBeDefined();
+            expect(new TextDecoder().decode(piece.markdown), `${label}: span ${index}`).toBe(
+              run.pieces[index],
+            );
+          }
+          if (run.pieces.every((piece) => piece !== undefined)) {
+            const joined = joinPieces(
+              outcome.pieces.map((piece) => new TextDecoder().decode(piece.markdown)),
+            );
+            expect(joined, `${label}: C0 join`).toBe(
+              serializeNoteDocumentMarkdown(run.document).slice(HEADER.length),
+            );
+          }
+          expect(outcome.record, `${label}: carried record`).toEqual(run.record);
+        }
+      }
+    } finally {
+      await host.shutdown();
+    }
+  }, 180_000);
+
+  it("sends the body once to the scan and only tag+span bytes to a span job", async () => {
+    const posted: { kind?: string; id: number; input: Record<string, unknown> }[] = [];
+    const createWorker = (
+      entryUrl: URL,
+      keyBytes: Uint8Array,
+      options: { resourceLimits?: Record<string, number> },
+    ): ProjectionWorkerLike => {
+      const real = new Worker(entryUrl, {
+        workerData: Object.freeze({ placeholderKeyBytes: keyBytes }),
+        ...(options.resourceLimits === undefined ? {} : { resourceLimits: options.resourceLimits }),
+      });
+      return {
+        postMessage: (message) => {
+          posted.push(message as { kind?: string; id: number; input: Record<string, unknown> });
+          real.postMessage(message);
+        },
+        onMessage: (listener) => void real.on("message", listener),
+        onError: (listener) => void real.on("error", listener),
+        onExit: (listener) => void real.on("exit", listener),
+        terminate: () => void real.terminate(),
+      };
+    };
+    const canary = "CANARY-c4d3b-9f3a";
+    const data = wrapText(`<p>first</p><p>second</p><p>${canary}</p><p>fourth</p>`);
+    const host = built.createProjectionWorkerHost({
+      keyBytes: KEY,
+      jobTimeoutMs: 60_000,
+      createWorker,
+    });
+    try {
+      const outcome = await host.projectChunked(input(data), { spanTokens: 1 });
+      expect(outcome.ok).toBe(true);
+      const scans = posted.filter((message) => message.kind === "scan");
+      const spans = posted.filter((message) => message.kind === "span");
+      expect(scans, "one scan job carries the body").toHaveLength(1);
+      expect((scans[0]!.input.envelope as { data: string }).data).toContain(canary);
+      expect(spans.length, "one span job per span").toBeGreaterThan(1);
+      for (const job of spans) {
+        const jobBody = job.input.body as string;
+        // Never the whole body.
+        expect(jobBody.length, "span job body is smaller than the row").toBeLessThan(data.length);
+        expect(jobBody.startsWith('<div data-type="document">')).toBe(true);
+        // The span's own bytes are all it gets.
+        const encoded = Buffer.byteLength(JSON.stringify(job), "utf8");
+        expect(encoded).toBeLessThan(Buffer.byteLength(data, "utf8") + 1_024);
+      }
+      // The canary is outside every span but the one that owns it.
+      expect(spans.filter((job) => (job.input.body as string).includes(canary))).toHaveLength(1);
+      expect(spans[0]!.input.body as string).not.toContain(canary);
+    } finally {
+      await host.shutdown();
+    }
+  }, 60_000);
+
+  it("runs a project job and a chunked read on the same host without corrupting either", async () => {
+    const host = built.createProjectionWorkerHost({ keyBytes: KEY, jobTimeoutMs: 60_000 });
+    const projectInput = {
+      envelope: envelope('<div data-type="document"><p>project</p></div>'),
+      binding: { noteId: "note-project", revision: "rev_project" },
+    };
+    const chunkedInput = input(wrapText(body));
+    try {
+      const [projected, chunked] = await Promise.all([
+        host.project(projectInput),
+        host.projectChunked(chunkedInput, { spanTokens: 3 }),
+      ]);
+      expect(projected).toEqual(projectStoredContent(projectInput));
+      const reference = decodeNoteDocumentNativeBySpan(chunkedInput.envelope, BINDING, {
+        spanTokens: 3,
+      });
+      expect(chunked.ok).toBe(true);
+      if (!chunked.ok) return;
+      expect(chunked.record).toEqual(reference.record);
+      expect(
+        joinPieces(chunked.pieces.map((piece) => new TextDecoder().decode(piece.markdown))),
+      ).toBe(serializeNoteDocumentMarkdown(reference.document).slice(HEADER.length));
+    } finally {
+      await host.shutdown();
+    }
+  }, 60_000);
+
+  it("refuses with the scan-first, by-index fault", async () => {
+    const data = wrapText('<p dir="x">a</p><p data-x="1" foo="2">b</p>');
+    // Same-severity faults: the lowest span index wins even out of arrival order.
+    const outOfOrder = new Map<number, "attr_unrecognised" | "dir_unrecognised">();
+    outOfOrder.set(2, "attr_unrecognised");
+    outOfOrder.set(0, "dir_unrecognised");
+    outOfOrder.set(1, "attr_unrecognised");
+    expect(mergeNativeSpanFaults(undefined, outOfOrder)).toBe("dir_unrecognised");
+    expect(mergeNativeSpanFaults("crlf_line_ending", outOfOrder)).toBe("crlf_line_ending");
+
+    const host = built.createProjectionWorkerHost({ keyBytes: KEY, jobTimeoutMs: 60_000 });
+    try {
+      const outcome = await host.projectChunked(input(data), { spanTokens: 1 });
+      expect(outcome).toEqual({ ok: false, reason: "dir_unrecognised" });
+    } finally {
+      await host.shutdown();
+    }
+  }, 60_000);
+});
+
+describe("a span's Markdown piece", () => {
+  it("is transferred, not cloned", async () => {
+    const data = wrapText(body);
+    const scan = scanOf(data, 2);
+    const first = runSpanJob(1, spanJobInput(data, scan, 0, createNativeFoldRecord()));
+    expect(first.reply.ok).toBe(true);
+    if (!first.reply.ok || first.reply.markdown === undefined) return;
+    const bytes = first.reply.markdown;
+    expect(bytes.byteOffset, "the piece owns its bytes").toBe(0);
+    expect(bytes.buffer.byteLength, "the piece owns its bytes").toBe(bytes.byteLength);
+    expect(first.transfer).toEqual([bytes.buffer]);
+
+    const { port1, port2 } = new MessageChannel();
+    const received = new Promise<{ markdown: Uint8Array }>((resolveMessage) =>
+      port2.once("message", resolveMessage),
+    );
+    try {
+      port1.postMessage(first.reply, [...first.transfer]);
+      // A transfer detaches the sender's view before `postMessage` returns.
+      expect(bytes.byteLength, "the worker's view is detached").toBe(0);
+      const arrived = (await received).markdown;
+      expect(arrived.byteLength).toBeGreaterThan(0);
+      const reference = decodeNoteDocumentNativeBySpan(envelope(data), BINDING, { spanTokens: 2 });
+      expect(new TextDecoder().decode(arrived)).toBe(reference.pieces[0]);
+    } finally {
+      port1.close();
+      port2.close();
+    }
+  });
+
+  it("carries the serializer's closed code when the piece is undefined", () => {
+    const data = wrapText(body);
+    const scan = scanOf(data, 0);
+    injected.refuse = true;
+    try {
+      const result = runSpanJob(1, spanJobInput(data, scan, 0, createNativeFoldRecord()));
+      expect(result.reply.ok).toBe(true);
+      if (!result.reply.ok) return;
+      expect(result.reply.markdown).toBeUndefined();
+      expect(result.reply.serializationReason).toBe<NoteDocumentErrorCode>("malformed_link");
+      expect(result.reply.serializationStage).toBe("markdown_emission");
+      expect(result.transfer).toEqual([]);
+    } finally {
+      injected.refuse = false;
+    }
+  });
+});
+
+/** A worker the test drives by hand; it records every post. */
+class ScriptedWorker implements ProjectionWorkerLike {
+  readonly sent: { kind?: string; id: number; input: Record<string, unknown> }[] = [];
+  onPost:
+    | ((
+        worker: ScriptedWorker,
+        message: { kind?: string; id: number; input: Record<string, unknown> },
+      ) => void)
+    | undefined;
+  private message: ((message: unknown) => void) | undefined;
+  private failure: ((error: unknown) => void) | undefined;
+  private ended: ((code: number) => void) | undefined;
+
+  postMessage(message: unknown): void {
+    const posted = message as { kind?: string; id: number; input: Record<string, unknown> };
+    this.sent.push(posted);
+    this.onPost?.(this, posted);
+  }
+
+  onMessage(listener: (message: unknown) => void): void {
+    this.message = listener;
+  }
+
+  onError(listener: (error: unknown) => void): void {
+    this.failure = listener;
+  }
+
+  onExit(listener: (code: number) => void): void {
+    this.ended = listener;
+  }
+
+  terminate(): void {}
+
+  reply(reply: unknown): void {
+    this.message?.(reply);
+  }
+
+  die(error: unknown): void {
+    this.failure?.(error);
+  }
+
+  exit(code = 0): void {
+    this.ended?.(code);
+  }
+
+  get lastId(): number {
+    return this.sent.at(-1)?.id ?? -1;
+  }
+}
+
+const ANSWER = {
+  outcome: "strict",
+  markdown: "project\n",
+  preservedBlocks: 0,
+  preservedTaskLists: 0,
+  carriesBody: false,
+} as const;
+
+function scriptedHarness() {
+  const builtWorkers: ScriptedWorker[] = [];
+  const audits: { event: string; reason: string }[] = [];
+  let onPost:
+    | ((
+        worker: ScriptedWorker,
+        message: { kind?: string; id: number; input: Record<string, unknown> },
+      ) => void)
+    | undefined;
+  const host = built.createProjectionWorkerHost({
+    keyBytes: KEY,
+    jobTimeoutMs: 5_000,
+    createWorker: () => {
+      const worker = new ScriptedWorker();
+      worker.onPost = (self, message) => onPost?.(self, message);
+      builtWorkers.push(worker);
+      return worker;
+    },
+    audit: (event) => audits.push({ event: event.event, reason: event.reason }),
+  });
+  return {
+    host,
+    builtWorkers,
+    audits,
+    setAutoReply(reply: typeof onPost): void {
+      onPost = reply;
+    },
+  };
+}
+
+describe("a chunked read's sequencing and failures", () => {
+  it("posts one job of a read at a time", async () => {
+    const harness = scriptedHarness();
+    const data = '<div data-type="document"><p>a</p><p>b</p><p>c</p></div>';
+    const scan = scanOf(data, 1);
+    try {
+      const read = harness.host.projectChunked(input(data), { spanTokens: 1 });
+      await tick();
+      expect(harness.builtWorkers[0]!.sent.map((message) => message.kind)).toEqual(["scan"]);
+
+      const worker = harness.builtWorkers[0]!;
+      worker.reply({ kind: "scan", id: worker.lastId, ok: true, scan });
+      await tick();
+      // The scan replied, so exactly span 0 is in flight; span 1 is not.
+      expect(worker.sent.map((message) => message.kind)).toEqual(["scan", "span"]);
+      expect(worker.sent).toHaveLength(2);
+
+      for (let index = 0; index < scan.spans.length; index += 1) {
+        // One in flight: the scan, then the spans replied so far, then this one.
+        expect(worker.sent).toHaveLength(Math.min(index + 2, scan.spans.length + 1));
+        const job = worker.sent.at(-1)!;
+        worker.reply({
+          kind: "span",
+          id: job.id,
+          ok: true,
+          markdown: new TextEncoder().encode(`${index}\n`),
+          record: job.input.fold,
+          deferred: undefined,
+        });
+        await tick();
+        // Only after this span's reply is the next one posted; the last span
+        // posts nothing because there is nothing left to read.
+        expect(worker.sent).toHaveLength(Math.min(index + 3, scan.spans.length + 1));
+      }
+      const outcome = await read;
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) return;
+      expect(outcome.pieces).toHaveLength(scan.spans.length);
+      expect(harness.audits).toEqual([]);
+    } finally {
+      await harness.host.shutdown();
+    }
+  });
+
+  it("rejects that read categorically after a death and leaves the next reads working", async () => {
+    const harness = scriptedHarness();
+    const canary = "CANARY-c4d3b-death";
+    const data = wrapText(`<p>${canary}</p><p>second</p><p>third</p>`);
+    const scan = scanOf(data, 1);
+    const autoReply = (worker: ScriptedWorker, message: { kind?: string; id: number }) => {
+      setImmediate(() => {
+        if (message.kind === "scan") {
+          worker.reply({
+            kind: "scan",
+            id: message.id,
+            ok: true,
+            scan: {
+              container: undefined,
+              spans: [{ start: 0, end: data.length, tokens: 1, count: 0 }],
+              deferred: undefined,
+            },
+          });
+        } else if (message.kind === "span") {
+          worker.reply({
+            kind: "span",
+            id: message.id,
+            ok: true,
+            markdown: new TextEncoder().encode("ok\n"),
+            record: (message as unknown as { input: { fold: NativeFoldRecord } }).input.fold,
+            deferred: undefined,
+          });
+        } else {
+          worker.reply({ id: message.id, ok: true, projection: ANSWER });
+        }
+      });
+    };
+    try {
+      // Phase 1: drive the scan by hand, then die on the first span.
+      const first = harness.host.projectChunked(input(data), { spanTokens: 1 });
+      await tick();
+      const dying = harness.builtWorkers[0]!;
+      dying.reply({ kind: "scan", id: dying.lastId, ok: true, scan });
+      await tick();
+      expect(dying.sent.at(-1)!.kind).toBe("span");
+      dying.die(new Error(`boom ${canary}`));
+      const error = await first.then(
+        () => undefined,
+        (reason: unknown) => reason,
+      );
+      expect(error).toBeInstanceOf(built.ProjectionWorkerUnavailableError);
+      expect(String((error as Error).message)).not.toContain(canary);
+      expect(harness.audits.map((event) => event.reason)).toEqual(["crash"]);
+
+      // Phase 2: the next project and the next chunked read both succeed, on a
+      // fresh worker, on the same host.
+      harness.setAutoReply(autoReply);
+      const projected = harness.host.project({
+        envelope: envelope('<div data-type="document"><p>project after death</p></div>'),
+        binding: BINDING,
+      });
+      await tick();
+      await expect(projected).resolves.toEqual(ANSWER);
+
+      const next = harness.host.projectChunked(input(data), { spanTokens: 1 });
+      const outcome = await next;
+      expect(outcome.ok).toBe(true);
+      expect(harness.builtWorkers.length).toBeGreaterThan(1);
+      // The death was counted once; the healthy reads audited nothing more.
+      expect(harness.audits.map((event) => event.reason)).toEqual(["crash"]);
+    } finally {
+      await harness.host.shutdown();
+    }
+  });
+});

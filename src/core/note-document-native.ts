@@ -2930,6 +2930,60 @@ export function decodeNoteDocumentNativeBySpan(
   });
 }
 
+/**
+ * C4d-3b: the scan half of `decodeNoteDocumentNativeBySpan`, as one job.
+ *
+ * The envelope and binding prologue plus the scan run under a decode session so
+ * a fault either tolerates is carried in the result instead of settling: the
+ * span jobs that follow still have block work that can refuse more severely,
+ * and the host merges this fault first. Unlike `scanned`, nothing settles here.
+ *
+ * The body is not returned. The caller that handed the envelope over already
+ * holds the row it came from and cuts the span jobs out of it; echoing it back
+ * would put the whole body on the wire a second time.
+ */
+export function scanNoteDocumentNativeBySpan(
+  envelope: unknown,
+  binding: NativeNoteBinding,
+  options: NativeChunkedDecodeOptions = {},
+): NativeSpanScanResult {
+  const { spanTokens, stepTokens = Number.POSITIVE_INFINITY } = options;
+  // Same caller-error rule as the scan and the range parse: a zero step is a
+  // deliberate slicing request that could not consume a token.
+  if (
+    stepTokens !== Number.POSITIVE_INFINITY &&
+    (!Number.isSafeInteger(stepTokens) || stepTokens <= 0)
+  )
+    throw new RangeError("a step must consume a positive whole number of tokens");
+  const previous = session;
+  const active: DecodeSession = {
+    scanning: true,
+    deferred: undefined,
+    textBudget: { remaining: 0 },
+    ordinal: 0,
+    payloads: new Map(),
+    blocks: [],
+  };
+  session = active;
+  try {
+    return guard(() => {
+      const { data } = decodeInput(envelope, binding);
+      const scan = startNativeSpanScan(data, spanTokens ?? 0);
+      while (!scan.step(stepTokens));
+      const found = scan.take();
+      // The scan hands its tolerated fault on rather than settling it; this
+      // session carries the prologue's faults beside it, exactly as the
+      // by-span driver's initial record does.
+      mergeDeferred(found.deferred);
+      if (found.container === undefined && !found.spans.length && data.trim())
+        defer("document_without_blocks");
+      return { ...found, deferred: active.deferred };
+    });
+  } finally {
+    session = previous;
+  }
+}
+
 export function decodeNoteDocumentNative(
   envelope: unknown,
   binding: NativeNoteBinding,
