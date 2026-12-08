@@ -77,7 +77,7 @@ is deleted by the installer.
   settings.json            optional, mode 0640
   db-key                   optional, mode 0400
   installer-state.json
-/var/lib/nookbridge/       daemon state, mode 0750
+/var/lib/nookbridge/       daemon state, mode 0750 at install, 0700 once started
 /run/nookbridge/           runtime directory, mode 0750
 ```
 
@@ -108,8 +108,11 @@ The installer creates three groups:
 | `nookbridge-clients` | the service's primary group and the daemon-socket client group — access to the daemon socket, subject to the service readPolicy |
 | `nookbridge-operators` | the operator listener — every operator method, reads and mutations alike |
 
-`/var/lib/nookbridge` is owned by `nookbridge:nookbridge-clients`. State files
-are created mode 0600, so the group grants no read of their contents.
+`/var/lib/nookbridge` is created by the installer as `nookbridge:nookbridge`
+mode 0750. When the service starts, systemd re-owns it to
+`nookbridge:nookbridge-clients` and sets mode 0700 from the unit's `Group=` and
+`StateDirectoryMode=`. State files are created mode 0600 either way, so the
+group grants no read of their contents.
 
 `nookbridge-operators` is created but nobody is added to it. That is deliberate:
 membership is what allows a peer to reach the operator listener at all - reads
