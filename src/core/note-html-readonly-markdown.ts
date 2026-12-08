@@ -5,6 +5,15 @@ const MAX_TOKENS = 30_000;
 const MAX_DEPTH = 64;
 const MAX_BYTES = PROJECTION_HTML_BYTES;
 type Node = { tag: string; attrs: Record<string, string>; children: Array<Node | string> };
+/**
+ * The fallback's production caps. The span scanner takes the same object, so a
+ * whole-body parse and a scan refuse the same note: the byte and token budgets
+ * are per note, not per span, and both are charged across every step.
+ */
+export const READONLY_HTML_LIMITS: { maxBytes: number; maxTokens: number } = Object.freeze({
+  maxBytes: MAX_BYTES,
+  maxTokens: MAX_TOKENS,
+});
 const voidTags = new Set(["br", "hr", "img", "col", "source", "input"]);
 const cleanControls = (value: string, preserveNewline = false): string => {
   let result = "";
@@ -51,6 +60,269 @@ const decode = (text: string): string =>
     }),
     true,
   );
+/** One frame of the walker's tag stack. `node` is set only when building. */
+interface Frame {
+  readonly tag: string;
+  readonly start: number;
+  readonly node?: Node;
+}
+interface WalkState {
+  index: number;
+  count: number;
+  stack: Frame[];
+  dropping: { tag: string; depth: number } | undefined;
+  /** Once no `>` remains, no later token can find one. */
+  noMoreTagClose: boolean;
+  /** The comment equivalent of `noMoreTagClose`. */
+  noMoreCommentClose: boolean;
+}
+/**
+ * What a scan wants to know. Only an entry's start is reported: a span ends
+ * where the next entry starts (or at the end of the body), so a boundary can
+ * never fall inside an entry and trailing inter-entry bytes stay in the span
+ * that precedes them.
+ */
+export interface ReadonlyHtmlWalkSink {
+  /** A whole top-level entry begins at `startOffset`, after `startToken` tokens. */
+  entry(startToken: number, startOffset: number): void;
+}
+export interface ReadonlyHtmlWalkLimits {
+  readonly maxBytes: number;
+  readonly maxTokens: number;
+}
+/** A walk in progress: step it to the next token boundary, then take its tree. */
+export interface ReadonlyHtmlWalkHandle {
+  /**
+   * Run one step, consuming at most `maxTokens` tokens; returns true when the
+   * body is finished. A step that is not a positive whole number raises a
+   * `RangeError`: it is a caller error, not a request for the whole body.
+   */
+  step(maxTokens?: number): boolean;
+  readonly done: boolean;
+  /** Tokens consumed so far, carried across every step. */
+  readonly tokens: number;
+  /** The built tree, once the walk is done. In scan mode this is empty. */
+  take(): Array<Node | string>;
+}
+
+/**
+ * The fallback tokenizer's one loop, with `build` chosen by whether a sink is
+ * present. With no sink it builds the tree `scanHtmlForTest` returns; with a
+ * sink it builds nothing and reports each whole top-level entry's start. Token
+ * recognition, the terminator latches, dropping, close matching, the token
+ * count and the depth check are the same code in both modes, so no body can
+ * refuse differently because of the mode.
+ *
+ * The walk is sound only because the index never moves backwards: every branch
+ * either advances it past a terminator it found or advances it by one. That is
+ * what makes a latch (a terminator that `indexOf` reported absent) still true
+ * for the rest of the document.
+ */
+class ReadonlyHtmlWalker implements ReadonlyHtmlWalkHandle {
+  private readonly html: string;
+  private readonly limits: ReadonlyHtmlWalkLimits;
+  private readonly sink: ReadonlyHtmlWalkSink | undefined;
+  private readonly build: boolean;
+  private readonly root: Node;
+  private readonly state: WalkState;
+  private failure: Error | undefined;
+  private closed = false;
+
+  constructor(html: string, limits: ReadonlyHtmlWalkLimits, sink?: ReadonlyHtmlWalkSink) {
+    if (typeof html !== "string") throw new Error("bounded HTML projection failed");
+    if (Buffer.byteLength(html) > limits.maxBytes)
+      throw new Error("bounded HTML projection failed");
+    this.html = html;
+    this.limits = limits;
+    this.sink = sink;
+    this.build = sink === undefined;
+    this.root = { tag: "root", attrs: {}, children: [] };
+    this.state = {
+      index: 0,
+      count: 0,
+      stack: [{ tag: "root", start: 0, node: this.root }],
+      dropping: undefined,
+      noMoreTagClose: false,
+      noMoreCommentClose: false,
+    };
+  }
+
+  get done(): boolean {
+    return this.closed;
+  }
+
+  get tokens(): number {
+    return this.state.count;
+  }
+
+  step(maxTokens: number = Number.POSITIVE_INFINITY): boolean {
+    // Once a step has refused, the walk is over: the index may already be past
+    // part of a token. The first refusal is kept and rethrown.
+    if (this.failure !== undefined) throw this.failure;
+    const whole = maxTokens === Number.POSITIVE_INFINITY;
+    // Checked before any work, and before `closed`, so a bad step is always the
+    // caller's error rather than a silent whole-body request.
+    if (!whole && (!Number.isSafeInteger(maxTokens) || maxTokens <= 0))
+      throw new RangeError("a step must consume a positive whole number of tokens");
+    if (this.closed) return true;
+    const stopAfter = whole ? Number.POSITIVE_INFINITY : maxTokens;
+    try {
+      let consumed = 0;
+      while (this.state.index < this.html.length) {
+        if (consumed >= stopAfter) return false;
+        this.token();
+        consumed += 1;
+      }
+      this.closed = true;
+      return true;
+    } catch (error) {
+      if (this.failure === undefined)
+        this.failure = error instanceof Error ? error : new Error(String(error));
+      throw error;
+    }
+  }
+
+  take(): Array<Node | string> {
+    if (this.failure !== undefined) throw this.failure;
+    if (!this.closed) throw new Error("the walk has not finished");
+    return this.root.children;
+  }
+
+  /** Consume exactly one token; every branch advances `index` at least one. */
+  private token(): void {
+    const { html } = this;
+    const state = this.state;
+    const length = html.length;
+    if (++state.count > this.limits.maxTokens) throw new Error("bounded HTML projection failed");
+    const index = state.index;
+    if (html.charCodeAt(index) !== 0x3c /* < */) {
+      const next = html.indexOf("<", index);
+      const end = next === -1 ? length : next;
+      this.pushText(html.slice(index, end), index);
+      state.index = end;
+      return;
+    }
+    if (!state.noMoreCommentClose && html.startsWith("<!--", index)) {
+      const close = html.indexOf("-->", index + 4);
+      if (close !== -1) {
+        state.index = close + 3;
+        return;
+      }
+      // An unterminated comment is not a comment to the old alternation: it
+      // fell through to the declaration form, which swallows everything up to
+      // the next `>`. Reproduce that exactly; only when no `>` remains does the
+      // opener degrade to literal text. This is why `<!-->` is swallowed: it
+      // has no `-->`, so it is consumed here as a declaration.
+      state.noMoreCommentClose = true;
+      const declaration = state.noMoreTagClose ? -1 : html.indexOf(">", index + 2);
+      if (declaration !== -1) {
+        state.index = declaration + 1;
+        return;
+      }
+      state.noMoreTagClose = true;
+      this.pushText("<", index);
+      state.index += 1;
+      return;
+    }
+    if (html.startsWith("<!", index)) {
+      // Shares the tag latch: once no `>` remains, no declaration can close.
+      const close = state.noMoreTagClose ? -1 : html.indexOf(">", index + 2);
+      if (close === -1) {
+        state.noMoreTagClose = true;
+        this.pushText("<", index);
+        state.index += 1;
+        return;
+      }
+      state.index = close + 1;
+      return;
+    }
+    let name = index + 1;
+    if (html.charCodeAt(name) === 0x2f /* / */) name += 1;
+    const code = html.charCodeAt(name);
+    const startsName = (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
+    const close = startsName && !state.noMoreTagClose ? html.indexOf(">", name) : -1;
+    if (close === -1) {
+      if (startsName) state.noMoreTagClose = true;
+      this.pushText("<", index);
+      state.index += 1;
+      return;
+    }
+    const token = html.slice(index, close + 1);
+    state.index = close + 1;
+    const closing = /^<\/\s*([\w-]+)/.exec(token);
+    if (closing) {
+      const tag = closing[1]!.toLowerCase();
+      if (state.dropping) {
+        if (tag === state.dropping.tag) {
+          state.dropping.depth -= 1;
+          if (state.dropping.depth === 0) state.dropping = undefined;
+        }
+        return;
+      }
+      if (state.stack.length > 1) {
+        const idx = state.stack.map((n) => n.tag).lastIndexOf(tag);
+        if (idx > 0) state.stack.length = idx;
+      }
+      return;
+    }
+    const open = /^<([\w-]+)/.exec(token);
+    if (!open) {
+      this.pushText(token, index);
+      return;
+    }
+    const tag = open[1]!.toLowerCase();
+    if (state.dropping) {
+      if (tag === state.dropping.tag && !token.endsWith("/>")) state.dropping.depth += 1;
+      return;
+    }
+    if (["script", "style", "iframe", "object", "svg"].includes(tag)) {
+      if (!token.endsWith("/>")) state.dropping = { tag, depth: 1 };
+      return;
+    }
+    const topLevel = state.stack.length === 1;
+    const selfContained = voidTags.has(tag) || token.endsWith("/>");
+    if (this.build) {
+      const attrs: Record<string, string> = Object.create(null);
+      const attrText = token.slice(open[0].length).replace(/\/?\s*>$/, "");
+      const ar = /([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+      let a: RegExpExecArray | null;
+      while ((a = ar.exec(attrText)))
+        attrs[a[1]!.toLowerCase()] = decode(a[2] ?? a[3] ?? a[4] ?? "");
+      const node: Node = { tag, attrs, children: [] };
+      state.stack.at(-1)!.node!.children.push(node);
+      if (!selfContained) state.stack.push({ tag, start: index, node });
+    } else {
+      if (topLevel) this.sink!.entry(state.count - 1, index);
+      if (!selfContained) state.stack.push({ tag, start: index });
+    }
+    if (!selfContained && state.stack.length > MAX_DEPTH)
+      throw new Error("bounded HTML projection failed");
+  }
+
+  private pushText(value: string, start: number): void {
+    if (this.state.dropping) return;
+    if (this.build) {
+      this.state.stack.at(-1)!.node!.children.push(decode(value));
+    } else if (this.state.stack.length === 1) {
+      // A text token is a whole entry by itself; the packer only needs its start
+      // because the next entry's start (or the end of the body) closes it.
+      this.sink!.entry(this.state.count - 1, start);
+    }
+  }
+}
+
+/**
+ * Start a walk that can stop and resume. Without a sink it builds the tree;
+ * with one it builds nothing and reports top-level entry starts.
+ */
+export function startReadonlyHtmlWalk(
+  html: string,
+  limits: ReadonlyHtmlWalkLimits,
+  sink?: ReadonlyHtmlWalkSink,
+): ReadonlyHtmlWalkHandle {
+  return new ReadonlyHtmlWalker(html, limits, sink);
+}
+
 /**
  * Tokenise and build the element tree.
  *
@@ -60,135 +332,20 @@ const decode = (text: string): string =>
  * sizes would not discriminate. Production always calls `parse`, which applies
  * the module constants, and this symbol is deliberately not part of the package
  * surface — do not re-export it from an index.
- *
- * The walk is sound only because the index never moves backwards: every branch
- * either advances it past a terminator it found or advances it by one. That is
- * what makes a latch (a terminator that `indexOf` reported absent) still true
- * for the rest of the document.
  */
 export function scanHtmlForTest(
   html: string,
-  limits: { maxBytes: number; maxTokens: number } = { maxBytes: MAX_BYTES, maxTokens: MAX_TOKENS },
+  limits: { maxBytes: number; maxTokens: number } = {
+    maxBytes: MAX_BYTES,
+    maxTokens: MAX_TOKENS,
+  },
 ): Array<Node | string> {
-  if (typeof html !== "string") throw new Error("bounded HTML projection failed");
-  if (Buffer.byteLength(html) > limits.maxBytes) throw new Error("bounded HTML projection failed");
-  const root: Node = { tag: "root", attrs: {}, children: [] };
-  const stack: Node[] = [root];
-  const length = html.length;
-  let count = 0,
-    dropping: { tag: string; depth: number } | undefined,
-    index = 0,
-    // Once a terminator is known to be absent from the remaining input, no
-    // later token can find one either. These latches keep a hostile document
-    // made of unterminated openers (`<a<a<a…`, `<!--<!--…`) linear instead of
-    // rescanning to end-of-input for every opener.
-    noMoreTagClose = false,
-    noMoreCommentClose = false;
-  const pushText = (value: string): void => {
-    if (!dropping) stack.at(-1)!.children.push(decode(value));
-  };
-  while (index < length) {
-    if (++count > limits.maxTokens) throw new Error("bounded HTML projection failed");
-    if (html.charCodeAt(index) !== 0x3c /* < */) {
-      const next = html.indexOf("<", index);
-      const end = next === -1 ? length : next;
-      pushText(html.slice(index, end));
-      index = end;
-      continue;
-    }
-    if (!noMoreCommentClose && html.startsWith("<!--", index)) {
-      const close = html.indexOf("-->", index + 4);
-      if (close !== -1) {
-        index = close + 3;
-        continue;
-      }
-      // An unterminated comment is not a comment to the old alternation: it
-      // fell through to the declaration form, which swallows everything up to
-      // the next `>`. Reproduce that exactly; only when no `>` remains does the
-      // opener degrade to literal text. Each successful scan jumps past the
-      // `>` it found, so the document is still walked once.
-      //
-      // This is why `<!-->` is swallowed: it has no `-->`, so it is consumed
-      // here as a declaration. Do not "simplify" this into the comment branch.
-      noMoreCommentClose = true;
-      const declaration = noMoreTagClose ? -1 : html.indexOf(">", index + 2);
-      if (declaration !== -1) {
-        index = declaration + 1;
-        continue;
-      }
-      noMoreTagClose = true;
-      pushText("<");
-      index += 1;
-      continue;
-    }
-    if (html.startsWith("<!", index)) {
-      // Shares the tag latch: once no `>` remains, no declaration can close.
-      const close = noMoreTagClose ? -1 : html.indexOf(">", index + 2);
-      if (close === -1) {
-        noMoreTagClose = true;
-        pushText("<");
-        index += 1;
-        continue;
-      }
-      index = close + 1;
-      continue;
-    }
-    let name = index + 1;
-    if (html.charCodeAt(name) === 0x2f /* / */) name += 1;
-    const code = html.charCodeAt(name);
-    const startsName = (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a);
-    const close = startsName && !noMoreTagClose ? html.indexOf(">", name) : -1;
-    if (close === -1) {
-      if (startsName) noMoreTagClose = true;
-      pushText("<");
-      index += 1;
-      continue;
-    }
-    const token = html.slice(index, close + 1);
-    index = close + 1;
-    const closing = /^<\/\s*([\w-]+)/.exec(token);
-    if (closing) {
-      const tag = closing[1]!.toLowerCase();
-      if (dropping) {
-        if (tag === dropping.tag) {
-          dropping.depth -= 1;
-          if (dropping.depth === 0) dropping = undefined;
-        }
-        continue;
-      }
-      if (stack.length > 1) {
-        const idx = stack.map((n) => n.tag).lastIndexOf(tag);
-        if (idx > 0) stack.length = idx;
-      }
-      continue;
-    }
-    const open = /^<([\w-]+)/.exec(token);
-    if (!open) {
-      pushText(decode(token));
-      continue;
-    }
-    const tag = open[1]!.toLowerCase();
-    if (dropping) {
-      if (tag === dropping.tag && !token.endsWith("/>")) dropping.depth += 1;
-      continue;
-    }
-    if (["script", "style", "iframe", "object", "svg"].includes(tag)) {
-      if (!token.endsWith("/>")) dropping = { tag, depth: 1 };
-      continue;
-    }
-    const attrs: Record<string, string> = Object.create(null);
-    const attrText = token.slice(open[0].length).replace(/\/?\s*>$/, "");
-    const ar = /([\w:-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
-    let a: RegExpExecArray | null;
-    while ((a = ar.exec(attrText))) attrs[a[1]!.toLowerCase()] = decode(a[2] ?? a[3] ?? a[4] ?? "");
-    const node: Node = { tag, attrs, children: [] };
-    stack.at(-1)!.children.push(node);
-    if (!voidTags.has(tag) && !token.endsWith("/>")) {
-      stack.push(node);
-      if (stack.length > MAX_DEPTH) throw new Error("bounded HTML projection failed");
-    }
+  const walk = startReadonlyHtmlWalk(html, limits);
+  while (!walk.step(Number.POSITIVE_INFINITY)) {
+    // One whole-body step; the loop exists only so the handle's contract is the
+    // same one the span scanner drives.
   }
-  return root.children;
+  return walk.take();
 }
 const text = (nodes: Array<Node | string>): string =>
   nodes
@@ -384,10 +541,35 @@ function renderList(n: Node, depth: number): string {
     .join("\n");
 }
 const parse = (html: string): Array<Node | string> => scanHtmlForTest(html);
-export function noteHtmlReadonlyMarkdown(html: string): string {
-  if (typeof html !== "string") throw new Error("bounded HTML projection failed");
-  return blocks(parse(html))
+/** The whole renderer's final join: one blank line between top-level blocks. */
+const finishReadonlyMarkdown = (pieces: string[]): string =>
+  pieces
     .join("\n\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+export function noteHtmlReadonlyMarkdown(html: string): string {
+  if (typeof html !== "string") throw new Error("bounded HTML projection failed");
+  return finishReadonlyMarkdown(blocks(parse(html)));
+}
+/**
+ * Render one span on its own. The span comes from the fallback span scanner,
+ * so its bytes start and end at whole top-level entries; parsing the slice
+ * therefore produces the same entries the whole parse put there.
+ */
+export function readonlySpanMarkdown(
+  html: string,
+  span: { readonly start: number; readonly end: number },
+): string {
+  return blocks(parse(html.slice(span.start, span.end))).join("\n\n");
+}
+/**
+ * Join rendered spans the way the whole renderer joins blocks: each span's
+ * blocks abut with one blank line, then the renderer's own collapse and trim
+ * run over the lot. A span that renders nothing disappears under that collapse.
+ */
+export function readonlySpansMarkdown(
+  html: string,
+  spans: readonly { readonly start: number; readonly end: number }[],
+): string {
+  return finishReadonlyMarkdown(spans.map((span) => readonlySpanMarkdown(html, span)));
 }
