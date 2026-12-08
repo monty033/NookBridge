@@ -7,12 +7,18 @@ import { Buffer } from "node:buffer";
 import { createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { types } from "node:util";
 import { noteHtmlReadonlyMarkdown } from "./note-html-readonly-markdown.js";
-import { serializeNoteDocumentMarkdown } from "./note-document-markdown.js";
+import {
+  NOTE_DOCUMENT_MARKDOWN_HEADER,
+  serializeNoteDocumentMarkdown,
+} from "./note-document-markdown.js";
 import { URL } from "node:url";
 import {
+  MAX_NOTE_DOCUMENT_BLOCKS,
+  MAX_NOTE_DOCUMENT_BLOCK_BYTES,
   MAX_NOTE_DOCUMENT_OPAQUE_TEXT_BYTES,
   MAX_NOTE_DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES,
   isNoteDocumentError,
+  noteDocumentBlockBytes,
   validateNoteDocument,
   type NoteDocumentErrorCode,
   type NoteDocumentV1,
@@ -286,6 +292,13 @@ interface DecodeSession {
    */
   deferred: NativeFailureReason | undefined;
   readonly textBudget: { remaining: number };
+  /**
+   * The next opaque ordinal. It is the minting authority: `payloads.size` is
+   * kept equal to it so the whole decode's map and the carried fold record
+   * agree, but a span that starts mid-document seeds this number instead of
+   * copying the prefix of the map.
+   */
+  ordinal: number;
   readonly payloads: Map<string, string>;
   readonly blocks: BlockRecord[];
 }
@@ -339,6 +352,7 @@ function scanned<T>(run: () => T): T {
     scanning: true,
     deferred: undefined,
     textBudget: { remaining: 0 },
+    ordinal: 0,
     payloads: new Map(),
     blocks: [],
   };
@@ -1267,6 +1281,7 @@ class NativeSpanScanner {
       scanning: true,
       deferred: this.deferred,
       textBudget: { remaining: 0 },
+      ordinal: 0,
       payloads: new Map(),
       blocks: [],
     };
@@ -1579,6 +1594,7 @@ function parseRange(
       scanning: true,
       deferred,
       textBudget: { remaining: 0 },
+      ordinal: 0,
       payloads: new Map(),
       blocks: [],
     };
@@ -2102,6 +2118,23 @@ function preserveIfMarkdownUnrepresentable(block: NoteBlock): void {
   }
 }
 
+/**
+ * A payload map whose ordinal starts at a carried base.
+ *
+ * A span job starts mid-document, so its first mint must see the same
+ * `payloads.size` the whole decode would have seen there. The map holds only
+ * this span's entries; the base is the carried ordinal, so no prefix copy is
+ * needed and `size` stays equal to the session ordinal at every mint.
+ */
+class OrdinalPayloads extends Map<string, string> {
+  constructor(private readonly base: number) {
+    super();
+  }
+  override get size(): number {
+    return this.base + super.size;
+  }
+}
+
 function decodeBlocks(
   nodes: HtmlNode[],
   payloads: Map<string, string>,
@@ -2136,14 +2169,19 @@ function decodeBlocks(
       // content: one mints the Markdown, a later one validates it. A random
       // token could never be re-derived by the second decode, while a token
       // that omitted the binding could be replayed from an older revision.
-      // `payloads` is created per decode, so its size is this reference's
-      // traversal index — deterministic for identical input and binding, and
-      // distinct for two identical subtrees in one document.
+      // The session ordinal is the traversal index; a span that starts
+      // mid-document seeds it instead of copying the whole map, and the map's
+      // size is kept equal to it so the whole decode's two views cannot drift.
+      const active = session;
+      if (active === undefined) fail("internal_failure");
+      const ordinal = active.ordinal;
+      if (ordinal !== payloads.size) fail("internal_failure");
       const token = createHmac("sha256", placeholderKey)
-        .update(JSON.stringify([binding, payloads.size, n.raw]))
+        .update(JSON.stringify([binding, ordinal, n.raw]))
         .digest("hex")
         .slice(0, 36);
       payloads.set(token, n.raw);
+      active.ordinal = ordinal + 1;
       // `readableOpaqueText` clamps against the budget it is given, measured as
       // the text costs on the wire, so a minted value already fits the budget.
       const text = mintText ? readableOpaqueText(n.raw, textBudget.remaining) : undefined;
@@ -2378,6 +2416,7 @@ interface Folded {
 function foldSpans(key: string, spans: readonly HtmlNode[][], mintText: boolean): Folded {
   const active = session!;
   active.textBudget.remaining = MAX_NOTE_DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES;
+  active.ordinal = 0;
   active.payloads.clear();
   active.blocks.length = 0;
   const blocks: NoteBlock[] = [];
@@ -2386,7 +2425,7 @@ function foldSpans(key: string, spans: readonly HtmlNode[][], mintText: boolean)
     for (const node of elements(span)) {
       // Pushed one at a time, not spread: `push(...blocks)` throws RangeError
       // past ~120k arguments, and #337 raises the node caps past that.
-      blockOrdinals.push(active.payloads.size);
+      blockOrdinals.push(active.ordinal);
       const [block] = decodeBlocks(
         [node],
         active.payloads,
@@ -2418,16 +2457,14 @@ function failsOwnBounds(block: NoteBlock): boolean {
  * keeping every other block exactly as the first fold produced it.
  *
  * A re-decoded block keeps its place in the document and starts at the opaque
- * ordinal it started at in the first fold (the prefix of the first fold's
- * payload map), so it mints the tokens that map already holds and no other
- * block's ordinal moves. `mintText` is false for the re-decoded block only, so
- * the shared text budget is neither reset nor charged again and the blocks after
- * it are never walked a second time.
+ * ordinal it started at in the first fold, so it mints the tokens that map
+ * already holds and no other block's ordinal moves. `mintText` is false for the
+ * re-decoded block only, so the shared text budget is neither reset nor charged
+ * again and the blocks after it are never walked a second time.
  *
- * C4d-3 must keep what this function needs across the last span: the offending
- * block's node/bytes and its starting ordinal, addressable per top-level block.
- * A `NativeSpan` is a run of blocks, so the span-job fold record needs either
- * per-block addressing or the span's retained nodes.
+ * C4d-3a reuses this at span granularity: a span job already holds the node, so
+ * it retries the offending block in place rather than carrying node bytes or a
+ * starting ordinal across jobs.
  */
 function retryBlocks(
   key: string,
@@ -2443,16 +2480,10 @@ function retryBlocks(
     const node = nodes[index];
     if (node === undefined) continue;
     const start = first.blockOrdinals[index]!;
-    // Only the ordinals this block had already minted are needed, and the map's
-    // insertion order is the traversal order; the rest of the payloads stay in
-    // the first fold's map, which the returned context keeps.
-    let ordinal = 0;
-    const localPayloads = new Map<string, string>();
-    for (const [token, raw] of first.payloads) {
-      if (ordinal >= start) break;
-      localPayloads.set(token, raw);
-      ordinal += 1;
-    }
+    // The carried ordinal is the whole prefix; the map only needs this block's
+    // own mints, so it starts empty at `start` instead of copying every entry.
+    session!.ordinal = start;
+    const localPayloads = new OrdinalPayloads(start);
     const localRecords: BlockRecord[] = [];
     const [block] = decodeBlocks(
       [node],
@@ -2545,6 +2576,358 @@ function finishDecode(
     blocks,
   });
   return { document, context, retried };
+}
+
+/**
+ * C4d-3a: the clone-safe state a span fold carries between jobs.
+ *
+ * Plain data only. READ needs the ordinal, not the payload bytes: an opaque
+ * token is derived from the ordinal and the raw node, and the read path
+ * serializes the document without ever resolving a token back to a payload.
+ * `blockCount` and `blockBytes` are the two document-wide validator totals, so
+ * the fold can apply them without holding every block. `deferred` is the worst
+ * tolerated fault so far, in body order.
+ */
+export interface NativeFoldRecord {
+  readonly ordinal: number;
+  readonly textRemaining: number;
+  readonly deferred: NativeFailureReason | undefined;
+  readonly retried: boolean;
+  readonly blockCount: number;
+  readonly blockBytes: number;
+  readonly preservedBlocks: number;
+  readonly preservedTaskLists: number;
+}
+
+/** The record a decode starts with. */
+export function createNativeFoldRecord(): NativeFoldRecord {
+  return Object.freeze({
+    ordinal: 0,
+    textRemaining: MAX_NOTE_DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES,
+    deferred: undefined,
+    retried: false,
+    blockCount: 0,
+    blockBytes: 0,
+    preservedBlocks: 0,
+    preservedTaskLists: 0,
+  });
+}
+
+function withFoldRecord(
+  record: NativeFoldRecord,
+  changes: Partial<NativeFoldRecord>,
+): NativeFoldRecord {
+  return Object.freeze({ ...record, ...changes });
+}
+
+/**
+ * Merge tolerated faults in body order: the scan's copy first, then each span's
+ * by index, never by arrival. `severity` decides, and a tie keeps the earlier
+ * copy, exactly as `defer` does inside one decode. The map is keyed by span
+ * index, so a caller that received replies out of order still gets the
+ * by-index answer.
+ */
+export function mergeNativeSpanFaults(
+  scanDeferred: NativeFailureReason | undefined,
+  spanDeferreds: ReadonlyMap<number, NativeFailureReason | undefined>,
+): NativeFailureReason | undefined {
+  let worst = scanDeferred;
+  for (const index of [...spanDeferreds.keys()].sort((a, b) => a - b)) {
+    const reason = spanDeferreds.get(index);
+    if (reason !== undefined && (worst === undefined || severity(reason) > severity(worst)))
+      worst = reason;
+  }
+  return worst;
+}
+
+function countPreservedFold(
+  blocks: readonly NoteBlock[],
+  acc: { blocks: number; lists: number },
+): void {
+  for (const block of blocks) {
+    if (block.type === "opaque") {
+      acc.blocks += 1;
+      if (block.nodeType === "ul" || block.nodeType === "ol") acc.lists += 1;
+      continue;
+    }
+    if (block.type === "blockquote" || block.type === "callout") {
+      countPreservedFold(block.blocks, acc);
+      continue;
+    }
+    if (block.type === "bullet-list" || block.type === "ordered-list") {
+      for (const item of block.items) countPreservedFold(item.blocks ?? [], acc);
+    }
+  }
+}
+
+/** True only for a validator bound failure; any other refusal propagates. */
+function blockFailsOwnBounds(block: NoteBlock): boolean {
+  try {
+    validateNoteDocument({ version: 1, blocks: [block] });
+    return false;
+  } catch (error) {
+    if (isNoteDocumentError(error) && VALIDATOR_BOUND_CODES.has(error.code)) return true;
+    throw error;
+  }
+}
+
+/** One span's fold result. `markdown` is absent when the strict serializer refuses it. */
+export interface NativeSpanFold {
+  readonly blocks: readonly NoteBlock[];
+  readonly markdown: string | undefined;
+  readonly record: NativeFoldRecord;
+  /** The range's own tolerated fault (including the container restatement). */
+  readonly deferred: NativeFailureReason | undefined;
+}
+
+/**
+ * Fold one span inside the installed carried session.
+ *
+ * The span job holds the nodes for its own span only. That is what lets the
+ * per-block `mintText` retry stay local: a top-level block that fails its own
+ * bounds is re-decoded here, at the ordinal it already started at, without
+ * carrying its bytes or ordinal to another job.
+ */
+function foldSpanInSession(
+  body: string,
+  scan: NativeSpanScanResult,
+  spanIndex: number,
+  incoming: NativeFoldRecord,
+  key: string,
+): NativeSpanFold {
+  const parsed = parseNativeRanges(body, scan, { from: spanIndex, to: spanIndex + 1 });
+  mergeDeferred(parsed.deferred);
+  const active = session!;
+  const blocks: NoteBlock[] = [];
+  let retried = incoming.retried;
+  let boundFailure = false;
+  for (const node of elements(parsed.nodes)) {
+    const startOrdinal = active.ordinal;
+    const [first] = decodeBlocks(
+      [node],
+      active.payloads,
+      key,
+      true,
+      active.blocks,
+      active.textBudget,
+      true,
+    );
+    let block = first!;
+    const afterFirst = active.ordinal;
+    if (blockFailsOwnBounds(block)) {
+      retried = true;
+      // A fresh map whose ordinal starts where the block did; the first pass's
+      // map already holds the tokens the retry will mint, so it is not copied.
+      active.ordinal = startOrdinal;
+      const localRecords: BlockRecord[] = [];
+      const [retriedBlock] = decodeBlocks(
+        [node],
+        new OrdinalPayloads(startOrdinal),
+        key,
+        true,
+        localRecords,
+        { remaining: 0 },
+        false,
+      );
+      active.ordinal = afterFirst;
+      block = retriedBlock!;
+      if (blockFailsOwnBounds(block)) boundFailure = true;
+    }
+    blocks.push(block);
+  }
+  let blockBytes = incoming.blockBytes;
+  let preservedBlocks = incoming.preservedBlocks;
+  let preservedTaskLists = incoming.preservedTaskLists;
+  for (const block of blocks) {
+    blockBytes += noteDocumentBlockBytes(block);
+    const acc = { blocks: preservedBlocks, lists: preservedTaskLists };
+    countPreservedFold([block], acc);
+    preservedBlocks = acc.blocks;
+    preservedTaskLists = acc.lists;
+  }
+  const blockCount = incoming.blockCount + blocks.length;
+  // The whole decode validates the document after the fold. Its per-block
+  // checks are applied above (and retried locally); these are its two
+  // document-wide totals. A document-wide failure cannot be cleared by removing
+  // one block's text, so it refuses here rather than re-running every span.
+  if (
+    boundFailure ||
+    blockCount > MAX_NOTE_DOCUMENT_BLOCKS ||
+    blockBytes > MAX_NOTE_DOCUMENT_BLOCKS * MAX_NOTE_DOCUMENT_BLOCK_BYTES
+  )
+    fail("document_bounds_exceeded");
+  let markdown: string | undefined;
+  try {
+    markdown = serializeNoteDocumentMarkdown({ version: 1, blocks }).slice(
+      NOTE_DOCUMENT_MARKDOWN_HEADER.length,
+    );
+  } catch {
+    // The strict serializer's refusal is C4d-4's fallback decision; the fold
+    // itself still returns the decoded blocks and the carried record.
+    markdown = undefined;
+  }
+  return {
+    blocks,
+    markdown,
+    deferred: parsed.deferred,
+    record: withFoldRecord(incoming, {
+      ordinal: active.ordinal,
+      textRemaining: active.textBudget.remaining,
+      deferred: active.deferred,
+      retried,
+      blockCount,
+      blockBytes,
+      preservedBlocks,
+      preservedTaskLists,
+    }),
+  };
+}
+
+/**
+ * Install a carried session for one span, fold it, then restore the outer
+ * session. A worker job gets exactly this: incoming record in, outgoing record
+ * out, no state left behind for the next span.
+ */
+function foldSpanCarried(
+  body: string,
+  scan: NativeSpanScanResult,
+  spanIndex: number,
+  incoming: NativeFoldRecord,
+  binding: NativeNoteBinding,
+): NativeSpanFold {
+  const previous = session;
+  const active: DecodeSession = {
+    scanning: true,
+    deferred: incoming.deferred,
+    textBudget: { remaining: incoming.textRemaining },
+    ordinal: incoming.ordinal,
+    payloads: new OrdinalPayloads(incoming.ordinal),
+    blocks: [],
+  };
+  session = active;
+  try {
+    return guard(() => {
+      const key = bindingKey(binding, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES);
+      return foldSpanInSession(body, scan, spanIndex, incoming, key);
+    });
+  } finally {
+    session = previous;
+  }
+}
+
+/** Fold one span given its body, the scan, its index and the incoming record. */
+export function foldNativeSpan(
+  body: string,
+  scan: NativeSpanScanResult,
+  spanIndex: number,
+  incoming: NativeFoldRecord,
+  binding: NativeNoteBinding,
+): NativeSpanFold {
+  return foldSpanCarried(body, scan, spanIndex, incoming, binding);
+}
+
+/** What the span-by-span driver produces. */
+export interface NativeSpanBySpanDecodeResult {
+  readonly document: NoteDocumentV1;
+  readonly record: NativeFoldRecord;
+  readonly retried: boolean;
+  /** Each span's own Markdown body, or undefined when the strict serializer refused it. */
+  readonly pieces: readonly (string | undefined)[];
+}
+
+interface SpanBySpanOutcome {
+  readonly document?: NoteDocumentV1;
+  readonly record?: NativeFoldRecord;
+  readonly retried: boolean;
+  readonly pieces?: readonly (string | undefined)[];
+  readonly reason?: NativeFailureReason;
+  readonly scanned: boolean;
+}
+
+function spanBySpanOutcome(
+  envelope: unknown,
+  binding: NativeNoteBinding,
+  options: NativeChunkedDecodeOptions,
+): SpanBySpanOutcome {
+  const { spanTokens, stepTokens = Number.POSITIVE_INFINITY } = options;
+  if (
+    stepTokens !== Number.POSITIVE_INFINITY &&
+    (!Number.isSafeInteger(stepTokens) || stepTokens <= 0)
+  )
+    throw new RangeError("a step must consume a positive whole number of tokens");
+  let scannedSpans = false;
+  try {
+    const result = scanned(() => {
+      const { data } = decodeInput(envelope, binding);
+      const scan = startNativeSpanScan(data, spanTokens ?? 0);
+      while (!scan.step(stepTokens));
+      const found = scan.take();
+      scannedSpans = true;
+      mergeDeferred(found.deferred);
+      if (found.container === undefined && !found.spans.length && data.trim())
+        defer("document_without_blocks");
+      const initial = withFoldRecord(createNativeFoldRecord(), {
+        deferred: session?.deferred,
+      });
+      const blocks: NoteBlock[] = [];
+      const pieces: Array<string | undefined> = [];
+      const deferredBySpan = new Map<number, NativeFailureReason | undefined>();
+      let record = initial;
+      for (let index = 0; index < found.spans.length; index += 1) {
+        const folded = foldSpanCarried(data, found, index, record, binding);
+        for (const block of folded.blocks) blocks.push(block);
+        pieces.push(folded.markdown);
+        deferredBySpan.set(index, folded.deferred);
+        record = folded.record;
+      }
+      const merged = mergeNativeSpanFaults(session?.deferred, deferredBySpan);
+      record = withFoldRecord(record, { deferred: merged });
+      // Put the body-order fault back into this decode's session, so its own
+      // settle applies the same worst-first rule to it.
+      mergeDeferred(merged);
+      const document: NoteDocumentV1 = { version: 1, blocks };
+      // The whole decode builds its context here; a duplicate token or a
+      // reference refusal must refuse this path the same way.
+      references(document);
+      return { document, record, retried: record.retried, pieces };
+    });
+    return {
+      document: result.document,
+      record: result.record,
+      retried: result.retried,
+      pieces: result.pieces,
+      scanned: true,
+    };
+  } catch (error) {
+    if (!(error instanceof NoteDocumentNativeError)) throw error;
+    return { reason: error.reason, scanned: scannedSpans, retried: false };
+  }
+}
+
+/**
+ * C4d-3a: fold a scanned body one span at a time through the carried record.
+ *
+ * No worker and no production caller. The result must equal
+ * `decodeNoteDocumentNativeChunked` and `decodeNoteDocumentNative` for the
+ * document, the strict Markdown, the refusal reason and `retried`. The one
+ * deliberate difference is the legacy step-5 whole-document retry: this path
+ * refuses from the aggregate instead of re-folding every span with text off.
+ * It can only matter in the step-5-rescue case, which is unreachable at today's
+ * constants; the 4,097-block case refuses identically.
+ */
+export function decodeNoteDocumentNativeBySpan(
+  envelope: unknown,
+  binding: NativeNoteBinding,
+  options: NativeChunkedDecodeOptions = {},
+): NativeSpanBySpanDecodeResult {
+  const outcome = spanBySpanOutcome(envelope, binding, options);
+  if (outcome.reason !== undefined) throw new NoteDocumentNativeError(outcome.reason);
+  return Object.freeze({
+    document: outcome.document!,
+    record: outcome.record!,
+    retried: outcome.retried,
+    pieces: outcome.pieces!,
+  });
 }
 
 export function decodeNoteDocumentNative(
