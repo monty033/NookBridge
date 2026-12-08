@@ -221,6 +221,32 @@ describe("generic systemd installer — health rollback and retention", () => {
   });
 
   /**
+   * Regression: the installer chmod'ed the state directory 0750 while the unit
+   * it installs declares StateDirectoryMode=0700, so a fresh install reported
+   * one mode and systemd changed it at the first start.  Read both sides from
+   * the installer's own output — the mode on the directory it created and the
+   * mode in the unit it installed — rather than comparing two literals.
+   */
+  it("gives the state directory the mode the installed unit declares", () => {
+    const ctx = createInstallerFakeRoot();
+    fakeRoots.push(ctx);
+    const { artifact, checksum } = createArtifact();
+
+    const result = spawnSync(
+      "bash",
+      [installer, "install", "--artifact", artifact, "--checksum-file", checksum],
+      { cwd: repositoryRoot, env: envFor(ctx), encoding: "utf8" },
+    );
+
+    expect(result.status).toBe(0);
+    const unit = readFileSync(join(ctx.systemdDir, "nookd.service"), "utf8");
+    const declared = /^StateDirectoryMode=0?([0-7]{3})$/m.exec(unit);
+    expect(declared).not.toBeNull();
+    if (declared === null) return;
+    expect(statSync(ctx.stateDir).mode & 0o777).toBe(Number.parseInt(declared[1] ?? "", 8));
+  });
+
+  /**
    * Regression: `systemctl enable --now` is a no-op for an already-running
    * unit.  Using it on the upgrade path left the *previous* release's process
    * serving while `current` and the ledger advanced to the new version, and
