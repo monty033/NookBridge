@@ -413,10 +413,14 @@ const inline = (nodes: Array<Node | string>): string =>
       if (["s", "strike", "del"].includes(t)) return `~~${c}~~`;
       if (t === "code")
         return `\`${rawText(n.children).replace(/\s+/g, " ").trim().replace(/`/g, "")}\``;
-      if (t === "a")
-        return /^(https?:\/\/|mailto:)/i.test(n.attrs.href ?? "")
-          ? `[${c.replace(/\s*\n\s*/g, " ")}](${(n.attrs.href ?? "").replace(/[[\]\\()]/g, "\\$&")})`
+      if (t === "a") {
+        const hrefValue = n.attrs.href ?? "";
+        const credentialFreeNn =
+          /^nn:\/\//i.test(hrefValue) && !/^nn:\/\/[^/?#]*@/i.test(hrefValue);
+        return /^(https?:\/\/|mailto:)/i.test(hrefValue) || credentialFreeNn
+          ? `[${c.replace(/\s*\n\s*/g, " ")}](${hrefValue.replace(/[[\]\\()]/g, "\\$&")})`
           : c;
+      }
       if (t === "img") return "[image]";
       return c;
     })

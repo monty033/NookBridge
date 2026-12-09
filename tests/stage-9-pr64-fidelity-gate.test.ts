@@ -161,6 +161,17 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       expect(() => assertSupportedConstructs("[label](https://example.com)", MAX_BYTES)).toThrow();
     });
 
+    it("refuses an nn:// note link in the legacy flat-markdown path", () => {
+      expect(detectMarkdownConstructs("[x](nn://note/abc123)", MAX_BYTES)).toContain(
+        "link-or-image",
+      );
+      expect(() => assertSupportedConstructs("[x](nn://note/abc123)", MAX_BYTES)).toThrow();
+    });
+
+    it("refuses an nn:// image in the legacy flat-markdown path", () => {
+      expect(() => assertSupportedConstructs("![x](nn://note/abc123)", MAX_BYTES)).toThrow();
+    });
+
     it("refuses inline HTML", () => {
       expect(() =>
         assertSupportedConstructs("<table><tr><td>cell</td></tr></table>", MAX_BYTES),

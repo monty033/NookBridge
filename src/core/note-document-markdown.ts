@@ -5,7 +5,8 @@
  * Task indentation is two spaces; an optional `:::nookbridge list KIND`
  * wrapper preserves explicit per-list intent. Tables contain one canonical JSON
  * object; callouts contain blocks. Directives close with `:::` and nest.
- * Links allow only http, https and mailto, without embedded credentials.
+ * Links allow only http, https, mailto and credential-free `nn://` note
+ * links, without embedded credentials.
  * Raw HTML, images and list continuation blocks are outside this subset;
  * unsupported/ambiguous syntax uses the existing categorical AST errors.
  * Opaque bodies are `ref:1:SOURCE:TOKEN`, never native data or JSON.
@@ -149,10 +150,14 @@ function safeDocument(value: unknown): NoteDocumentV1 {
   return doc;
 }
 function href(s: string): string {
-  if (!/^(https?:\/\/|mailto:)[^\s<>()[\]\\]+$/.test(s)) fail("malformed_link");
+  if (!/^(https?:\/\/|mailto:|nn:\/\/)[^\s<>()[\]\\]+$/.test(s)) fail("malformed_link");
   try {
     const url = new URL(s);
-    if (url.username || url.password || (url.protocol !== "mailto:" && !url.hostname))
+    if (
+      url.username ||
+      url.password ||
+      (url.protocol !== "mailto:" && url.protocol !== "nn:" && !url.hostname)
+    )
       fail("malformed_link");
   } catch {
     fail("malformed_link");

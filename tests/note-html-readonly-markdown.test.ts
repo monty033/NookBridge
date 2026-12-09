@@ -147,6 +147,12 @@ describe("read-only Notesnook HTML Markdown projection", () => {
       '<a href="mailto:a@example.test">email</a>',
       "[email](mailto:a@example.test)",
     ],
+    [
+      "credential-free nn:// note links are allowed",
+      '<a href="nn://note/abc123">note</a>',
+      "[note](nn://note/abc123)",
+    ],
+    ["credentialed nn:// links become text", '<a href="nn://user@note/abc123">plain</a>', "plain"],
     ["unsafe links become text", '<a href="data:text/html,x">plain</a>', "plain"],
     [
       "task tokens require exact class tokens",
