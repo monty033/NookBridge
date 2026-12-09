@@ -44,12 +44,20 @@ import {
   type StartNookdServerOptions,
 } from "./service/nookd-server.js";
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "./service/service-abuse-bounds.js";
-import { MAIN_THREAD_ROW_CHARS, WORKER_ROUTING_CHARS } from "./core/size-limits.js";
+import {
+  MAIN_THREAD_ROW_CHARS,
+  PROJECTION_WORKER_OLD_GENERATION_MB,
+  PROJECTION_WORKER_STACK_MB,
+  PROJECTION_WORKER_YOUNG_GENERATION_MB,
+  WORKER_ROUTING_CHARS,
+} from "./core/size-limits.js";
 import { resolveGroupId } from "./service/socket-group-resolver.js";
 import { createLogger } from "./logging/logger.js";
 import {
   assertProjectionWorkerEntry,
   createProjectionWorkerHost,
+  type ProjectionWorkerHost,
+  type ProjectionWorkerHostOptions,
 } from "./service/projection-worker.js";
 import type {
   ProjectStoredContentInput,
@@ -277,6 +285,12 @@ export type NookdStartupFactories = Readonly<{
    * and looks for the entry beside this module.
    */
   assertProjectionWorkerEntry?: () => void;
+  /**
+   * Offline test seam for the projection worker host. Production omits it and
+   * constructs the real host with the registry's heap limits; this exists so a
+   * test can observe the options the daemon actually passes.
+   */
+  createProjectionWorkerHost?: (options: ProjectionWorkerHostOptions) => ProjectionWorkerHost;
 }>;
 
 /**
@@ -726,7 +740,17 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   // cannot be made fails that job rather than minting a key of its own. Its death
   // is recorded categorically: the reason, never a message.
   const projectionWorkerLogger = createLogger({ bindings: { component: "nookd" } });
-  const projectionWorker = createProjectionWorkerHost({
+  const createWorkerHost = factories.createProjectionWorkerHost ?? createProjectionWorkerHost;
+  const projectionWorker = createWorkerHost({
+    // The worker is a second V8 heap inside the daemon's cgroup; without these
+    // it inherits an old-space default larger than the whole service is allowed
+    // to use, so a runaway decode takes the daemon down with it instead of
+    // dying alone as a `heap` worker death. Staging values: #337/C6 re-measures.
+    resourceLimits: {
+      maxOldGenerationSizeMb: PROJECTION_WORKER_OLD_GENERATION_MB,
+      maxYoungGenerationSizeMb: PROJECTION_WORKER_YOUNG_GENERATION_MB,
+      stackSizeMb: PROJECTION_WORKER_STACK_MB,
+    },
     audit: (event) => projectionWorkerLogger.info("projection worker exited", { ...event }),
     // This bounds one projection, not the request: the margin covers framing and
     // the reply that travels back after it. A job can also wait in the queue
