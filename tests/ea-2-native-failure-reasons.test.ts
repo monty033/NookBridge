@@ -533,7 +533,6 @@ describe("EA-2 — reclassified: hostile to uninterpretable", () => {
       ["a tel: link", decode('<a href="tel:+15550100">x</a>'), "url_inert"],
       ["a #fragment link", decode('<a href="#section">x</a>'), "url_inert"],
       ["a relative link", decode('<a href="notes/other.html">x</a>'), "url_inert"],
-      ["an nn:// note link", decode('<a href="nn://note/abc123">x</a>'), "url_inert"],
       ["a nested <ul><ul>", decode("<ul><ul><li>x</li></ul></ul>"), "nested_list"],
       ["a nested <ol><ul>", decode("<ol><ul><li>x</li></ul></ol>"), "nested_list"],
       ["a bare <li>", decode("<li>x</li>"), "orphan_list_item"],
@@ -551,6 +550,53 @@ describe("EA-2 — reclassified: hostile to uninterpretable", () => {
     ],
     "uninterpretable",
   );
+});
+
+describe("EA-2 — credential-free nn:// note links are modelled", () => {
+  it("decodes a paragraph nn:// link as a link mark, not url_inert", () => {
+    const decoded = decodeNoteDocumentNative(
+      envelope('<p>see <a href="nn://note/abc123">My Note</a></p>'),
+      BINDING,
+    );
+    expect(decoded.document).toEqual({
+      version: 1,
+      blocks: [
+        {
+          type: "paragraph",
+          inlines: [
+            { text: "see " },
+            {
+              text: "My Note",
+              marks: [{ type: "link", href: "nn://note/abc123" }],
+            },
+          ],
+        },
+      ],
+    });
+  });
+
+  it("serializes a modelled nn:// link back to native HTML", () => {
+    const decoded = decodeNoteDocumentNative(
+      envelope('<p>see <a href="nn://note/abc123">My Note</a></p>'),
+      BINDING,
+    );
+    const stored = serializeNoteDocumentNative(decoded.document, { binding: BINDING });
+    expect(stored.data).toContain('<a href="nn://note/abc123">My Note</a>');
+  });
+
+  it("still refuses a credentialed nn:// link as url_not_permitted", () => {
+    expect(refusal(decode('<p><a href="nn://user@note/abc123">x</a></p>'))).toEqual({
+      reason: "url_not_permitted",
+      failureClass: "hostile",
+    });
+  });
+
+  it("still refuses an nn:// target on a fetched src", () => {
+    expect(refusal(decode('<img src="nn://note/abc123">'))).toEqual({
+      reason: "url_not_permitted",
+      failureClass: "hostile",
+    });
+  });
 });
 
 describe("EA-2 — reclassified: uninterpretable to hostile", () => {

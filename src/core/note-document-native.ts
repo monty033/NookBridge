@@ -557,6 +557,12 @@ function url(s: string, fetched = false): string {
   // A browser silently strips whitespace from a URL and reads `\` as `/`.
   const repaired = /[\s\\]/u.test(s);
   const permitted = /^(https?:\/\/|mailto:)/i.test(s);
+  // A credential-free `nn://` note link is modelled like the permitted
+  // schemes above; credentialed forms are not inert, so they fall through
+  // to `url_not_permitted` below. A fetched `src` never models one.
+  if (!repaired && !fetched && /^nn:\/\//i.test(s) && inertLink(clean(s))) {
+    return s;
+  }
   if (!repaired && !permitted && !fetched && inertLink(clean(s))) {
     defer("url_inert");
     return s;

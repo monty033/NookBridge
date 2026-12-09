@@ -143,6 +143,17 @@ describe("the stored-content projection", () => {
     expect(canCarryMarkdownAsBody("plain\ntext\twith tabs")).toBe(true);
   });
 
+  it("projects a stored nn:// note link as a Markdown link, not a fallback", () => {
+    const projection = projectStoredContent({
+      envelope: stored(
+        '<div data-type="document"><p>see <a href="nn://note/abc123">My Note</a></p></div>',
+      ),
+      binding: BINDING,
+    });
+    expect(projection.outcome).toBe("strict");
+    expect(projection.markdown).toContain("[My Note](nn://note/abc123)");
+  });
+
   it("keeps the decoder's reason on an unavailable envelope", () => {
     const projection = projectStoredContent({
       envelope: { type: "tiptap", data: { not: "a string" } },

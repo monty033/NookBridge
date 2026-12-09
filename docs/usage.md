@@ -6,6 +6,33 @@ A native rich task list may carry an optional title of at most 256 UTF-8 bytes. 
 
 **Source provenance caveat:** the `title`/`data-title` representation comes from `packages/editor/src/extensions/task-list/task-list.ts` in Notesnook editor commit `53c2a3500c05ba193dfb90791d6c7a1f82eac82c`. The runtime dependency remains `@notesnook/core` 8.1.3; that package version does not establish the editor version used by a live client. Matching-client visual acceptance remains a separate gate.
 
+## Note links (`nn://`)
+
+Credential-free `nn://...` note links are supported in the versioned/document
+Markdown surface: they parse and serialize there, are handled by native
+decode/encode, and are preserved by the read-only projection. To write one
+through the write surface, use the versioned note-document Markdown format
+(`<!-- nookbridge:format=note-document-v1 -->` header / versioned path).
+
+Still refused:
+
+- the legacy flat-markdown link syntax `[text](...)` on the legacy write path
+  (the legacy codec cannot encode links and would flatten them);
+- images (`![]()`, `![[...]]`);
+- credentialed `nn://` links; and
+- other schemes (`javascript:`, `data:`, `file:`, `tel:`, fragments, relative
+  links) as modeled links.
+
+`nn://` is not accepted as a fetched `src`.
+
+Before this change, an `nn://` link caused native decode `url_inert` and the
+fallback projection dropped the href (kept text only). It is now modelled and
+round-trips.
+
+Unverified: Notesnook client rendering of `nn://` as a clickable internal link
+in every surface, and the exact id form beyond the opaque credential-free
+`nn://...` shape.
+
 ## MCP client connection
 
 The approved local MCP client launches the thin proxy over stdio and supplies

@@ -160,6 +160,33 @@ describe("T02 deterministic Markdown interchange", () => {
       vi.unstubAllGlobals();
     }
   });
+  it("accepts a credential-free nn:// note link and round-trips it", () => {
+    const input = md("[My Note](nn://note/abc123)");
+    const doc = parse(input);
+    expect(doc).toEqual({
+      version: 1,
+      blocks: [
+        {
+          type: "paragraph",
+          inlines: [{ text: "My Note", marks: [{ type: "link", href: "nn://note/abc123" }] }],
+        },
+      ],
+    });
+    expect(serialize(doc)).toBe(input);
+    expect(parse(serialize(doc))).toEqual(doc);
+  });
+  it.each([
+    "[x](nn://user@note/abc123)",
+    "[x](nn://user:password@note/abc123)",
+    "[x](nn://)",
+    "[x](nn://note/abc 123)",
+    "[x](nn://note/abc[123])",
+  ])("rejects credentialed or malformed nn:// links: %s", (body) => {
+    rejects(() => parse(md(body)), "malformed_link");
+  });
+  it("refuses an nn:// image", () => {
+    rejects(() => parse(md("![x](nn://note/abc123)")), "invalid_shape");
+  });
   it.each([undefined, "", "Readable"])(
     "renders exact opaque bytes and round-trips text %s",
     (text) => {
