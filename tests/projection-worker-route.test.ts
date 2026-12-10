@@ -5,7 +5,14 @@ import { TextEncoder } from "node:util";
 import { describe, expect, it } from "vitest";
 
 import { handleRpcRequest, type RpcHandlerRuntimeLike } from "../src/service/rpc-handler.js";
-import { createReadWriteNoDeleteServicePolicy } from "../src/service/service-policy.js";
+import {
+  createReadWriteNoDeleteServicePolicy,
+  createServicePolicyFromMethods,
+} from "../src/service/service-policy.js";
+import { buildNotebookIndex, type NotebookRecord } from "../src/settings/notebook-index.js";
+import { createSettingsEvaluator } from "../src/settings/settings-evaluator.js";
+import type { SettingsFile } from "../src/settings/settings-types.js";
+import { snapshotFrom } from "./helpers/note-snapshot.js";
 import type { RpcRequest } from "../src/service/rpc-protocol.js";
 import {
   projectStoredContent,
@@ -411,6 +418,38 @@ describe("the chunked route for negotiated large reads (C4d-4)", () => {
     expect(response.result.contentStatus).toBe("ok");
   });
 
+  it("treats a projectChunked getter that throws as no chunked path", async () => {
+    const seen: ProjectStoredContentInput[] = [];
+    const runtime = {
+      search: async () => [],
+      mainThreadRowChars: INJECTED_ROW_BUDGET,
+      workerRoutingChars: INJECTED_ROW_BUDGET,
+      noteMetadata: async () => ({ id: NOTE_ID, title: "Title", revision: REVISION }),
+      readOnly: {
+        readNoteSnapshot: async () => ({
+          metadata: { id: NOTE_ID, title: "Title", revision: REVISION },
+          content: LARGE_ENVELOPE,
+        }),
+      },
+      projectionWorker: {
+        project: async (input: ProjectStoredContentInput) => {
+          seen.push(input);
+          return projectStoredContent(input);
+        },
+        get projectChunked(): never {
+          throw new Error("chunked getter is broken");
+        },
+      },
+    } as unknown as RpcHandlerRuntimeLike;
+    const response = await handleRpcRequest(GET, runtime, createReadWriteNoDeleteServicePolicy(), {
+      ...accept,
+    });
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(seen).toHaveLength(1);
+    expect(response.result.contentStatus).toBe("ok");
+    expect(response.result.markdown).toContain("offloaded");
+  });
+
   it("answers unavailable when the chunked path misses, with no fallback", async () => {
     const { runtime, seen, seenChunked } = runtimeWith(
       () => {
@@ -568,5 +607,158 @@ describe("the chunked route for negotiated large reads (C4d-4)", () => {
         expect(a.result.markdown, fixture.name).toBe(whole.markdown);
       }
     }
+  });
+});
+
+describe("the chunked deadline under an evaluator policy (production shape)", () => {
+  // Built the way nookd.ts builds it (:724-726): a real settings evaluator over
+  // the boot notebook index, inside a policy made from the method list. The
+  // branch this exercises is the one production always takes.
+  const records: readonly NotebookRecord[] = [
+    { id: "parent", title: "Personal" },
+    { id: "child", title: "Projects", parentId: "parent" },
+  ];
+  const evaluatorPolicy = () => {
+    const settings: SettingsFile = {
+      version: 1,
+      upload: "attributed",
+      defaults: { read: true, edit: false, create: false, delete: false },
+      overrides: [],
+    };
+    const evaluator = createSettingsEvaluator(settings, buildNotebookIndex(records));
+    return createServicePolicyFromMethods(
+      [
+        "notes.search",
+        "notes.status",
+        "notes.list_notebooks",
+        "notes.get",
+        "notes.create",
+        "notes.append",
+        "notes.update",
+        "notes.path_diagnostic",
+        "notes.sync",
+      ],
+      evaluator,
+    );
+  };
+
+  async function evaluatorPathSnapshot(metadata: unknown) {
+    const record = metadata as { notebookId?: unknown };
+    if (typeof record.notebookId !== "string") return [];
+    const path = buildNotebookIndex(records).resolvePath(record.notebookId);
+    return path === undefined ? [] : [{ notebookId: record.notebookId, path }];
+  }
+
+  function evaluatorRuntimeWith(chunked: ChunkedImpl, envelope: unknown = LARGE_ENVELOPE) {
+    const seen: ProjectStoredContentInput[] = [];
+    const seenChunked: {
+      input: ProjectStoredContentInput;
+      options?: { readonly spanTokens?: number; readonly deadlineMs?: number } | undefined;
+    }[] = [];
+    const noteMetadata = async (id: string) => ({
+      id,
+      title: "Roadmap",
+      notebookId: "child",
+      revision: REVISION,
+    });
+    const runtime: RpcHandlerRuntimeLike = {
+      search: async () => [],
+      noteMetadata,
+      listNotebooksForSettings: async () => records,
+      readOnly: {
+        readNoteSnapshot: snapshotFrom(noteMetadata, async () => envelope, evaluatorPathSnapshot),
+      },
+      resolveNotePath: async () => ({ id: NOTE_ID, expectedRevision: REVISION }),
+      mainThreadRowChars: INJECTED_ROW_BUDGET,
+      workerRoutingChars: INJECTED_ROW_BUDGET,
+      projectionWorker: {
+        project: async (input: ProjectStoredContentInput) => {
+          seen.push(input);
+          return projectStoredContent(input);
+        },
+        projectChunked: async (
+          input: ProjectStoredContentInput,
+          options?: { readonly spanTokens?: number; readonly deadlineMs?: number },
+        ) => {
+          seenChunked.push({ input, options });
+          return chunked(input, options);
+        },
+      },
+    };
+    return { runtime, seen, seenChunked };
+  }
+
+  const GET_PATH: RpcRequest = {
+    id: "rpc-1",
+    method: "notes.get",
+    params: { path: "Personal/Projects/Roadmap" },
+  };
+  const forms = [
+    { name: "id form", request: GET },
+    { name: "path form", request: GET_PATH },
+  ] as const;
+
+  for (const form of forms) {
+    it(`clamps the chunked deadline to the remaining request time (${form.name}, evaluator)`, async () => {
+      const { runtime, seenChunked } = evaluatorRuntimeWith(craftedChunked(["\nfirst\n"]));
+      const response = await handleRpcRequest(form.request, runtime, evaluatorPolicy(), {
+        markdownBodyBytes: 200_000,
+        requestDeadline: nodePerformance.now() + 2_500,
+      });
+      if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+      expect(response.result.contentStatus).toBe("ok");
+      const deadlineMs = seenChunked[0]?.options?.deadlineMs;
+      expect(deadlineMs).toBeDefined();
+      expect(deadlineMs!).toBeLessThanOrEqual(2_500);
+      expect(deadlineMs!).toBeGreaterThan(1_000);
+      expect(deadlineMs!).toBeLessThan(CHUNKED_READ_DEADLINE_MS);
+    });
+
+    it(`posts nothing and answers unavailable when the request deadline has passed (${form.name}, evaluator)`, async () => {
+      const { runtime, seen, seenChunked } = evaluatorRuntimeWith(craftedChunked(["\nfirst\n"]));
+      const response = await handleRpcRequest(form.request, runtime, evaluatorPolicy(), {
+        markdownBodyBytes: 200_000,
+        requestDeadline: nodePerformance.now() - 1,
+      });
+      if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+      expect(response.result.contentStatus).toBe("unavailable");
+      expect(response.result.contentReason).toBe("read_failed");
+      expect(seenChunked).toHaveLength(0);
+      expect(seen).toHaveLength(0);
+    });
+  }
+
+  it("caps the chunked deadline at the staging bound for a far-future request deadline (id form, evaluator)", async () => {
+    const { runtime, seenChunked } = evaluatorRuntimeWith(craftedChunked(["\nfirst\n"]));
+    const response = await handleRpcRequest(GET, runtime, evaluatorPolicy(), {
+      markdownBodyBytes: 200_000,
+      requestDeadline: nodePerformance.now() + 60_000,
+    });
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("ok");
+    expect(seenChunked[0]?.options?.deadlineMs).toBe(CHUNKED_READ_DEADLINE_MS);
+  });
+
+  it("answers a negotiated chunked read as the whole projection does (id form, evaluator)", async () => {
+    const envelope = {
+      type: "tiptap",
+      data: '<div data-type="document"><p>see <a href="nn://note/abc123">My Note</a></p></div>',
+    };
+    const { runtime, seenChunked } = evaluatorRuntimeWith(
+      (input, options) => realisticChunked(input, options),
+      envelope,
+    );
+    const response = await handleRpcRequest(GET, runtime, evaluatorPolicy(), {
+      markdownBodyBytes: 200_000,
+    });
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    const whole = projectStoredContent({
+      envelope,
+      binding: { noteId: NOTE_ID, revision: REVISION },
+      bodyMarkdownBytes: 200_000,
+    });
+    expect(seenChunked).toHaveLength(1);
+    expect(response.result.contentStatus).toBe("ok");
+    expect(response.result.markdown).toBe(whole.markdown);
   });
 });
