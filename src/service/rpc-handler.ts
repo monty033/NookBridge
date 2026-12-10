@@ -29,6 +29,7 @@
 
 import { Buffer } from "node:buffer";
 import { performance as nodePerformance } from "node:perf_hooks";
+import { TextDecoder } from "node:util";
 import {
   STAGE5_RPC_LIMITS,
   type RpcErrorEnvelope,
@@ -69,7 +70,12 @@ import {
   RESPONSE_BODY_BYTES,
   MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
+  CHUNKED_READ_DEADLINE_MS,
+  CHUNKED_SPAN_TOKENS,
+  PROJECTION_MARKDOWN_BYTES,
 } from "../core/size-limits.js";
+import { NOTE_DOCUMENT_MARKDOWN_HEADER } from "../core/note-document-markdown.js";
+import type { ChunkedProjectionOutcome } from "./projection-worker.js";
 import type { LargeRowPermit } from "./large-row-gate.js";
 import type {
   CreateNoteCommand,
@@ -97,6 +103,7 @@ import {
 } from "./exact-note-path-resolver.js";
 import { finishNoteProjection, prepareNoteProjection } from "./note-content-projection.js";
 import {
+  canCarryMarkdownAsBody,
   projectStoredContent,
   type ProjectStoredContentInput,
   type StoredContentProjection,
@@ -196,6 +203,15 @@ export interface RpcHandlerRuntimeLike {
    */
   readonly projectionWorker?: Readonly<{
     project(input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined>;
+    /**
+     * The chunked read path, when the host provides it. Absent means negotiated
+     * large reads keep taking the whole-job `project` path, as they did before
+     * the chunked route existed.
+     */
+    projectChunked?: (
+      input: ProjectStoredContentInput,
+      options?: { readonly spanTokens?: number; readonly deadlineMs?: number },
+    ) => Promise<ChunkedProjectionOutcome>;
   }>;
   /**
    * Size above which a row's projection goes to the worker, in UTF-16 code units
@@ -2312,6 +2328,7 @@ async function runNotesGet(
         note,
         id,
         markdownBodyBytes,
+        requestDeadline,
       );
       return noteReadEnvelope(id, note, read);
     }
@@ -2376,6 +2393,7 @@ async function runNotesGet(
         note,
         id,
         markdownBodyBytes,
+        deadline,
       );
       return noteReadEnvelope(id, note, read);
     } finally {
@@ -2421,6 +2439,7 @@ async function readBoundedNoteContent(
   note: Record<string, unknown>,
   requestId: string,
   bodyMarkdownBytes?: number,
+  requestDeadline?: number,
 ): Promise<BoundedNoteRead> {
   const classifyInput = {
     contentRefusal,
@@ -2450,8 +2469,59 @@ async function readBoundedNoteContent(
     worker = undefined;
   }
   const largeDocument = storedDocumentChars(envelope) > readWorkerRoutingChars(runtime);
+  const negotiated = bodyMarkdownBytes !== undefined;
   let classification;
-  if (worker !== undefined && (bodyMarkdownBytes !== undefined || largeDocument)) {
+  if (worker !== undefined && negotiated && largeDocument && worker.projectChunked !== undefined) {
+    // A negotiated large read is projected span by span in the worker, under a
+    // whole-read deadline. The deadline is the staging bound clamped to the time
+    // left before this request's deadline, so it can never outlive the request
+    // the daemon already budgeted for (10 s today; see CHUNKED_READ_DEADLINE_MS).
+    // The routing bound (32,768) sits below the read bound (262,144), so this
+    // path is exercised within today's staging caps.
+    const deadlineMs = Math.min(
+      CHUNKED_READ_DEADLINE_MS,
+      readRequestDeadline(runtime, requestDeadline) - clockNow(),
+    );
+    let outcome: ChunkedProjectionOutcome | undefined;
+    if (deadlineMs > 0) {
+      try {
+        outcome = await worker.projectChunked(prepared.input, {
+          spanTokens: CHUNKED_SPAN_TOKENS,
+          deadlineMs,
+        });
+      } catch {
+        // The host answers a miss by rejecting with its categorical unavailable
+        // error; a replacement host could throw anything. Either way this read
+        // has no second path: it is the negotiated retry, below.
+        outcome = undefined;
+      }
+    }
+    if (outcome !== undefined) {
+      const strict = chunkedStrictProjection(prepared.input, outcome);
+      if (strict !== undefined) {
+        classification = finishNoteProjection(classifyInput, strict);
+      } else {
+        // The strict decode or a span's serializer refused it. The verdict is
+        // made here, after the last span, and the answer is today's whole-job
+        // projection — including its read-only fallback — unchanged.
+        let projection;
+        try {
+          projection = await worker.project(prepared.input);
+        } catch {
+          projection = undefined;
+        }
+        if (projection !== undefined) {
+          classification = finishNoteProjection(classifyInput, projection);
+        }
+      }
+    }
+    if (classification === undefined) {
+      // A negotiated read that misses on the chunked path (worker unavailable,
+      // read deadline passed, or no time left to start it) has no cheap second
+      // path and no inline fallback — exactly as a whole-job miss answers today.
+      return { contentStatus: "unavailable", contentReason: "read_failed" };
+    }
+  } else if (worker !== undefined && (bodyMarkdownBytes !== undefined || largeDocument)) {
     let projection;
     try {
       projection = await worker.project(prepared.input);
@@ -2486,6 +2556,55 @@ async function readBoundedNoteContent(
     contentStatus: "ok",
     markdown: classification.markdown ?? "",
     markdownBytes: classification.markdownBytes ?? 0,
+  };
+}
+
+const chunkedTextDecoder = new TextDecoder();
+
+/**
+ * The strict projection of a finished chunked read, assembled on this thread
+ * from its span pieces — or `undefined` when the strict path refused, in which
+ * case the caller takes the whole-job path (with its fallback) exactly as a
+ * whole-job read does today.
+ *
+ * The verdict is only made here, with every span in hand: a native refusal
+ * (`ok:false`) or any span whose serializer produced no Markdown refuses the
+ * strict path. The pieces join by C0 — each piece sheds its trailing newlines
+ * and contributes one, no separator is invented at a boundary — and the
+ * document header is restored, so the result is the whole-note Markdown.
+ * Writing the body straight from the piece buffers is the later C5 slice; this
+ * slice joins them into the string every consumer already takes. The bound
+ * tail (body-carryable Markdown against the negotiated bound, everything else
+ * against the single-frame bound, preserved counts zeroed on `oversize`)
+ * mirrors `projectStoredContent` in `stored-content-projection.ts`; the parity
+ * tests pin the two together.
+ */
+function chunkedStrictProjection(
+  input: ProjectStoredContentInput,
+  outcome: ChunkedProjectionOutcome,
+): StoredContentProjection | undefined {
+  if (!outcome.ok) return undefined;
+  const decoded: string[] = [];
+  for (const piece of outcome.pieces) {
+    if (piece.markdown === undefined) return undefined;
+    decoded.push(`${chunkedTextDecoder.decode(piece.markdown).replace(/\n+$/, "")}\n`);
+  }
+  const markdown = decoded.length === 0 ? "" : NOTE_DOCUMENT_MARKDOWN_HEADER + decoded.join("");
+  const markdownBytes = Buffer.byteLength(markdown, "utf8");
+  const preservedBlocks = outcome.record.preservedBlocks;
+  const preservedTaskLists = outcome.record.preservedTaskLists;
+  const carriesBody = input.bodyMarkdownBytes !== undefined && canCarryMarkdownAsBody(markdown);
+  const bound = carriesBody ? input.bodyMarkdownBytes : PROJECTION_MARKDOWN_BYTES;
+  if (markdownBytes > bound) {
+    return { outcome: "oversize", carriesBody, preservedBlocks: 0, preservedTaskLists: 0 };
+  }
+  return {
+    outcome: preservedBlocks > 0 ? "strict_with_preserved_blocks" : "strict",
+    carriesBody,
+    markdown,
+    markdownBytes,
+    preservedBlocks,
+    preservedTaskLists,
   };
 }
 

@@ -97,6 +97,7 @@ import {
   NOTE_DOCUMENT_SERIALIZATION_STAGES,
   type NoteDocumentSerializationStage,
 } from "../core/note-document.js";
+import { CHUNKED_SPAN_TOKENS } from "../core/size-limits.js";
 import type { RpcNotesEditCensusResult } from "./rpc-protocol.js";
 import {
   classifyPreparedNoteProjection,
@@ -130,7 +131,7 @@ export const MAX_EDIT_CENSUS_NOTES_PER_RUN = 500;
  * any positive whole number of tokens is accepted, and the operator can
  * override it.
  */
-export const DEFAULT_EDIT_CENSUS_SPAN_TOKENS = 128;
+export const DEFAULT_EDIT_CENSUS_SPAN_TOKENS = CHUNKED_SPAN_TOKENS;
 
 /** The decode-refusal classes; the edit-refusal class is counted apart from them. */
 type DecodeRefusalClass = Exclude<NativeFailureClass, "edit_refusal">;

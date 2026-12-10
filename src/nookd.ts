@@ -860,6 +860,10 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
     projectionWorker: freeze({
       project: (input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined> =>
         projectionWorker.project(input),
+      projectChunked: (
+        input: ProjectStoredContentInput,
+        options?: { readonly spanTokens?: number; readonly deadlineMs?: number },
+      ) => projectionWorker.projectChunked(input, options),
     }),
     largeRowSlot: freeze({
       tryAcquire: () => largeRowSlot.tryAcquire(),
