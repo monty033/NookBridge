@@ -326,6 +326,35 @@ export const LARGE_BODY_SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_
 export const WORKER_ROUTING_CHARS = 32_768;
 
 /**
+ * Scanner-token budget for one span job of a chunked negotiated read.
+ *
+ * A scheduling quantity, never a refusal: a top-level block over the budget is a
+ * span of its own, so the budget bounds ordinary spans' working sets without
+ * bounding what a note may contain. At 128 tokens a span is roughly 13–40
+ * ordinary blocks (the edit census's default budget, which now reads this same
+ * entry instead of restating the number).
+ *
+ * The chunked route sits at {@link WORKER_ROUTING_CHARS} (32,768 code units),
+ * below {@link STORED_CONTENT_READ_BYTES} (262,144 bytes), so negotiated rows
+ * between the two bounds exercise the chunked path within today's staging caps.
+ * The read ceiling does not move in this slice; #337/C6 re-measures the budget
+ * together with the ceiling.
+ */
+export const CHUNKED_SPAN_TOKENS = 128;
+
+/**
+ * Wall-clock bound for one negotiated chunked read, in milliseconds. Staging.
+ *
+ * Provisional: the owner's planned first step is a 1 MiB ceiling with a 30 s
+ * deadline for negotiated large reads, and the step that raises the bound sets
+ * the final value. Callers must clamp the value they pass to the time left
+ * before the daemon's request timeout, so the effective deadline never exceeds
+ * that time left (10 s today): this slice does not change `requestTimeoutMs` or
+ * any client timeout, and those move only with the step that raises the bound.
+ */
+export const CHUNKED_READ_DEADLINE_MS = 30_000;
+
+/**
  * V8 old-generation heap cap for the one projection worker, in MiB.
  *
  * The worker is a second V8 isolate inside a service capped by a cgroup
@@ -564,6 +593,8 @@ export const SIZE_LIMITS = Object.freeze({
   LARGE_BODY_SLOT_BYTES,
   MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
+  CHUNKED_SPAN_TOKENS,
+  CHUNKED_READ_DEADLINE_MS,
   PROJECTION_WORKER_OLD_GENERATION_MB,
   PROJECTION_WORKER_YOUNG_GENERATION_MB,
   PROJECTION_WORKER_STACK_MB,

@@ -205,6 +205,46 @@ function classifyFailure(error: unknown): FailureClassification | undefined {
   }
 }
 
+/** The classification half of a projection, before its Markdown is bound-checked. */
+export interface MarkdownProjectionBase {
+  readonly outcome: StoredContentOutcome;
+  readonly reason?: NativeFailureReason;
+  readonly serializationReason?: NoteDocumentErrorCode | "unclassified";
+  readonly serializationStage?: NoteDocumentSerializationStage;
+  readonly preservedBlocks: number;
+  readonly preservedTaskLists: number;
+}
+
+/**
+ * The bound tail shared by the whole-job projection and the chunked strict
+ * assembly in the RPC handler: Markdown a declared body cannot carry is
+ * measured against the single-frame bound, Markdown it can against the
+ * negotiated one, and an over-bound result is `oversize` with the preserved
+ * counts zeroed — never truncated. The caller decides the outcome and which
+ * preserved counts to report (the whole path's fallback-reporting rule stays
+ * with `projectStoredContent`); this helper only applies the bound, so the two
+ * paths cannot drift on it.
+ */
+export function boundMarkdownProjection(
+  base: MarkdownProjectionBase,
+  markdown: string,
+  bodyMarkdownBytes: number | undefined,
+): StoredContentProjection {
+  const markdownBytes = bufferByteLength(markdown, "utf8");
+  const carriesBody = bodyMarkdownBytes !== undefined && canCarryMarkdownAsBody(markdown);
+  const bound = carriesBody ? bodyMarkdownBytes : MAX_PROJECTION_MARKDOWN_BYTES;
+  if (markdownBytes > bound) {
+    return {
+      ...base,
+      outcome: "oversize",
+      carriesBody,
+      preservedBlocks: 0,
+      preservedTaskLists: 0,
+    };
+  }
+  return { ...base, carriesBody, markdown, markdownBytes };
+}
+
 function readOnlyMarkdownFallback(envelope: unknown): string {
   if (!envelope || typeof envelope !== "object") throw new Error("unavailable");
   const candidate = envelope as { type?: unknown; data?: unknown };
@@ -275,7 +315,6 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
       };
     }
   }
-  const markdownBytes = bufferByteLength(markdown, "utf8");
   // A fallback is counted with its preserved totals only when the decode
   // succeeded: that is the note shape the preservation work is about, and
   // zeroing it would hide whether a refused note even had preserved content.
@@ -284,7 +323,6 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
     (serializationReason !== undefined && outcome === "serializer_fallback");
   const result = {
     outcome,
-    carriesBody: false,
     ...(reason === undefined ? {} : { reason }),
     ...(serializationReason === undefined ? {} : { serializationReason }),
     ...(serializationStage === undefined ? {} : { serializationStage }),
@@ -292,15 +330,10 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
       ? { preservedBlocks: preserved.blocks, preservedTaskLists: preserved.lists }
       : nothing),
   } as const;
-  const oversizeFor = (carriesBody: boolean) =>
-    ({ ...result, outcome: "oversize", carriesBody, ...nothing }) as const;
   // Markdown a declared body cannot carry is measured against the bound the same
   // read without `accept` would get, not against the offer: otherwise a small
   // offer alone would turn an inline answer into `oversize`. The whole
   // projection exists before this point, so a refusal is categorical — nothing
   // is truncated to fit either bound.
-  const carriesBody = input.bodyMarkdownBytes !== undefined && canCarryMarkdownAsBody(markdown);
-  const bound = carriesBody ? (input.bodyMarkdownBytes as number) : MAX_PROJECTION_MARKDOWN_BYTES;
-  if (markdownBytes > bound) return oversizeFor(carriesBody);
-  return { ...result, carriesBody, markdown, markdownBytes };
+  return boundMarkdownProjection(result, markdown, input.bodyMarkdownBytes);
 }

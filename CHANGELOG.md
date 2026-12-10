@@ -100,6 +100,18 @@ release entries describe the supported boundary at the time of the release.
   offending value, including a principal that does not resolve, is privileged or
   cannot reach the operator socket. Each decision records one audit line with the
   matching entry index and the family only.
+- A negotiated large read (one that offered to take its Markdown as a declared
+  body, over the worker routing bound) is now projected span by span in the
+  projection worker under a whole-read deadline, instead of as one whole-document
+  job. The strict-versus-fallback verdict is made only after the last span; a
+  strict refusal still answers through the previous whole-job path, unchanged. A
+  negotiated read that misses on the chunked path answers `unavailable`, as a
+  whole-job miss already did. Reads that did not negotiate are byte-identical,
+  including the inline fallback after a worker miss. The deadline is a staging
+  constant (30 s, planned for the owner's 1 MiB first step) clamped to the time
+  left before the request deadline, and the read ceiling does not move in this
+  slice: the routing bound stays below today's read bound, so the chunked path is
+  exercised within the staging caps.
 
 ### Fixed
 

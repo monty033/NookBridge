@@ -27,6 +27,7 @@ import { MAX_EDITOR_MARKDOWN_BYTES } from "../src/operator/notes-editor-runner.j
 import { MAX_NOTES_READ_QUERY_BYTES } from "../src/operator/notes-read-runtime.js";
 import { NOTES_UNDO_CONTENT_MAX_BYTES } from "../src/operator/notes-undo-journal.js";
 import { STAGE5_RPC_LIMITS } from "../src/service/rpc-protocol.js";
+import { DEFAULT_EDIT_CENSUS_SPAN_TOKENS } from "../src/service/notes-edit-census.js";
 
 const SRC = resolve(dirname(fileURLToPath(import.meta.url)), "..", "src");
 
@@ -111,6 +112,8 @@ describe("size limit registry", () => {
       LARGE_BODY_SLOT_BYTES: 524_288,
       MAIN_THREAD_ROW_CHARS: 262_144,
       WORKER_ROUTING_CHARS: 32_768,
+      CHUNKED_SPAN_TOKENS: 128,
+      CHUNKED_READ_DEADLINE_MS: 30_000,
       PROJECTION_WORKER_OLD_GENERATION_MB: 256,
       PROJECTION_WORKER_YOUNG_GENERATION_MB: 32,
       PROJECTION_WORKER_STACK_MB: 8,
@@ -174,6 +177,7 @@ describe("size limit registry", () => {
     expect(MAX_EDITOR_MARKDOWN_BYTES).toBe(SIZE_LIMITS.EDITOR_MARKDOWN_BYTES);
     expect(NOTES_UNDO_CONTENT_MAX_BYTES).toBe(SIZE_LIMITS.NOTES_UNDO_CONTENT_BYTES);
     expect(MAX_RESULT_CONTENT_BYTES).toBe(SIZE_LIMITS.COMPOSITION_RELAY_BYTES);
+    expect(DEFAULT_EDIT_CENSUS_SPAN_TOKENS).toBe(SIZE_LIMITS.CHUNKED_SPAN_TOKENS);
   });
 
   it("is a leaf module: it defines numbers and imports nothing", () => {
