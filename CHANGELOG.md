@@ -123,14 +123,21 @@ release entries describe the supported boundary at the time of the release.
   the signal the proxy retries on — and a row over 1 MiB keeps today's
   `unavailable`. After a worker miss, only rows at or under the 32,768
   routing bound fall back to decoding inline; larger reads answer
-  `unavailable` instead of stalling the main thread. The decoder,
-  parser and read-only fallback caps are raised to fit the 1 MiB step
-  (including nesting depth 16 → 64, so deeper notes now read strict
-  rather than through the fallback); they remain staging values issue
-  #337 replaces with Notesnook's own limits. Writes and admission
-  bounds are unchanged, so a note readable at 1 MiB is still read-only
-  through the edit tools. The operator view and edit preimage keep the
-  256 KiB bound.
+  `unavailable` instead. The decoder, parser and read-only fallback
+  caps are raised to fit the 1 MiB step (including nesting depth
+  16 → 64, so deeper notes now read strict rather than through the
+  fallback); they remain staging values issue #337 replaces with
+  Notesnook's own limits. Writes and admission bounds are unchanged,
+  and the write path refuses a content update against a stored row
+  over 256 KiB before any decode, exactly as before the bound moved
+  (`unsupported_content`, or `too_large` for a versioned body), so a
+  note readable at 1 MiB cannot be edited back today. The edit
+  census likewise skips its inline chunked comparison over 256 KiB.
+  The operator view and edit preimage keep the 256 KiB bound. Known
+  limit: a note that is one single top-level block of ~1 MiB (for
+  example one blockquote around thousands of paragraphs) folds as one
+  span under the worker's 8 s per-job budget and can answer
+  `unavailable` where a multi-block note of the same size succeeds.
 
 ### Fixed
 

@@ -193,7 +193,10 @@ export function createOperatorDiscoveryRuntime(
       // back under the unchanged admission bound anyway. Follow-up:
       // nookctl / the operator transport cannot fetch notes over
       // 256 KiB — refuse fast, before any decode.
-      if (Buffer.byteLength(content.data, "utf8") > NON_NEGOTIATED_ROW_BYTES) {
+      if (
+        typeof content.data !== "string" ||
+        Buffer.byteLength(content.data, "utf8") > NON_NEGOTIATED_ROW_BYTES
+      ) {
         throw new Error("content unavailable");
       }
       const revision = metadata.revision ?? `rev_${"0".repeat(32)}`;

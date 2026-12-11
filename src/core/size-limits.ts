@@ -369,10 +369,14 @@ export const CHUNKED_READ_DEADLINE_MS = 30_000;
  * 30 s for the chunked read itself ({@link CHUNKED_READ_DEADLINE_MS}), plus
  * a 10 s allowance for the whole-job fallback a strict refusal may run,
  * plus the 2 s margin the ordinary request deadline carries. The server
- * applies it only to a `notes.get` that offered to accept a body; every
- * other request keeps `SERVICE_ABUSE_BOUNDS.requestTimeoutMs` (10 s).
- * It needs no abuse-bounds schema field: the server derives it where the
- * accept offer is already known, before the request race is armed.
+ * applies it only to a `notes.get` that offered to accept a body, as
+ * `max(configured requestTimeoutMs, this value)` capped by the schema
+ * maximum: a configured bound below 42 s does not bound a negotiated
+ * read (that is the point of the floor), and a larger configured bound
+ * is never overridden down. Every other request keeps
+ * `SERVICE_ABUSE_BOUNDS.requestTimeoutMs` (10 s) exactly. It needs no
+ * abuse-bounds schema field: the server derives it where the accept
+ * offer is already known, before the request race is armed.
  *
  * Staging value: sized for the 1 MiB first step; the #337 ceiling step
  * re-measures it with the final deadline.

@@ -728,6 +728,46 @@ export class NotesnookWriteAdapter {
         noteId: plan.id,
         revision: createRevisionToken({ id: observed.id, dateEdited: observed.dateEdited }),
       };
+      // Write-side size gate, restoring the base (6785bac) behaviour the
+      // 1 MiB read-bound raise removed: every decode/render of the stored
+      // row below is main-thread work, and at base a row over
+      // ADMISSION_ROW_BYTES refused fast at the old decode/token caps
+      // before any of it ran. The gate uses this path's own bound —
+      // admission, the largest row this path may ever have produced —
+      // which today equals the pre-step 262,144 read bound the operator
+      // gates use, and rises with admission if that ever moves.
+      // Whitespace-only rows keep their base path (no decode runs for
+      // them on the legacy branch). Above the gate the refusal is the
+      // one base produced for the same input: `too_large` on the
+      // versioned branch (its decode failed the document byte bound),
+      // `unsupported_content` everywhere else — never a commit, and
+      // never a decode. A caller-supplied native envelope
+      // (`plan.storedContent`) skips the decode block below exactly as
+      // it did at base, where that decode's failure was caught and
+      // unused by the verbatim branch.
+      const overStoredGate =
+        typeof stored.data !== "string" ||
+        (Buffer.byteLength(stored.data, "utf8") > ADMISSION_ROW_BYTES && stored.data.trim() !== "");
+      if (overStoredGate && plan.storedContent === undefined) {
+        const newContent = typeof patch.content === "string" ? patch.content : "";
+        const claimsVersioned =
+          newContent.startsWith(NOTE_DOCUMENT_MARKDOWN_HEADER) ||
+          /^---[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*nookbridge-format\b/i.test(newContent);
+        const headerlessVersioned =
+          !claimsVersioned &&
+          (headerlessVersionedCandidates(newContent).length > 0 ||
+            HEADERLESS_DIRECTIVE.test(newContent));
+        if (claimsVersioned || headerlessVersioned) {
+          throw adapterError(
+            "too_large",
+            "Notesnook write adapter: native document exceeds the document byte bound",
+          );
+        }
+        throw adapterError(
+          "unsupported_content",
+          "Notesnook write adapter: cannot safely inspect stored content",
+        );
+      }
       // `plan.listKind` is set only when the caller named one explicitly.
       // Otherwise the effective intent is the list kind already stored in
       // the note: a content-only edit must not silently rewrite a
@@ -738,21 +778,26 @@ export class NotesnookWriteAdapter {
       let currentListKinds: ReadonlySet<NotesnookListKind> = new Set();
       let soleCurrentListKind: NotesnookListKind | undefined;
       let currentVersionedMarkdown: string | undefined;
-      try {
-        const current = decodeNoteDocumentNative({ type: stored.type, data: stored.data }, binding);
-        currentListKinds = collectTaskListKinds(current.document.blocks);
-        soleCurrentListKind = currentListKinds.size === 1 ? [...currentListKinds][0] : undefined;
-        if (effectiveListKind === undefined) {
-          effectiveListKind = soleCurrentListKind;
+      if (!overStoredGate) {
+        try {
+          const current = decodeNoteDocumentNative(
+            { type: stored.type, data: stored.data },
+            binding,
+          );
+          currentListKinds = collectTaskListKinds(current.document.blocks);
+          soleCurrentListKind = currentListKinds.size === 1 ? [...currentListKinds][0] : undefined;
+          if (effectiveListKind === undefined) {
+            effectiveListKind = soleCurrentListKind;
+          }
+          // The exact body `notes.get` projects for a headerless echo.  Built
+          // once so the update can be proven byte-identical instead of being
+          // re-encoded through a writer with a different HTML shape.
+          currentVersionedMarkdown = serializeNoteDocumentMarkdown(current.document);
+        } catch {
+          // A malformed or non-native preimage has no readable kind or exact
+          // projection.  The strict legacy checks below still run before any
+          // mutation.
         }
-        // The exact body `notes.get` projects for a headerless echo.  Built
-        // once so the update can be proven byte-identical instead of being
-        // re-encoded through a writer with a different HTML shape.
-        currentVersionedMarkdown = serializeNoteDocumentMarkdown(current.document);
-      } catch {
-        // A malformed or non-native preimage has no readable kind or exact
-        // projection.  The strict legacy checks below still run before any
-        // mutation.
       }
       // Preserve the pre-existing codec contract for a note that has no
       // list: the published default is the intent for any list the NEW

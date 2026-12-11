@@ -2578,6 +2578,12 @@ async function readBoundedNoteContent(
       // A negotiated read that misses on the chunked path (worker unavailable,
       // read deadline passed, or no time left to start it) has no cheap second
       // path and no inline fallback — exactly as a whole-job miss answers today.
+      // Known limit: a single-span shape (one top-level block holding ~1 MiB,
+      // e.g. one blockquote around thousands of paragraphs) folds in one span
+      // job under the host's global 8 s budget; if that span is killed, this
+      // host-miss path answers `unavailable` with no whole-job fallback (the
+      // fallback above runs only on a strict-refusal outcome). See
+      // docs/usage.md "Note read size".
       return { contentStatus: "unavailable", contentReason: "read_failed" };
     }
   } else if (worker !== undefined && (bodyMarkdownBytes !== undefined || largeDocument)) {

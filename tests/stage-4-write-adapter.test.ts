@@ -3393,6 +3393,82 @@ nookbridge-format: 1
     expect(database.calls.contentUpdate[0]?.ids).toEqual([NOTE_ID]);
   });
 
+  it.each(["tiny", "deep16flat"] as const)(
+    "refuses a legacy update against a ~1 MiB stored row fast, as at base (%s)",
+    async (shape) => {
+      // Write-side size gate: the stored row is never decoded on the main
+      // thread, so the refusal is milliseconds and nothing commits. At
+      // base this was `unsupported_content` in tens of ms; a small
+      // wholesale replacement must not commit after a seconds-long decode.
+      const unit = shape === "tiny" ? "<p>x</p>" : `<p>${"word ".repeat(20)}</p>`;
+      const inner =
+        shape === "tiny" ? unit.repeat(131_072) : `<blockquote>${unit.repeat(9_000)}</blockquote>`;
+      const big = `<div data-type="document">${inner}</div>`;
+      expect(Buffer.byteLength(big, "utf8")).toBeGreaterThan(262_144);
+      const { adapter, database } = setupUpdatable(undefined, big);
+      const started = Date.now();
+      const code = await codeOfAsync(() =>
+        adapter.updateNote({
+          id: NOTE_ID,
+          expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
+          patch: { content: "hello replacement" },
+        }),
+      );
+      expect(code).toBe("unsupported_content");
+      expect(database.calls.contentUpdate).toHaveLength(0);
+      expect(Date.now() - started).toBeLessThan(1_000);
+    },
+  );
+
+  it("refuses a versioned update against a ~1 MiB stored row fast, as at base", async () => {
+    const big = `<div data-type="document">${"<p>x</p>".repeat(131_072)}</div>`;
+    const { adapter, database } = setupUpdatable(undefined, big);
+    const started = Date.now();
+    const code = await codeOfAsync(() =>
+      adapter.updateNote({
+        id: NOTE_ID,
+        expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
+        patch: { content: `${NOTE_DOCUMENT_MARKDOWN_HEADER}\nhello replacement\n` },
+      }),
+    );
+    // Base: the versioned branch's trusted decode failed the document byte
+    // bound, which the adapter reports as `too_large`.
+    expect(code).toBe("too_large");
+    expect(database.calls.contentUpdate).toHaveLength(0);
+    expect(Date.now() - started).toBeLessThan(1_000);
+  });
+
+  it("still writes a caller-supplied native envelope verbatim over a ~1 MiB stored row", async () => {
+    // The native-verbatim path never decoded the stored row at base (its
+    // decode failure was caught and unused), so the gate skips the decode
+    // block and falls through to the verbatim write, measured by admission.
+    const big = `<div data-type="document">${"<p>x</p>".repeat(131_072)}</div>`;
+    const { adapter, database, codec } = setupUpdatable(undefined, big);
+    const native = '<div data-type="document"><p>native replacement</p></div>';
+    const result = await adapter.updateNote({
+      id: NOTE_ID,
+      patch: { storedContent: { type: "tiptap", data: native } },
+      expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
+    });
+    expect(result.appliedFields).toEqual(["content"]);
+    expect(codec.encodeCalls).toEqual([]);
+    expect(database.calls.contentUpdate).toHaveLength(1);
+    expect(database.calls.contentUpdate[0]?.partial.data).toBe(native);
+  });
+
+  it("still applies a title-only update over a ~1 MiB stored row", async () => {
+    const big = `<div data-type="document">${"<p>x</p>".repeat(131_072)}</div>`;
+    const { adapter, database } = setupUpdatable(undefined, big);
+    const result = await adapter.updateNote({
+      id: NOTE_ID,
+      expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
+      patch: { title: "Retitled" },
+    });
+    expect(result.appliedFields).toEqual(["title"]);
+    expect(database.calls.contentUpdate).toHaveLength(0);
+    expect((await database.contentFindByNoteId(NOTE_ID))!.data).toBe(big);
+  });
+
   it("advances the revision timestamp after a content-only update", async () => {
     const { adapter, database, note } = setupUpdatable();
     const previousDateEdited = note.dateEdited;

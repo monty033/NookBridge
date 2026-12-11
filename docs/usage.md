@@ -59,11 +59,21 @@ the currently compiled surface and its safety constraints.
 (1,048,576 bytes): the proxy's first single-frame read answers `oversize`
 for rows over 256 KiB, and the retry with `accept` returns the Markdown as
 a protocol-2 body (bounded by 2,097,152 bytes of Markdown). A stored row
-over 1 MiB answers `unavailable`, as before. Such a note is read-only
-through the edit tools in practice: MCP tool content is capped at
-27,000 bytes and the write admission bound is unchanged at 262,144
-bytes. The operator surface (`nookctl notes get`, the operator view and
-edit preimage) still refuses stored rows over 256 KiB.
+over 1 MiB answers `unavailable`, as before. Edits to such a note are
+refused before any decode (`unsupported_content`, or `too_large` for a
+versioned body), exactly as they were before the bound moved: MCP tool
+content is capped at 27,000 bytes, the write admission bound is
+unchanged at 262,144 bytes, and the write path gates the stored row at
+that bound. The operator surface (`nookctl notes get`, the operator
+view and edit preimage) still refuses stored rows over 256 KiB.
+
+Known limit: a note that is a single top-level block of ~1 MiB (for
+example one blockquote around thousands of paragraphs) is projected as
+one span under the worker's 8 s per-job budget. If that one span takes
+longer, the read answers `unavailable` with no fallback, where a
+multi-block note of the same size succeeds within the 30 s read
+deadline (span budget: `CHUNKED_SPAN_TOKENS` in
+`src/core/size-limits.ts`).
 
 ## Operator CLI
 

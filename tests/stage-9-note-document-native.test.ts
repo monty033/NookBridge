@@ -109,9 +109,9 @@ describe("readable opaque text budget", () => {
     // on the per-block retry dropping that text. At the 1 MiB first-step
     // caps (2 MiB block bound) the same callout is far under every bound:
     // it decodes on the first fold, every preserved region keeps its
-    // text, and the document validates directly. (A text-caused bound
-    // failure is no longer reachable under the decode bound; the retry
-    // branch is pinned as unreachable in native-span-fold.)
+    // text, and the document validates directly. (Retry success at the
+    // raised caps with a tuned list fixture is pinned in
+    // native-chunked-decode.test.ts.)
     const paragraphs = `<p>${"word ".repeat(1400)}</p>`;
     const preserved = `<h4><span style="color:red">${"note ".repeat(800)}</span></h4>`;
     const inner = `<div data-type="callout" data-variant="info">${paragraphs.repeat(9)}${preserved.repeat(3)}</div>`;

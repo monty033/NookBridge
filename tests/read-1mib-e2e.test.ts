@@ -74,6 +74,10 @@ const FLAT_PARA = `<p>${"lorem ipsum dolor sit amet ".repeat(4)}</p>`;
 const BIG_DATA = `<div data-type="document">${FLAT_PARA.repeat(8_800)}</div>`;
 const BIG_ENVELOPE = { type: "tiptap" as const, data: BIG_DATA };
 const encoder = new TextEncoder();
+const delay = (ms: number) =>
+  new Promise<void>((resolveDelay) => {
+    globalThis.setTimeout(resolveDelay, ms);
+  });
 
 const handles: { shutdown(): Promise<void> }[] = [];
 const hosts: { shutdown(): Promise<void> }[] = [];
@@ -216,46 +220,52 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
     expect(snapshotCalls).toBe(1);
   });
 
-  it("times out small requests at the configured bound but gives a negotiated read 42 s", async () => {
-    const delay = (ms: number) =>
-      new Promise<void>((resolveDelay) => {
-        globalThis.setTimeout(resolveDelay, ms);
-      });
+  // Shared fake worker for the timeout tests: the accept exchange answers a
+  // one-piece chunked projection without any real worker latency, so the
+  // only delays are the snapshot delays that model slow daemon work.
+  const fakeChunkedPort = () =>
+    Object.freeze({
+      project: async () =>
+        ({
+          outcome: "strict",
+          markdown: "hello\n",
+          markdownBytes: 6,
+          preservedBlocks: 0,
+          preservedTaskLists: 0,
+          carriesBody: false,
+        }) as never,
+      projectChunked: async (): Promise<ChunkedProjectionOutcome> => ({
+        ok: true,
+        record: createNativeFoldRecord(),
+        pieces: [{ markdown: encoder.encode("hello\n") }],
+      }),
+    });
+
+  it("daemon-level: a non-negotiated read times out at the configured bound, a negotiated one does not", async () => {
+    // Client deadline (8 s) is well above every delay below, so only the
+    // daemon's per-request race decides. Configured bound is 300 ms: the
+    // small read (snapshot delayed 900 ms) must die on it, while the big
+    // note's accept retry (second snapshot delayed 900 ms) must survive
+    // on the negotiated 42 s bound. Keying the 42 s on method alone
+    // (mutation M9) lets the small read succeed and fails here.
     let bigSnapshotCalls = 0;
-    const chunkedOutcome: ChunkedProjectionOutcome = {
-      ok: true,
-      record: createNativeFoldRecord(),
-      pieces: [{ markdown: encoder.encode("hello\n") }],
-    };
     const { socketPath } = await fixture({
       requestTimeoutMs: 300,
       snapshot: async (id: string) => {
         if (id === "small") {
-          await delay(800);
-          return { metadata: metadata(id), content: { type: "tiptap" as const, data: "<p>x</p>" } };
+          await delay(900);
+          return {
+            metadata: metadata(id),
+            content: { type: "tiptap" as const, data: "<p>x</p>" },
+          };
         }
         bigSnapshotCalls += 1;
-        if (bigSnapshotCalls > 1) await delay(800);
+        if (bigSnapshotCalls > 1) await delay(900);
         return { metadata: metadata(id), content: BIG_ENVELOPE };
       },
-      projectionWorker: Object.freeze({
-        project: async () =>
-          ({
-            outcome: "strict",
-            markdown: "hello\n",
-            markdownBytes: 6,
-            preservedBlocks: 0,
-            preservedTaskLists: 0,
-            carriesBody: false,
-          }) as never,
-        projectChunked: async () => chunkedOutcome,
-      }),
+      projectionWorker: fakeChunkedPort(),
     });
-    // Proxy deadline 400 ms for the call as a whole: the small read dies on
-    // the daemon's 300 ms race (and in any case on the proxy deadline),
-    // while the negotiated retry — extended to 44 s at the accept
-    // exchange — survives an 800 ms accept-phase snapshot on both sides.
-    const client = new NookdSocketClient({ socketPath, ioTimeoutMs: 400 });
+    const client = new NookdSocketClient({ socketPath, ioTimeoutMs: 8_000 });
     const small = await client.getNote("small");
     expect(small).toEqual({ ok: false, code: "service_unavailable" });
 
@@ -264,4 +274,49 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
     if (!big.ok || big.envelope.result.kind !== "note") throw new Error("expected a note");
     expect(big.envelope.result.contentStatus).toBe("ok");
   }, 60_000);
+
+  it("proxy-level: the accept exchange extends the call deadline, the first exchange does not", async () => {
+    // Daemon bounds are the defaults (10 s / negotiated 42 s), so only the
+    // proxy clock decides: a 400 ms per-call deadline, with the accept
+    // phase's snapshot delayed 900 ms. Dropping the extension (mutation
+    // M2) aborts the accept exchange at 400 ms.
+    let bigSnapshotCalls = 0;
+    const { socketPath } = await fixture({
+      snapshot: async (id: string) => {
+        bigSnapshotCalls += 1;
+        if (bigSnapshotCalls > 1) await delay(900);
+        return { metadata: metadata(id), content: BIG_ENVELOPE };
+      },
+      projectionWorker: fakeChunkedPort(),
+    });
+    const client = new NookdSocketClient({ socketPath, ioTimeoutMs: 400 });
+    const big = await client.getNote("big");
+    expect(big.ok).toBe(true);
+    if (!big.ok || big.envelope.result.kind !== "note") throw new Error("expected a note");
+    expect(big.envelope.result.contentStatus).toBe("ok");
+  }, 60_000);
+});
+
+describe("negotiated timeout derivation", () => {
+  it("is max(configured, 42 s) capped by the schema maximum", async () => {
+    const { negotiatedRequestTimeoutMs } = await import("../src/service/nookd-server.js");
+    expect(negotiatedRequestTimeoutMs(10_000)).toBe(42_000);
+    expect(negotiatedRequestTimeoutMs(42_000)).toBe(42_000);
+    expect(negotiatedRequestTimeoutMs(50_000)).toBe(50_000);
+    expect(negotiatedRequestTimeoutMs(90_000)).toBe(60_000);
+  });
+
+  it("extendTo never shortens a longer custom deadline", async () => {
+    const { RequestDeadline } = await import("../src/mcp/socket-client.js");
+    const deadline = new RequestDeadline(120);
+    deadline.extendTo(30);
+    await delay(60);
+    expect(deadline.signal.aborted).toBe(false);
+    deadline.extendTo(200);
+    await delay(90);
+    expect(deadline.signal.aborted).toBe(false);
+    await delay(80);
+    expect(deadline.signal.aborted).toBe(true);
+    deadline.clear();
+  });
 });

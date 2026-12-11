@@ -751,6 +751,36 @@ describe("EA-2 — the chunked comparison is counted", () => {
     expect(seen).toEqual([77, 88]);
   });
 
+  it("skips the inline comparison over 256 KiB and counts the note notCompared", async () => {
+    // The comparison decodes whole + chunked in-process; at the 1 MiB read
+    // bound that is seconds on the main thread. Above 262,144 bytes it is
+    // skipped (spy stays at zero) while classification still comes from
+    // the routed projection.
+    let compareCalls = 0;
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [{ id: "n-big" }],
+      readNoteSnapshot: async (id) => snapshot(id, `<p>${"x".repeat(1_000_000)}</p>`),
+      projectStored: async () =>
+        ({
+          outcome: "strict",
+          markdown: "x",
+          markdownBytes: 1,
+          preservedBlocks: 0,
+          preservedTaskLists: 0,
+          carriesBody: false,
+        }) as never,
+      compareChunked: () => {
+        compareCalls += 1;
+        return { scanned: true, equal: true, retried: false };
+      },
+    });
+    const result = await census.corpus();
+    expect(result.projection.strict).toBe(1);
+    expect(result.chunked.compared).toBe(0);
+    expect(result.chunked.notCompared).toBe(1);
+    expect(compareCalls).toBe(0);
+  });
+
   it("defaults the budget and refuses a budget that is not a positive whole number", async () => {
     const census = createNotesEditCensus({
       listVisibleNotes: async () => [{ id: "n-default" }],

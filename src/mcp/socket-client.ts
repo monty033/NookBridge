@@ -570,15 +570,17 @@ export class NookdSocketClient {
  * One call's deadline: a single timer whose expiry aborts the signal every
  * phase running under it listens to, and rejects `expired` for the races.
  */
-class RequestDeadline {
+export class RequestDeadline {
   readonly #controller = new AbortController();
   #timer: ReturnType<typeof globalThis.setTimeout>;
   readonly #startedAt: number;
+  #deadlineAt: number;
   readonly expired: Promise<never>;
   readonly #expire: (error: Error) => void;
 
   constructor(timeoutMs: number) {
     this.#startedAt = nodePerformance.now();
+    this.#deadlineAt = this.#startedAt + timeoutMs;
     let reject: ((error: Error) => void) | undefined;
     this.expired = new Promise<never>((_resolve, rejectExpired) => {
       reject = rejectExpired;
@@ -593,14 +595,17 @@ class RequestDeadline {
 
   /**
    * Extend the deadline to `totalMs` measured from this call's start.
-   * Never shortens it: a caller-supplied longer deadline stands. Once
-   * expired, extension cannot revive the call — the abort has already
-   * fired and the races are settled.
+   * Never shortens it: the new deadline is the later of the current one
+   * and start + `totalMs`, so a caller-supplied longer deadline stands.
+   * Once expired, extension cannot revive the call — the abort has
+   * already fired and the races are settled.
    */
   extendTo(totalMs: number): void {
     if (this.#controller.signal.aborted) return;
-    const remaining = totalMs - (nodePerformance.now() - this.#startedAt);
+    const extendedAt = Math.max(this.#deadlineAt, this.#startedAt + totalMs);
+    const remaining = extendedAt - nodePerformance.now();
     if (remaining <= 0) return;
+    this.#deadlineAt = extendedAt;
     globalThis.clearTimeout(this.#timer);
     this.#timer = globalThis.setTimeout(() => this.#expire(new Error("timeout")), remaining);
   }

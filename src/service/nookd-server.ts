@@ -116,6 +116,19 @@ export function requestDeadline(requestTimeoutMs: number): number {
   return nodePerformance.now() + budget;
 }
 
+/**
+ * The request timeout a negotiated `notes.get` runs under: at least the
+ * negotiated-read staging bound, at least the configured timeout (an
+ * operator-configured larger bound is never silently overridden down),
+ * and never above the schema maximum.
+ */
+export function negotiatedRequestTimeoutMs(configuredRequestTimeoutMs: number): number {
+  return Math.min(
+    Math.max(configuredRequestTimeoutMs, NEGOTIATED_READ_REQUEST_TIMEOUT_MS),
+    SERVICE_ABUSE_BOUNDS_LIMITS.maxRequestTimeoutMs,
+  );
+}
+
 /** Operator literals the daemon socket neither serves nor answers. */
 
 function isOperatorOnlyMethod(method: string): boolean {
@@ -1070,10 +1083,7 @@ export async function startNookdServer(
           // the size signal, and it is already parsed above.
           const effectiveRequestTimeoutMs =
             acceptBodyBytes !== undefined && request.method === "notes.get"
-              ? Math.min(
-                  NEGOTIATED_READ_REQUEST_TIMEOUT_MS,
-                  SERVICE_ABUSE_BOUNDS_LIMITS.maxRequestTimeoutMs,
-                )
+              ? negotiatedRequestTimeoutMs(normalized.abuseBounds.requestTimeoutMs)
               : normalized.abuseBounds.requestTimeoutMs;
           let timeoutHandle: ReturnType<typeof scheduleTimeout> | undefined;
           const timeout = new Promise<"timeout">((resolve) => {

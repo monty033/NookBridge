@@ -300,7 +300,10 @@ export function createOperatorWriteRuntime(
     // gate in operator-discovery-runtime.ts): refuse before the inline
     // decode, fast. Follow-up: nookctl / the operator transport cannot
     // fetch notes over 256 KiB.
-    if (byteLength(observed.content.data) > NON_NEGOTIATED_ROW_BYTES) {
+    if (
+      typeof observed.content.data !== "string" ||
+      byteLength(observed.content.data) > NON_NEGOTIATED_ROW_BYTES
+    ) {
       return fail("service_unavailable");
     }
     try {

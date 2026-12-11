@@ -346,8 +346,8 @@ describe("chunked decode", () => {
 
     // The former retry fixture: at the 1 MiB first-step caps its callout is
     // under every bound, so it decodes on the first fold with its text kept
-    // (the per-block retry is unreachable at these constants — see the
-    // per-block retry describe below) and every path agrees identically.
+    // (the retry itself remains reachable with a tuned list fixture — see
+    // the per-block retry describe below) and every path agrees identically.
     const callout = oversizedCallout();
     expect(Buffer.byteLength(callout, "utf8")).toBeLessThan(MAX_NOTE_DOCUMENT_BLOCK_BYTES);
     const retried = envelope(
@@ -440,11 +440,11 @@ describe("per-block mintText retry", () => {
 
   it("keeps text in the former offending container, at every budget", () => {
     // At the 1 MiB first-step caps no container in this fixture reaches a
-    // bound its minted text could cause (the smallest fixture that trips a
-    // count cap is already over the decode JSON bound), so the per-block
+    // bound its minted text could cause, so for this fixture the per-block
     // retry never fires: every preserved region keeps its first-fold text
-    // and no opaque ordinal moves. Parity across budgets is the property
-    // under test now.
+    // and no opaque ordinal moves. (Retry success at these constants is
+    // pinned by the tuned list fixture below.) Parity across budgets is
+    // the property under test here.
     const source = retrySource();
     const env = envelope(source);
     const reference = whole(env);
@@ -523,6 +523,56 @@ describe("per-block mintText retry", () => {
       expect(rewriteEdit(run), `@${spanTokens}`).toBe(referenceEdit);
     }
   });
+
+  it("drops text only from a container that trips its bound, at every budget", () => {
+    // Review round 1 proved the retry reachable at the raised caps with a
+    // tuned fixture: a callout holding a 77,500-item list (serialized form
+    // just at its block cap once its three preserved headings carry text,
+    // ~787–795 KB stored). The first fold trips the callout's own bound,
+    // the per-block retry re-folds it alone with text dropped, and every
+    // budget agrees with the whole decode — tokens unshifted, echo exact.
+    const listCallout =
+      `<div data-type="callout" data-variant="info">` +
+      `<ul>${"<li>x</li>".repeat(77_500)}</ul>${tallPreserved().repeat(3)}</div>`;
+    const source = `<p>before</p>${tallPreserved()}<p>between</p>${listCallout}<p>after</p>${tallPreserved()}`;
+    const env = envelope(source);
+    const reference = whole(env);
+    expect(() => validateNoteDocument(reference.document)).not.toThrow();
+    const callout = reference.document.blocks.find((block) => block.type === "callout");
+    expect(callout, "callout present").toBeDefined();
+    const inside = blockTexts(callout!);
+    expect(inside.length, "preserved regions inside the callout").toBeGreaterThan(0);
+    expect(
+      inside.every((text) => text === undefined),
+      "the offending container loses its text",
+    ).toBe(true);
+    const outside = reference.document.blocks
+      .filter((block) => block !== callout)
+      .flatMap(blockTexts);
+    expect(
+      outside.some((text) => text !== undefined),
+      "blocks outside the retried one keep their text",
+    ).toBe(true);
+    expect(compareChunkedProjection(env, binding, { spanTokens: 128 })).toEqual({
+      scanned: true,
+      equal: true,
+      retried: true,
+    });
+    const neverRetried = whole(envelope(noRetryFixture()));
+    expect(tokensOf(reference.document), "ordinals unchanged").toEqual(
+      tokensOf(neverRetried.document),
+    );
+    // No echo/edit assertions here: serializing this document back runs the
+    // emitter's snapshot walk, whose value-count cap (100,000) this
+    // 77,500-item list exceeds on a bound unrelated to the retry. Print
+    // and token parity across budgets is the property under test.
+    for (const spanTokens of [128, Number.POSITIVE_INFINITY]) {
+      const label = `@${spanTokens}`;
+      const run = chunked(env, { spanTokens });
+      expect(print(run.document), label).toBe(print(reference.document));
+      expect(tokensOf(run.document), label).toEqual(tokensOf(reference.document));
+    }
+  }, 60_000);
 
   it("leaves a non-bounds refusal unchanged", () => {
     // A hostile byte is refused before any fold, so no retry can be involved:

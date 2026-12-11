@@ -120,7 +120,8 @@ describe("decoder fold", () => {
 
   it("folds identically on the former mintText-retry fixture", () => {
     // At the 1 MiB first-step caps this callout is under its block byte cap,
-    // so no retry fires: the fold must still agree with the whole decode
+    // so for this fixture no retry fires (a tuned fixture pins retry
+    // success in native-chunked-decode): the fold must still agree with the whole decode
     // span by span, tokens and rewrite edit included. Blocks on both sides
     // make the spans real, and the edit and the pinned tokens make any
     // ordinal mishandling observable.

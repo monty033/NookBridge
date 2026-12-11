@@ -97,7 +97,7 @@ import {
   NOTE_DOCUMENT_SERIALIZATION_STAGES,
   type NoteDocumentSerializationStage,
 } from "../core/note-document.js";
-import { CHUNKED_SPAN_TOKENS } from "../core/size-limits.js";
+import { CHUNKED_SPAN_TOKENS, NON_NEGOTIATED_ROW_BYTES } from "../core/size-limits.js";
 import type { RpcNotesEditCensusResult } from "./rpc-protocol.js";
 import {
   classifyPreparedNoteProjection,
@@ -350,16 +350,39 @@ async function classify(
   // Prepared once: the census needs the same envelope and binding the read path
   // would use, and a second read of `locked`/`revision` could disagree.
   const prepared = prepareNoteProjection(input);
+  // The chunked comparison decodes the row twice in-process (whole +
+  // chunked) plus fingerprints — seconds of main-thread work at the
+  // 1 MiB read bound. Above the pre-step bound it is skipped and the
+  // note counts as notCompared, exactly as a note the slot could not be
+  // taken for does below. Classification still comes from the routed
+  // worker projection on the production wiring.
+  const overComparisonGate = (envelope: unknown): boolean => {
+    const envelopeRecord = ownRecord(envelope);
+    const storedDataValue =
+      envelopeRecord === undefined ? undefined : ownField(envelopeRecord, "data");
+    return (
+      typeof storedDataValue === "string" &&
+      bufferByteLength(storedDataValue, "utf8") > NON_NEGOTIATED_ROW_BYTES
+    );
+  };
   // Policy (locked, snapshot refusal) answers before any decode.
   if (prepared.kind !== "project") {
     return { classification: classifyPreparedNoteProjection(input, prepared) };
   }
   if (projectStored === undefined) {
     // No route: the census classifies and compares on this thread, as before.
+    // (Not the production wiring — nookd always supplies the route — but
+    // the comparison gate applies here too.)
     const classification = classifyPreparedNoteProjection(input, prepared);
     return {
       classification,
-      comparison: compareChunked(prepared.input.envelope, prepared.input.binding, { spanTokens }),
+      ...(overComparisonGate(prepared.input.envelope)
+        ? {}
+        : {
+            comparison: compareChunked(prepared.input.envelope, prepared.input.binding, {
+              spanTokens,
+            }),
+          }),
     };
   }
   const projection = await projectStored(prepared.input);
@@ -376,7 +399,13 @@ async function classify(
   }
   return {
     classification: finishNoteProjection(input, projection),
-    comparison: compareChunked(prepared.input.envelope, prepared.input.binding, { spanTokens }),
+    ...(overComparisonGate(prepared.input.envelope)
+      ? {}
+      : {
+          comparison: compareChunked(prepared.input.envelope, prepared.input.binding, {
+            spanTokens,
+          }),
+        }),
   };
 }
 

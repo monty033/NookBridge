@@ -93,7 +93,12 @@ issue #337.
 Neither the single-frame response budget nor `PROJECTION_MARKDOWN_BYTES` is one
 of them — the budget is the frame every client has to accept and
 `PROJECTION_MARKDOWN_BYTES` is defined as it, so a caller that does not
-negotiate a body stays bound by the frame whatever #337 does.
+negotiate a body stays bound by the frame whatever #337 does. One surface
+keeps the earlier bound deliberately: the operator view and edit preimage
+refuse stored rows over 262,144 bytes before decoding (the operator
+transport cannot fetch larger notes today), and the write path refuses a
+content update against such a row before any decode, as it did before the
+1 MiB step.
 
 The conditions do not change with the bound. A Vault-locked note still never has
 its content read, content over the applicable bound is still withheld rather
