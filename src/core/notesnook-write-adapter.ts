@@ -736,28 +736,35 @@ export class NotesnookWriteAdapter {
       // admission, the largest row this path may ever have produced —
       // which today equals the pre-step 262,144 read bound the operator
       // gates use, and rises with admission if that ever moves.
-      // Whitespace-only rows keep their base path (no decode runs for
-      // them on the legacy branch). Above the gate the refusal is the
-      // one base produced for the same input: `too_large` on the
-      // versioned branch (its decode failed the document byte bound),
-      // `unsupported_content` everywhere else — never a commit, and
-      // never a decode. A caller-supplied native envelope
-      // (`plan.storedContent`) skips the decode block below exactly as
-      // it did at base, where that decode's failure was caught and
-      // unused by the verbatim branch.
+      //
+      // Whitespace-only rows are exempt only on the legacy branch, where
+      // base skipped the stored decode entirely (its `trim() !== ""`
+      // guard) and committed the replacement. On the versioned,
+      // headerless and frontmatter branches base trusted-decoded the
+      // row and refused `too_large` at the document byte bound, so a
+      // whitespace row over the gate with a versioned claim takes the
+      // same refusal here, before any decode. Above the gate the
+      // refusal is therefore exactly base's per branch: `too_large`
+      // for a versioned claim on a string row, `unsupported_content`
+      // everywhere else (a non-string row has no byte bound to exceed).
+      // A caller-supplied native envelope (`plan.storedContent`) skips
+      // the decode block below exactly as it did at base, where that
+      // decode's failure was caught and unused by the verbatim branch.
+      const gateContent = typeof patch.content === "string" ? patch.content : "";
+      const claimsVersioned =
+        gateContent.startsWith(NOTE_DOCUMENT_MARKDOWN_HEADER) ||
+        /^---[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*nookbridge-format\b/i.test(gateContent);
+      const headerlessVersioned =
+        !claimsVersioned &&
+        (headerlessVersionedCandidates(gateContent).length > 0 ||
+          HEADERLESS_DIRECTIVE.test(gateContent));
+      const versionedClaim = claimsVersioned || headerlessVersioned;
       const overStoredGate =
         typeof stored.data !== "string" ||
-        (Buffer.byteLength(stored.data, "utf8") > ADMISSION_ROW_BYTES && stored.data.trim() !== "");
+        (Buffer.byteLength(stored.data, "utf8") > ADMISSION_ROW_BYTES &&
+          (stored.data.trim() !== "" || versionedClaim));
       if (overStoredGate && plan.storedContent === undefined) {
-        const newContent = typeof patch.content === "string" ? patch.content : "";
-        const claimsVersioned =
-          newContent.startsWith(NOTE_DOCUMENT_MARKDOWN_HEADER) ||
-          /^---[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*nookbridge-format\b/i.test(newContent);
-        const headerlessVersioned =
-          !claimsVersioned &&
-          (headerlessVersionedCandidates(newContent).length > 0 ||
-            HEADERLESS_DIRECTIVE.test(newContent));
-        if (claimsVersioned || headerlessVersioned) {
+        if (typeof stored.data === "string" && versionedClaim) {
           throw adapterError(
             "too_large",
             "Notesnook write adapter: native document exceeds the document byte bound",

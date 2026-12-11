@@ -781,6 +781,34 @@ describe("EA-2 — the chunked comparison is counted", () => {
     expect(compareCalls).toBe(0);
   });
 
+  it("measures the comparison gate in bytes, not code units", async () => {
+    // 200,007 chars but ~400 KB of UTF-8: a chars-based gate (mutation X3)
+    // would run the inline comparison on this row.
+    let compareCalls = 0;
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [{ id: "n-multibyte" }],
+      readNoteSnapshot: async (id) => snapshot(id, `<p>${"é".repeat(200_000)}</p>`),
+      projectStored: async () =>
+        ({
+          outcome: "strict",
+          markdown: "x",
+          markdownBytes: 1,
+          preservedBlocks: 0,
+          preservedTaskLists: 0,
+          carriesBody: false,
+        }) as never,
+      compareChunked: () => {
+        compareCalls += 1;
+        return { scanned: true, equal: true, retried: false };
+      },
+    });
+    const result = await census.corpus();
+    expect(result.projection.strict).toBe(1);
+    expect(result.chunked.compared).toBe(0);
+    expect(result.chunked.notCompared).toBe(1);
+    expect(compareCalls).toBe(0);
+  });
+
   it("defaults the budget and refuses a budget that is not a positive whole number", async () => {
     const census = createNotesEditCensus({
       listVisibleNotes: async () => [{ id: "n-default" }],

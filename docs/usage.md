@@ -72,8 +72,9 @@ example one blockquote around thousands of paragraphs) is projected as
 one span under the worker's 8 s per-job budget. If that one span takes
 longer, the read answers `unavailable` with no fallback, where a
 multi-block note of the same size succeeds within the 30 s read
-deadline (span budget: `CHUNKED_SPAN_TOKENS` in
-`src/core/size-limits.ts`).
+deadline. The binding budget there is the worker's 8 s per-job
+timeout, not the span size: a one-block note is one span at any
+`CHUNKED_SPAN_TOKENS` value.
 
 ## Operator CLI
 

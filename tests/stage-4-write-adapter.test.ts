@@ -41,6 +41,35 @@ import {
 import { noteHtmlReadonlyMarkdown } from "../src/core/note-html-readonly-markdown.js";
 import { snapshotFrom } from "./helpers/note-snapshot.js";
 import { decodeNoteDocumentNative } from "../src/core/note-document-native.js";
+import type * as NativeModule from "../src/core/note-document-native.js";
+import type * as ReadonlyMarkdownModule from "../src/core/note-html-readonly-markdown.js";
+
+// Structural no-decode spies for the write-gate tests: wrap the two decode /
+// render entry points the adapter calls on the stored row and count calls.
+// The wrappers are transparent (every other test in this file calls through
+// them, and counts are reset per gate test), so a gate regression that
+// decodes before refusing fails on the counter, not on wall time.
+const decodeSpies = vi.hoisted(() => ({ decode: 0, render: 0 }));
+vi.mock("../src/core/note-document-native.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof NativeModule>();
+  return {
+    ...actual,
+    decodeNoteDocumentNative: (...args: Parameters<typeof actual.decodeNoteDocumentNative>) => {
+      decodeSpies.decode += 1;
+      return actual.decodeNoteDocumentNative(...args);
+    },
+  };
+});
+vi.mock("../src/core/note-html-readonly-markdown.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof ReadonlyMarkdownModule>();
+  return {
+    ...actual,
+    noteHtmlReadonlyMarkdown: (...args: Parameters<typeof actual.noteHtmlReadonlyMarkdown>) => {
+      decodeSpies.render += 1;
+      return actual.noteHtmlReadonlyMarkdown(...args);
+    },
+  };
+});
 import {
   NOTE_DOCUMENT_MARKDOWN_HEADER,
   serializeNoteDocumentMarkdown,
@@ -3406,6 +3435,8 @@ nookbridge-format: 1
       const big = `<div data-type="document">${inner}</div>`;
       expect(Buffer.byteLength(big, "utf8")).toBeGreaterThan(262_144);
       const { adapter, database } = setupUpdatable(undefined, big);
+      decodeSpies.decode = 0;
+      decodeSpies.render = 0;
       const started = Date.now();
       const code = await codeOfAsync(() =>
         adapter.updateNote({
@@ -3416,6 +3447,9 @@ nookbridge-format: 1
       );
       expect(code).toBe("unsupported_content");
       expect(database.calls.contentUpdate).toHaveLength(0);
+      // Structural: the gate refuses before any decode/render of the row.
+      expect(decodeSpies.decode).toBe(0);
+      expect(decodeSpies.render).toBe(0);
       expect(Date.now() - started).toBeLessThan(1_000);
     },
   );
@@ -3423,6 +3457,8 @@ nookbridge-format: 1
   it("refuses a versioned update against a ~1 MiB stored row fast, as at base", async () => {
     const big = `<div data-type="document">${"<p>x</p>".repeat(131_072)}</div>`;
     const { adapter, database } = setupUpdatable(undefined, big);
+    decodeSpies.decode = 0;
+    decodeSpies.render = 0;
     const started = Date.now();
     const code = await codeOfAsync(() =>
       adapter.updateNote({
@@ -3435,6 +3471,8 @@ nookbridge-format: 1
     // bound, which the adapter reports as `too_large`.
     expect(code).toBe("too_large");
     expect(database.calls.contentUpdate).toHaveLength(0);
+    expect(decodeSpies.decode).toBe(0);
+    expect(decodeSpies.render).toBe(0);
     expect(Date.now() - started).toBeLessThan(1_000);
   });
 
@@ -3445,6 +3483,9 @@ nookbridge-format: 1
     const big = `<div data-type="document">${"<p>x</p>".repeat(131_072)}</div>`;
     const { adapter, database, codec } = setupUpdatable(undefined, big);
     const native = '<div data-type="document"><p>native replacement</p></div>';
+    decodeSpies.decode = 0;
+    decodeSpies.render = 0;
+    const started = Date.now();
     const result = await adapter.updateNote({
       id: NOTE_ID,
       patch: { storedContent: { type: "tiptap", data: native } },
@@ -3454,6 +3495,11 @@ nookbridge-format: 1
     expect(codec.encodeCalls).toEqual([]);
     expect(database.calls.contentUpdate).toHaveLength(1);
     expect(database.calls.contentUpdate[0]?.partial.data).toBe(native);
+    // Structural: the verbatim path must not decode the stored row either
+    // (the step-A decode is skipped above the gate), and must stay fast.
+    expect(decodeSpies.decode).toBe(0);
+    expect(decodeSpies.render).toBe(0);
+    expect(Date.now() - started).toBeLessThan(1_000);
   });
 
   it("still applies a title-only update over a ~1 MiB stored row", async () => {
@@ -3467,6 +3513,101 @@ nookbridge-format: 1
     expect(result.appliedFields).toEqual(["title"]);
     expect(database.calls.contentUpdate).toHaveLength(0);
     expect((await database.contentFindByNoteId(NOTE_ID))!.data).toBe(big);
+  });
+
+  it("keeps base answers on a whitespace-only row over the gate, per branch", async () => {
+    // Base (6785bac, probed): legacy commits (its trim guard skipped the
+    // stored decode); versioned, headerless and frontmatter all refuse
+    // `too_large` at the trusted decode's document byte bound. The gate
+    // must reproduce exactly that, with no decode on the refusals.
+    const whitespace = " ".repeat(300_000);
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly patch: { readonly content: string };
+      readonly code?: string;
+    }> = [
+      { label: "legacy", patch: { content: "hello replacement" } },
+      {
+        label: "versioned",
+        patch: { content: `${NOTE_DOCUMENT_MARKDOWN_HEADER}\nhello replacement\n` },
+        code: "too_large",
+      },
+      {
+        label: "headerless",
+        patch: { content: ":::nookbridge list simple-checklist\n- [ ] task\n:::\n" },
+        code: "too_large",
+      },
+      {
+        label: "frontmatter",
+        patch: { content: "---\nnookbridge-format: 1\n---\nhello replacement\n" },
+        code: "too_large",
+      },
+    ];
+    for (const { label, patch, code } of cases) {
+      const { adapter, database } = setupUpdatable(undefined, whitespace);
+      decodeSpies.decode = 0;
+      decodeSpies.render = 0;
+      if (code === undefined) {
+        const result = await adapter.updateNote({
+          id: NOTE_ID,
+          expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
+          patch,
+        });
+        expect(result.appliedFields, label).toEqual(["content"]);
+        expect(database.calls.contentUpdate, label).toHaveLength(1);
+      } else {
+        const actual = await codeOfAsync(() =>
+          adapter.updateNote({
+            id: NOTE_ID,
+            expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
+            patch,
+          }),
+        );
+        expect(actual, label).toBe(code);
+        expect(database.calls.contentUpdate, label).toHaveLength(0);
+        expect(decodeSpies.decode, label).toBe(0);
+        expect(decodeSpies.render, label).toBe(0);
+      }
+    }
+  });
+
+  it("gates at exactly 262,145 stored bytes and not at 262,144", async () => {
+    // One byte over the admission bound: legacy refuses
+    // `unsupported_content`, versioned refuses `too_large`, no mutation,
+    // no decode (X1: a gate at +1 would let the legacy update commit).
+    const over = `<p>${"x".repeat(262_145 - 7)}</p>`;
+    expect(Buffer.byteLength(over, "utf8")).toBe(262_145);
+    for (const [patch, code] of [
+      [{ content: "hello replacement" }, "unsupported_content"],
+      [{ content: `${NOTE_DOCUMENT_MARKDOWN_HEADER}\nhello replacement\n` }, "too_large"],
+    ] as const) {
+      const { adapter, database } = setupUpdatable(undefined, over);
+      decodeSpies.decode = 0;
+      decodeSpies.render = 0;
+      const actual = await codeOfAsync(() =>
+        adapter.updateNote({
+          id: NOTE_ID,
+          expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
+          patch,
+        }),
+      );
+      expect(actual).toBe(code);
+      expect(database.calls.contentUpdate).toHaveLength(0);
+      expect(decodeSpies.decode).toBe(0);
+      expect(decodeSpies.render).toBe(0);
+    }
+    // Exactly at the bound: the gate does not refuse — the ordinary path
+    // runs and the small legacy replacement commits.
+    const at = `<p>${"x".repeat(262_144 - 7)}</p>`;
+    expect(Buffer.byteLength(at, "utf8")).toBe(262_144);
+    const { adapter, database } = setupUpdatable(undefined, at);
+    const result = await adapter.updateNote({
+      id: NOTE_ID,
+      expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
+      patch: { content: "hello replacement" },
+    });
+    expect(result.appliedFields).toEqual(["content"]);
+    expect(database.calls.contentUpdate).toHaveLength(1);
   });
 
   it("advances the revision timestamp after a content-only update", async () => {
