@@ -739,32 +739,41 @@ export class NotesnookWriteAdapter {
       //
       // Whitespace-only rows are exempt only on the legacy branch, where
       // base skipped the stored decode entirely (its `trim() !== ""`
-      // guard) and committed the replacement. On the versioned,
-      // headerless and frontmatter branches base trusted-decoded the
-      // row and refused `too_large` at the document byte bound, so a
-      // whitespace row over the gate with a versioned claim takes the
-      // same refusal here, before any decode. Above the gate the
-      // refusal is therefore exactly base's per branch: `too_large`
-      // for a versioned claim on a string row, `unsupported_content`
-      // everywhere else (a non-string row has no byte bound to exceed).
-      // A caller-supplied native envelope (`plan.storedContent`) skips
-      // the decode block below exactly as it did at base, where that
-      // decode's failure was caught and unused by the verbatim branch.
+      // guard) and committed the replacement. On the versioned and
+      // headerless branches base trusted-decoded the row and refused
+      // `too_large` at the document byte bound, so a whitespace row
+      // over the gate with such a claim takes the same refusal here,
+      // before any decode. One subclass differs: a claim that matches
+      // only the frontmatter regex (not byte-identical to the exact
+      // header) never reached that decode at base — the versioned
+      // branch throws its pre-decode "unsupported format" first, which
+      // is `unsupported_content`. Above the gate the refusal therefore
+      // mirrors base branch-for-branch, derived from the same
+      // predicates the branches below use so the two cannot drift:
+      // `too_large` only for an exact-header or headerless claim on a
+      // string row, `unsupported_content` for regex-only frontmatter
+      // claims and everywhere else (a non-string row has no byte bound
+      // to exceed). A caller-supplied native envelope
+      // (`plan.storedContent`) skips the decode block below exactly as
+      // it did at base, where that decode's failure was caught and
+      // unused by the verbatim branch.
       const gateContent = typeof patch.content === "string" ? patch.content : "";
+      const exactHeaderClaim = gateContent.startsWith(NOTE_DOCUMENT_MARKDOWN_HEADER);
       const claimsVersioned =
-        gateContent.startsWith(NOTE_DOCUMENT_MARKDOWN_HEADER) ||
+        exactHeaderClaim ||
         /^---[ \t]*\r?\n(?:[ \t]*\r?\n)*[ \t]*nookbridge-format\b/i.test(gateContent);
       const headerlessVersioned =
         !claimsVersioned &&
         (headerlessVersionedCandidates(gateContent).length > 0 ||
           HEADERLESS_DIRECTIVE.test(gateContent));
       const versionedClaim = claimsVersioned || headerlessVersioned;
+      const tooLargeClaim = exactHeaderClaim || headerlessVersioned;
       const overStoredGate =
         typeof stored.data !== "string" ||
         (Buffer.byteLength(stored.data, "utf8") > ADMISSION_ROW_BYTES &&
           (stored.data.trim() !== "" || versionedClaim));
       if (overStoredGate && plan.storedContent === undefined) {
-        if (typeof stored.data === "string" && versionedClaim) {
+        if (typeof stored.data === "string" && tooLargeClaim) {
           throw adapterError(
             "too_large",
             "Notesnook write adapter: native document exceeds the document byte bound",

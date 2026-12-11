@@ -3571,6 +3571,98 @@ nookbridge-format: 1
     }
   });
 
+  it("maps edge versioned claims on an over-gate row exactly as base, per branch", async () => {
+    // Review round 3: detection and outcome differ for regex-only
+    // frontmatter claims (frontmatter regex matches, bytes are not the
+    // exact header). Base throws its pre-decode "unsupported format" for
+    // those — `unsupported_content` — while exact-header and headerless
+    // claims reach the trusted decode and refuse `too_large` at the
+    // document byte bound. All cases run on a 300,000-byte whitespace
+    // row (over the gate); refusals must not mutate or decode.
+    const whitespace = " ".repeat(300_000);
+    const cases: ReadonlyArray<{
+      readonly label: string;
+      readonly content: string;
+      readonly code: "unsupported_content" | "too_large" | "ok";
+    }> = [
+      // Regex-only frontmatter claims -> unsupported_content at base.
+      {
+        label: "frontmatter-v2",
+        content: "---\nnookbridge-format: 2\n---\nhello\n",
+        code: "unsupported_content",
+      },
+      {
+        label: "frontmatter-trailing-space",
+        content: "--- \nnookbridge-format: 1\n---\nhello\n",
+        code: "unsupported_content",
+      },
+      {
+        label: "frontmatter-blank-lines",
+        content: "---\n\n\nnookbridge-format: 1\n---\nhello\n",
+        code: "unsupported_content",
+      },
+      {
+        label: "frontmatter-uppercase",
+        content: "---\nNOOKBRIDGE-FORMAT: 1\n---\nhello\n",
+        code: "unsupported_content",
+      },
+      {
+        label: "crlf-header",
+        content: NOTE_DOCUMENT_MARKDOWN_HEADER.replace(/\n/g, "\r\n") + "hello\r\n",
+        code: "unsupported_content",
+      },
+      {
+        label: "crlf-frontmatter",
+        content: "---\r\nnookbridge-format: 1\r\n---\r\nhello\r\n",
+        code: "unsupported_content",
+      },
+      // Exact header and headerless candidates -> too_large at base.
+      {
+        label: "exact-header",
+        content: `${NOTE_DOCUMENT_MARKDOWN_HEADER}\nhello\n`,
+        code: "too_large",
+      },
+      {
+        label: "headerless-candidate",
+        content: ":::nookbridge list simple-checklist\n- [ ] task\n:::\n",
+        code: "too_large",
+      },
+      // Leading whitespace before a header is no claim at all: on a
+      // whitespace row both commits and base take the legacy path.
+      {
+        label: "leading-whitespace-header",
+        content: `  ${NOTE_DOCUMENT_MARKDOWN_HEADER}\nhello\n`,
+        code: "ok",
+      },
+    ];
+    for (const { label, content, code } of cases) {
+      const { adapter, database } = setupUpdatable(undefined, whitespace);
+      decodeSpies.decode = 0;
+      decodeSpies.render = 0;
+      if (code === "ok") {
+        const result = await adapter.updateNote({
+          id: NOTE_ID,
+          expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
+          patch: { content },
+        });
+        expect(result.appliedFields, label).toEqual(["content"]);
+        expect(database.calls.contentUpdate, label).toHaveLength(1);
+      } else {
+        const actual = await codeOfAsync(() =>
+          adapter.updateNote({
+            id: NOTE_ID,
+            expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
+            patch: { content },
+          }),
+        );
+        expect(actual, label).toBe(code);
+        expect(database.calls.contentUpdate, label).toHaveLength(0);
+        expect(decodeSpies.decode, label).toBe(0);
+        expect(decodeSpies.render, label).toBe(0);
+      }
+    }
+  });
+
   it("gates at exactly 262,145 stored bytes and not at 262,144", async () => {
     // One byte over the admission bound: legacy refuses
     // `unsupported_content`, versioned refuses `too_large`, no mutation,
