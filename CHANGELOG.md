@@ -112,6 +112,32 @@ release entries describe the supported boundary at the time of the release.
   left before the request deadline, and the read ceiling does not move in this
   slice: the routing bound stays below today's read bound, so the chunked path is
   exercised within the staging caps.
+- The first #337 read-bound step: a negotiated read (one that offered to
+  take its Markdown as a declared body) may now return a stored row up to
+  1 MiB (1,048,576 bytes), projected span by span in the worker under the
+  30 s chunked deadline. The daemon gives such a read a 42 s request
+  timeout and the MCP proxy waits 44 s in total for it (extended when the
+  accept exchange is made); every other request keeps 10 s / 12 s, and
+  the Hermes client timeout is unchanged. A read that did not negotiate
+  answers `oversize` without projecting when its row is over 256 KiB —
+  the signal the proxy retries on — and a row over 1 MiB keeps today's
+  `unavailable`. After a worker miss, only rows at or under the 32,768
+  routing bound fall back to decoding inline; larger reads answer
+  `unavailable` instead. The decoder, parser and read-only fallback
+  caps are raised to fit the 1 MiB step (including nesting depth
+  16 → 64, so deeper notes now read strict rather than through the
+  fallback); they remain staging values issue #337 replaces with
+  Notesnook's own limits. Writes and admission bounds are unchanged,
+  and the write path refuses a content update against a stored row
+  over 256 KiB before any decode, exactly as before the bound moved
+  (`unsupported_content`, or `too_large` for a versioned body), so a
+  note readable at 1 MiB cannot be edited back today. The edit
+  census likewise skips its inline chunked comparison over 256 KiB.
+  The operator view and edit preimage keep the 256 KiB bound. Known
+  limit: a note that is one single top-level block of ~1 MiB (for
+  example one blockquote around thousands of paragraphs) folds as one
+  span under the worker's 8 s per-job budget and can answer
+  `unavailable` where a multi-block note of the same size succeeds.
 
 ### Fixed
 

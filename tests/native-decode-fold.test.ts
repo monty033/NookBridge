@@ -118,23 +118,18 @@ describe("decoder fold", () => {
     }
   });
 
-  it("refolds identically when the mintText retry fires", () => {
-    // A callout whose own byte cap is reached by its children's text: the decode
-    // succeeds only on a second attempt, and that attempt re-folds the offending
-    // block alone with its text left out. Blocks on both sides make the spans
-    // real, and the edit and the pinned tokens make the retry's ordinal handling
-    // observable — comparing the fold with the whole decode alone would let a
-    // retry that re-minted from a reset counter agree with itself.
+  it("folds identically on the former mintText-retry fixture", () => {
+    // At the 1 MiB first-step caps this callout is under its block byte cap,
+    // so for this fixture no retry fires (a tuned fixture pins retry
+    // success in native-chunked-decode): the fold must still agree with the whole decode
+    // span by span, tokens and rewrite edit included. Blocks on both sides
+    // make the spans real, and the edit and the pinned tokens make any
+    // ordinal mishandling observable.
     const callout = oversizedCallout();
-    expect(Buffer.byteLength(callout, "utf8")).toBeGreaterThan(MAX_NOTE_DOCUMENT_BLOCK_BYTES);
+    expect(Buffer.byteLength(callout, "utf8")).toBeLessThan(MAX_NOTE_DOCUMENT_BLOCK_BYTES);
     const source = `<p>before</p>${tallPreserved()}<p>between</p>${callout}<p>after</p>${tallPreserved()}`;
     const reference = whole(source);
     expect(() => validateNoteDocument(reference.document)).not.toThrow();
-    // The fixture is only worth anything if the retry actually fires: the
-    // preserved regions inside the callout must be reference-only, while the
-    // same layout without the oversized callout keeps its text. The regions
-    // outside the callout are not re-decoded, so they keep the text they minted
-    // on the first fold.
     const calloutBlock = reference.document.blocks.find((block) => block.type === "callout");
     expect(calloutBlock, "callout present").toBeDefined();
     const insideCallout = opaqueTexts({
@@ -143,27 +138,24 @@ describe("decoder fold", () => {
     } as NoteDocumentV1);
     expect(insideCallout.length, "preserved regions inside the callout").toBeGreaterThan(0);
     expect(
-      insideCallout.every((text) => text === undefined),
-      "the offending block loses its text",
+      insideCallout.some((text) => text !== undefined),
+      "the former offending block keeps its text",
     ).toBe(true);
     const outsideCallout = reference.document.blocks
       .filter((block) => block !== calloutBlock)
       .flatMap((block) => opaqueTexts({ version: 1, blocks: [block] } as NoteDocumentV1));
-    expect(outsideCallout.length, "preserved regions outside the retried block").toBeGreaterThan(0);
+    expect(outsideCallout.length, "preserved regions outside the callout").toBeGreaterThan(0);
     expect(
       outsideCallout.every((text) => text !== undefined),
-      "every block outside the retried one keeps its text",
+      "every block outside the callout keeps its text",
     ).toBe(true);
     expect(opaqueTexts(whole(noRetryFixture()).document).some((text) => text !== undefined)).toBe(
       true,
     );
-    // The re-decoded block starts at the ordinal it started at before, so the
-    // same layout without the oversized callout produces the same tokens. If the
-    // retry re-minted from a reset counter, these would be shifted.
+    // The same layout without the oversized callout produces the same
+    // tokens: ordinals are assigned in document order on the first fold.
     const referenceTokens = tokensOf(whole(noRetryFixture()).document);
-    expect(tokensOf(reference.document), "retry must not shift the tokens").toEqual(
-      referenceTokens,
-    );
+    expect(tokensOf(reference.document), "tokens unchanged").toEqual(referenceTokens);
     const referenceEdit = rewriteEdit(reference);
     for (const span of [1, 2, 4]) {
       const run = folded(source, span);

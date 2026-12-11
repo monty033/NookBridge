@@ -72,6 +72,7 @@ import {
   WORKER_ROUTING_CHARS,
   CHUNKED_READ_DEADLINE_MS,
   CHUNKED_SPAN_TOKENS,
+  NON_NEGOTIATED_ROW_BYTES,
 } from "../core/size-limits.js";
 import { NOTE_DOCUMENT_MARKDOWN_HEADER } from "../core/note-document-markdown.js";
 import type { ChunkedProjectionOutcome } from "./projection-worker.js";
@@ -201,7 +202,10 @@ export interface RpcHandlerRuntimeLike {
    * what every embedding test runtime does.
    */
   readonly projectionWorker?: Readonly<{
-    project(input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined>;
+    project(
+      input: ProjectStoredContentInput,
+      options?: { readonly jobTimeoutMs?: number },
+    ): Promise<StoredContentProjection | undefined>;
     /**
      * The chunked read path, when the host provides it. Absent means negotiated
      * large reads keep taking the whole-job `project` path, as they did before
@@ -1055,6 +1059,23 @@ function storedDocumentChars(envelope: unknown): number {
   try {
     const data = readOwnDataField(envelope as Record<string, unknown>, "data");
     return typeof data === "string" ? data.length : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * UTF-8 byte length of the envelope's `data` field, or 0 when it has none.
+ * The snapshot readers measure the row this way
+ * (`notesnook-readonly-projection.ts`), so the non-negotiated early exit
+ * must too: a multibyte row can be over the byte bound with its code-unit
+ * count under it.
+ */
+function storedDocumentBytes(envelope: unknown): number {
+  if (typeof envelope !== "object" || envelope === null) return 0;
+  try {
+    const data = readOwnDataField(envelope as Record<string, unknown>, "data");
+    return typeof data === "string" ? bufferByteLength(data, "utf8") : 0;
   } catch {
     return 0;
   }
@@ -2471,6 +2492,18 @@ async function readBoundedNoteContent(
   }
   const largeDocument = storedDocumentChars(envelope) > readWorkerRoutingChars(runtime);
   const negotiated = bodyMarkdownBytes !== undefined;
+  if (!negotiated && storedDocumentBytes(envelope) > NON_NEGOTIATED_ROW_BYTES) {
+    // A read that did not offer to accept a body cannot receive a row this
+    // large in one frame, and projecting it here — in the worker, or inline
+    // on a miss — would work only to refuse it by the single-frame bound
+    // (or return clamped small markdown for a row the snapshot readers
+    // refuse outright). Answer `oversize` from the row size alone: it is
+    // the signal the MCP proxy retries on with `accept`, and the snapshot
+    // bound above this row (1 MiB) keeps that retry bounded. Rows over
+    // the snapshot bound never reach here — they were refused as
+    // `unavailable` before projection, as they were before this slice.
+    return { contentStatus: "oversize" };
+  }
   // Read the chunked entry point guarded, like every other port read above: a
   // replacement port whose getter throws is treated as having no chunked path,
   // and the read takes the whole-job path below.
@@ -2490,9 +2523,9 @@ async function readBoundedNoteContent(
     // A negotiated large read is projected span by span in the worker, under a
     // whole-read deadline. The deadline is the staging bound clamped to the time
     // left before this request's deadline, so it can never outlive the request
-    // the daemon already budgeted for (10 s today; see CHUNKED_READ_DEADLINE_MS).
-    // The routing bound (32,768) sits below the read bound (262,144), so this
-    // path is exercised within today's staging caps.
+    // the daemon already budgeted for (42 s for a negotiated read; see
+    // CHUNKED_READ_DEADLINE_MS and NEGOTIATED_READ_REQUEST_TIMEOUT_MS).
+    // The routing bound (32,768) sits below the read bound (1 MiB).
     const deadlineMs = Math.min(
       CHUNKED_READ_DEADLINE_MS,
       readRequestDeadline(runtime, requestDeadline) - clockNow(),
@@ -2520,14 +2553,21 @@ async function readBoundedNoteContent(
         // made here, after the last span, and the answer is today's whole-job
         // projection — including its read-only fallback — unchanged. Timing:
         // the chunked deadline above covers only the chunked phase; this
-        // fallback is a second full projection under the whole job's own
-        // per-job timeout and the server's request race, so a refused read's
-        // worst-case wall is the chunked phase plus the whole job.
+        // fallback is a second full projection. It runs under a per-call job
+        // timeout equal to the time left before this request's deadline
+        // (the server's request race still bounds the answer, and drops it
+        // rather than cancelling the job), so a refused read's worst-case
+        // wall is the chunked phase plus the whole job, inside the one
+        // negotiated request budget. Scan and span jobs keep the host's
+        // global per-job timeout.
         let projection;
-        try {
-          projection = await worker.project(prepared.input);
-        } catch {
-          projection = undefined;
+        const fallbackMs = readRequestDeadline(runtime, requestDeadline) - clockNow();
+        if (fallbackMs > 0) {
+          try {
+            projection = await worker.project(prepared.input, { jobTimeoutMs: fallbackMs });
+          } catch {
+            projection = undefined;
+          }
         }
         if (projection !== undefined) {
           classification = finishNoteProjection(classifyInput, projection);
@@ -2538,6 +2578,12 @@ async function readBoundedNoteContent(
       // A negotiated read that misses on the chunked path (worker unavailable,
       // read deadline passed, or no time left to start it) has no cheap second
       // path and no inline fallback — exactly as a whole-job miss answers today.
+      // Known limit: a single-span shape (one top-level block holding ~1 MiB,
+      // e.g. one blockquote around thousands of paragraphs) folds in one span
+      // job under the host's global 8 s budget; if that span is killed, this
+      // host-miss path answers `unavailable` with no whole-job fallback (the
+      // fallback above runs only on a strict-refusal outcome). See
+      // docs/usage.md "Note read size".
       return { contentStatus: "unavailable", contentReason: "read_failed" };
     }
   } else if (worker !== undefined && (bodyMarkdownBytes !== undefined || largeDocument)) {
@@ -2555,6 +2601,16 @@ async function readBoundedNoteContent(
       // A read that offered a body is the retry of a read that already did not
       // fit one frame. It has no cheap second path, and the worker has no
       // answer: the read is unavailable, not a request fault.
+      return { contentStatus: "unavailable", contentReason: "read_failed" };
+    } else if (storedDocumentChars(envelope) > WORKER_ROUTING_CHARS) {
+      // Above the routing bound, decoding inline on this thread is the
+      // stall the worker exists to avoid — at the 1 MiB read bound it is
+      // seconds of event-loop blockage and a nine-figure allocation. A
+      // worker miss there answers `unavailable` instead. (Measured
+      // inline costs at 32,768 chars and below are bounded and small;
+      // the registry value is used, not a runtime routing override, so
+      // the gate means the same thing in every embedding.) Rows at or
+      // under it keep the inline path below, exactly as before.
       return { contentStatus: "unavailable", contentReason: "read_failed" };
     } else {
       // A caller that did not negotiate must not see a different answer because

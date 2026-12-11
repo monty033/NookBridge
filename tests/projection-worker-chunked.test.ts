@@ -432,7 +432,11 @@ describe("the scan half carries its fault instead of settling", () => {
   // whose own block bound is worse. The read must refuse with the span's
   // `document_bounds_exceeded`, not the scan's `attr_unrecognised`.
   const tolerated = '<p foo="1">a</p>';
-  const worse = `<p foo="1">a</p><p>${"a".repeat(70_000)}</p>`;
+  // At the 1 MiB first-step caps a 70,000-char paragraph is under every
+  // bound; the bound a span can still trip inside the decode bound is the
+  // serialized block cap: a 200,000-item list's serialized form is ~8 MB
+  // against the 2 MiB cap, while its 2 MB stored form still opens.
+  const worse = `<p foo="1">a</p><ul>${"<li>x</li>".repeat(200_000)}</ul>`;
 
   it("returns the scan's deferred rather than throwing", () => {
     const small = scanNoteDocumentNativeBySpan(envelope(tolerated), BINDING, { spanTokens: 1 });

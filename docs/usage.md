@@ -53,6 +53,29 @@ tools; an unavailable tool must be denied by the service policy rather than
 silently widened. The [MCP tool reference](reference/mcp-tools.md) describes
 the currently compiled surface and its safety constraints.
 
+## Note read size
+
+`notesnook_get_note` can return Markdown for a stored row up to 1 MiB
+(1,048,576 bytes): the proxy's first single-frame read answers `oversize`
+for rows over 256 KiB, and the retry with `accept` returns the Markdown as
+a protocol-2 body (bounded by 2,097,152 bytes of Markdown). A stored row
+over 1 MiB answers `unavailable`, as before. Edits to such a note are
+refused before any decode (`unsupported_content`, or `too_large` for a
+versioned body), exactly as they were before the bound moved: MCP tool
+content is capped at 27,000 bytes, the write admission bound is
+unchanged at 262,144 bytes, and the write path gates the stored row at
+that bound. The operator surface (`nookctl notes get`, the operator
+view and edit preimage) still refuses stored rows over 256 KiB.
+
+Known limit: a note that is a single top-level block of ~1 MiB (for
+example one blockquote around thousands of paragraphs) is projected as
+one span under the worker's 8 s per-job budget. If that one span takes
+longer, the read answers `unavailable` with no fallback, where a
+multi-block note of the same size succeeds within the 30 s read
+deadline. The binding budget there is the worker's 8 s per-job
+timeout, not the span size: a one-block note is one span at any
+`CHUNKED_SPAN_TOKENS` value.
+
 ## Operator CLI
 
 `nookctl` is an administrative CLI, not an MCP replacement. A production

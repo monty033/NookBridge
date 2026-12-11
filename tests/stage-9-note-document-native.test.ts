@@ -103,25 +103,26 @@ describe("readable opaque text budget", () => {
     expect(rawBoth).toBeLessThan(MAX_NOTE_DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES);
   });
 
-  it("drops text rather than exceeding a container's own byte bound", () => {
-    // A callout's byte cap counts its children, and readable text makes them
-    // big: nine long paragraphs plus three preserved headings push the callout
-    // past its 65,536-byte cap once each heading carries a 4 KB rendering, even
-    // though the same content without text fits. Without the retry this decodes
-    // to a document its own validator rejects, and the note is refused.
+  it("keeps text when the container is under its raised byte bound", () => {
+    // This fixture pushed its callout past the old 65,536-byte block cap
+    // once each heading carried a 4 KB rendering, so the decode depended
+    // on the per-block retry dropping that text. At the 1 MiB first-step
+    // caps (2 MiB block bound) the same callout is far under every bound:
+    // it decodes on the first fold, every preserved region keeps its
+    // text, and the document validates directly. (Retry success at the
+    // raised caps with a tuned list fixture is pinned in
+    // native-chunked-decode.test.ts.)
     const paragraphs = `<p>${"word ".repeat(1400)}</p>`;
     const preserved = `<h4><span style="color:red">${"note ".repeat(800)}</span></h4>`;
     const inner = `<div data-type="callout" data-variant="info">${paragraphs.repeat(9)}${preserved.repeat(3)}</div>`;
-    expect(Buffer.byteLength(inner, "utf8")).toBeGreaterThan(MAX_NOTE_DOCUMENT_BLOCK_BYTES);
+    expect(Buffer.byteLength(inner, "utf8")).toBeLessThan(MAX_NOTE_DOCUMENT_BLOCK_BYTES);
     const decoded = decodeNoteDocumentNative(wrap(inner), binding);
     expect(() => validateNoteDocument(decoded.document)).not.toThrow();
     const callout = decoded.document.blocks[0];
     if (callout?.type !== "callout") throw new Error("fixture");
     const opaque = callout.blocks.filter((block) => block.type === "opaque");
     expect(opaque).toHaveLength(3);
-    // The retry left every preserved region reference-only rather than
-    // producing an invalid document.
-    for (const block of opaque) expect(block).not.toHaveProperty("text");
+    for (const block of opaque) expect(block).toHaveProperty("text");
     // And the note still round-trips as Markdown.
     expect(serializeNoteDocumentMarkdown(decoded.document)).toContain(":::nookbridge opaque h4");
   });

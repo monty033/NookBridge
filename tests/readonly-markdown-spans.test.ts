@@ -290,9 +290,12 @@ describe("read-only fallback span scan", () => {
     expect(() => scanReadonlySpans(byteOver, 1)).toThrow("bounded HTML projection failed");
 
     // The token cap is carried across spans: every `<br>` is its own span at
-    // budget 1, and the 30,001st token is where the whole render refuses.
-    const tokenAt = "<br>".repeat(30_000);
-    const tokenOver = "<br>".repeat(30_001);
+    // budget 1. At the 1 MiB first-step caps the byte bound (1,048,576 =
+    // 262,144 × `<br>`) binds before the 1,000,000 token cap, so the
+    // refusal point is the byte boundary — carried across spans the same
+    // way, which is what this asserts for both renderers.
+    const tokenAt = "<br>".repeat(262_144);
+    const tokenOver = "<br>".repeat(262_145);
     expect(() => noteHtmlReadonlyMarkdown(tokenAt)).not.toThrow();
     expect(() => scanReadonlySpans(tokenAt, 1, 7)).not.toThrow();
     expect(() => noteHtmlReadonlyMarkdown(tokenOver)).toThrow("bounded HTML projection failed");

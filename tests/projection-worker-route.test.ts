@@ -63,12 +63,16 @@ type ChunkedImpl = (
 ) => Promise<ChunkedProjectionOutcome>;
 
 function runtimeWith(
-  project: (input: ProjectStoredContentInput) => StoredContentProjection | undefined,
+  project: (
+    input: ProjectStoredContentInput,
+    options?: { readonly jobTimeoutMs?: number },
+  ) => StoredContentProjection | undefined,
   metadata: NoteMetadata = { id: NOTE_ID, title: "Title", revision: REVISION },
   envelope: unknown = ENVELOPE,
   chunked?: ChunkedImpl,
 ) {
   const seen: ProjectStoredContentInput[] = [];
+  const seenProjectOptions: ({ readonly jobTimeoutMs?: number } | undefined)[] = [];
   const seenChunked: {
     input: ProjectStoredContentInput;
     options?: { readonly spanTokens?: number; readonly deadlineMs?: number } | undefined;
@@ -82,9 +86,13 @@ function runtimeWith(
       readNoteSnapshot: async () => ({ metadata, content: envelope }),
     },
     projectionWorker: {
-      project: async (input: ProjectStoredContentInput) => {
+      project: async (
+        input: ProjectStoredContentInput,
+        options?: { readonly jobTimeoutMs?: number },
+      ) => {
         seen.push(input);
-        return project(input);
+        seenProjectOptions.push(options);
+        return project(input, options);
       },
       ...(chunked === undefined
         ? {}
@@ -99,7 +107,7 @@ function runtimeWith(
           }),
     },
   };
-  return { runtime, seen, seenChunked };
+  return { runtime, seen, seenChunked, seenProjectOptions };
 }
 
 /**
@@ -760,5 +768,127 @@ describe("the chunked deadline under an evaluator policy (production shape)", ()
     expect(seenChunked).toHaveLength(1);
     expect(response.result.contentStatus).toBe("ok");
     expect(response.result.markdown).toBe(whole.markdown);
+  });
+});
+
+describe("the 1 MiB first-step read bound", () => {
+  const policy = () => createReadWriteNoDeleteServicePolicy();
+
+  it("answers oversize without projecting for a non-negotiated row over 256 KiB", async () => {
+    const { runtime, seen, seenChunked } = runtimeWith(
+      () => {
+        throw new Error("must not project");
+      },
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      envelopeOfChars(300_000),
+      craftedChunked(["\nnever\n"]),
+    );
+    const response = await handleRpcRequest(GET, runtime, policy());
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("oversize");
+    expect(response.result.markdown).toBeUndefined();
+    expect(seen).toHaveLength(0);
+    expect(seenChunked).toHaveLength(0);
+  });
+
+  it("measures the early exit in bytes, not code units", async () => {
+    // 200,000 two-byte characters: 200,014 code units (under the bound) but
+    // ~400 KB of UTF-8 (over it). A chars-based gate would project this row.
+    const envelope = {
+      type: "tiptap",
+      data: `<p>${"é".repeat(200_000)}</p>`,
+    };
+    const { runtime, seen } = runtimeWith(
+      () => {
+        throw new Error("must not project");
+      },
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      envelope,
+    );
+    const response = await handleRpcRequest(GET, runtime, policy());
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("oversize");
+    expect(seen).toHaveLength(0);
+  });
+
+  it("reads a negotiated row over 256 KiB through the chunked path", async () => {
+    const envelope = envelopeOfChars(300_000);
+    const { runtime, seen } = runtimeWith(
+      () => {
+        throw new Error("the whole-job path must not be asked");
+      },
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      envelope,
+      realisticChunked,
+    );
+    const response = await handleRpcRequest(GET, runtime, policy(), {
+      markdownBodyBytes: 600_000,
+      requestDeadline: nodePerformance.now() + 60_000,
+    });
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(seen).toHaveLength(0);
+    expect(response.result.contentStatus).toBe("ok");
+    expect(Buffer.byteLength(response.result.markdown ?? "", "utf8")).toBeGreaterThan(262_144);
+  });
+
+  it("answers unavailable on a worker miss above the routing bound, with no inline decode", async () => {
+    const { runtime, seen } = runtimeWith(
+      () => undefined,
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      envelopeOfChars(40_000),
+    );
+    const response = await handleRpcRequest(GET, runtime, policy());
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(seen).toHaveLength(1);
+    expect(response.result.contentStatus).toBe("unavailable");
+    expect(response.result.contentReason).toBe("read_failed");
+    expect(response.result.markdown).toBeUndefined();
+  });
+
+  it("keeps the inline fallback at exactly the routing bound", async () => {
+    const { runtime } = runtimeWith(
+      () => undefined,
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      envelopeOfChars(32_768),
+    );
+    const response = await handleRpcRequest(GET, runtime, policy());
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("ok");
+  });
+
+  it("gives the whole-job fallback the remaining request budget as its job timeout", async () => {
+    const { runtime, seen, seenProjectOptions } = runtimeWith(
+      (input) => projectStoredContent(input),
+      { id: NOTE_ID, title: "Title", revision: REVISION },
+      LARGE_ENVELOPE,
+      async () => ({ ok: false, reason: "url_inert" }),
+    );
+    const response = await handleRpcRequest(GET, runtime, policy(), {
+      markdownBodyBytes: 200_000,
+      requestDeadline: nodePerformance.now() + 40_000,
+    });
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("ok");
+    expect(seen).toHaveLength(1);
+    const fallbackTimeout = seenProjectOptions[0]?.jobTimeoutMs;
+    expect(fallbackTimeout).toBeDefined();
+    expect(fallbackTimeout!).toBeGreaterThan(30_000);
+    expect(fallbackTimeout!).toBeLessThanOrEqual(40_000);
+  });
+
+  it("decodes depth 17-64 strict at the raised depth cap", () => {
+    // Validator depth is 64 (D2); the parser's own stack bound (root +
+    // container + nesting) refuses beyond 61 blockquotes as too complex,
+    // which is a separate, unchanged limit.
+    for (const depth of [17, 32, 61]) {
+      const data =
+        `<div data-type="document">${"<blockquote>".repeat(depth)}<p>deep</p>` +
+        `${"</blockquote>".repeat(depth)}</div>`;
+      const projection = projectStoredContent({
+        envelope: { type: "tiptap", data },
+        binding: { noteId: NOTE_ID, revision: REVISION },
+      });
+      expect(projection.outcome, `depth ${depth}`).toBe("strict");
+    }
   });
 });

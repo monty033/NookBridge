@@ -858,8 +858,10 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
         }),
     listNotebooksForSettings,
     projectionWorker: freeze({
-      project: (input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined> =>
-        projectionWorker.project(input),
+      project: (
+        input: ProjectStoredContentInput,
+        options?: { readonly jobTimeoutMs?: number },
+      ): Promise<StoredContentProjection | undefined> => projectionWorker.project(input, options),
       projectChunked: (
         input: ProjectStoredContentInput,
         options?: { readonly spanTokens?: number; readonly deadlineMs?: number },

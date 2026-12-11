@@ -289,13 +289,26 @@ export function normaliseNoteDocumentListKind(value: unknown): NoteListKind {
  * - `maxOpaquePayloadBytes` — strictly zero on the editor document
  *   (T02/T03 own payload handling).
  */
-export const MAX_NOTE_DOCUMENT_BLOCKS = 4096;
+/**
+ * Staging counts for the 1 MiB first step: a 1 MiB row of the smallest
+ * blocks (`<p>x</p>`) already holds ~131k top-level blocks, so the counts
+ * sit at 262,144 — above any count a ≤1 MiB row can tokenise into. The
+ * #337 ceiling step replaces them with Notesnook's own limits (the read
+ * profile's scheduling budgets, never refusals).
+ */
+export const MAX_NOTE_DOCUMENT_BLOCKS = 262144;
 export const MAX_NOTE_DOCUMENT_BLOCK_BYTES = DOCUMENT_BLOCK_BYTES;
 export const MAX_NOTE_DOCUMENT_INLINE_BYTES = DOCUMENT_INLINE_BYTES;
-export const MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK = 1024;
-export const MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST = 2048;
-export const MAX_NOTE_DOCUMENT_TASK_CHILDREN = 1024;
-export const MAX_NOTE_DOCUMENT_DEPTH = 16;
+export const MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK = 262144;
+export const MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST = 262144;
+export const MAX_NOTE_DOCUMENT_TASK_CHILDREN = 262144;
+/**
+ * Staging depth for the 1 MiB first step (owner decision, #337): matches
+ * the read-only fallback's own depth cap, so the strict and fallback
+ * decoders refuse the same nesting. The #337 ceiling step re-justifies
+ * depth against Notesnook's own nesting.
+ */
+export const MAX_NOTE_DOCUMENT_DEPTH = 64;
 export const MAX_NOTE_DOCUMENT_OPAQUE_SENTINEL_BYTES = DOCUMENT_OPAQUE_SENTINEL_BYTES;
 /** Derived readable Markdown is capped per preserved block; see the registry. */
 export const MAX_NOTE_DOCUMENT_OPAQUE_TEXT_BYTES = DOCUMENT_OPAQUE_TEXT_BYTES;

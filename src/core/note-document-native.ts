@@ -923,7 +923,10 @@ function parseStep(html: string, state: ParseState, options: ParseOptions): Pars
   while (state.pos < html.length) {
     if (consumed >= stopAfter) return { done: false };
     consumed++;
-    if (++state.count > 30_000 || state.stack.length > 64) fail("document_too_complex");
+    // Staging token cap for the 1 MiB first step (#337): every token
+    // consumes at least two bytes of a ≤1 MiB row, so 2,000,000 is ~4×
+    // the most tokens such a row can hold. The ceiling step replaces it.
+    if (++state.count > 2_000_000 || state.stack.length > 64) fail("document_too_complex");
     const parent = state.stack.at(-1)!;
     // A frame and the mode must agree. A `{ tag, start }` frame in build mode
     // (or the reverse) would silently drop or corrupt content, so it is a bug,

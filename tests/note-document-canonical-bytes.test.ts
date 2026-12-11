@@ -89,11 +89,14 @@ function verdict(block: unknown): "accepted" | "oversize_block" {
  * the requested byte, not near it. */
 function containerOf(blocks: unknown[], extra: number): unknown {
   const target = MAX_NOTE_DOCUMENT_BLOCK_BYTES + extra;
+  // Pad paragraphs are 100,000 chars: at the 2 MiB block cap (1 MiB first
+  // step) a 7,000-char pad would need ~300 iterations of the solver loop.
+  const PAD = 100_000;
   const withPads = (fullPads: number, tailLength: number) => ({
     type: "blockquote",
     blocks: [
       ...blocks,
-      ...Array.from({ length: fullPads }, () => paragraph("a".repeat(7000))),
+      ...Array.from({ length: fullPads }, () => paragraph("a".repeat(PAD))),
       paragraph("a".repeat(tailLength)),
     ],
   });
@@ -103,9 +106,9 @@ function containerOf(blocks: unknown[], extra: number): unknown {
     // With a zero-length tail the container is at some length; one ASCII byte per
     // tail character moves it up one byte at a time, so the tail solves the rest.
     const tailLength = target - referenceBlockBytes(withPads(fullPads, 0));
-    if (tailLength > 0 && tailLength <= 7000) return withPads(fullPads, tailLength);
+    if (tailLength > 0 && tailLength <= PAD) return withPads(fullPads, tailLength);
     fullPads += 1;
-    expect(fullPads).toBeLessThan(20);
+    expect(fullPads).toBeLessThan(40);
   }
 }
 

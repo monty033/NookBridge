@@ -233,6 +233,16 @@ describe("daemon operator write runtime", () => {
     expect(f.state.writes).toBe(0);
   });
 
+  it("refuses a preimage over the 256 KiB operator bound before decoding", async () => {
+    // The operator surface keeps the pre-1 MiB bound (#337 first step):
+    // load() refuses before the inline strict decode.
+    const f = await fixture({ native: `<p>${"x".repeat(300_000)}</p>` });
+    await expect(runtime(f).editPreimage({ id: HANDLE }, PEER)).rejects.toMatchObject({
+      code: "service_unavailable",
+    });
+    expect(f.state.writes).toBe(0);
+  });
+
   it("keeps the preimage strict for content the tolerant read fallback can view", async () => {
     // D6-2 lock: the operator get-view may approximate content the strict
     // decoder refuses, but a preimage is an edit baseline.  It must still

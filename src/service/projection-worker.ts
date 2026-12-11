@@ -117,6 +117,18 @@ export interface ProjectionWorkerHostOptions {
   readonly cooldownMs?: number;
 }
 
+/** Per-call options for one whole-job projection. */
+export interface ProjectOptions {
+  /**
+   * How long this one job may take from dispatch, replacing the host's
+   * `jobTimeoutMs` for this job only. A non-positive or non-finite value
+   * is ignored (the host default applies): the negotiated-read fallback
+   * derives it from the time left before the request deadline, and a
+   * caller with no time left must not mint an instant-death job.
+   */
+  readonly jobTimeoutMs?: number;
+}
+
 export interface ProjectionWorkerHost {
   /**
    * Project one row. Resolves to `undefined` when the worker could not answer —
@@ -125,7 +137,10 @@ export interface ProjectionWorkerHost {
    * offer projects inline instead. It never rejects, and it always settles: a
    * worker problem is not a request fault.
    */
-  project(input: ProjectStoredContentInput): Promise<StoredContentProjection | undefined>;
+  project(
+    input: ProjectStoredContentInput,
+    options?: ProjectOptions,
+  ): Promise<StoredContentProjection | undefined>;
   /**
    * Read one row as a scan job followed by one span job per span. Additive and
    * unwired: production still calls `project`.
@@ -287,6 +302,8 @@ interface ParkedJob {
   readonly read?: ReadCancellation;
   /** Set when the job is dispatched: waiting in the queue must not spend it. */
   deadline: number;
+  /** Per-call job timeout for a project job; absent means the host default. */
+  readonly jobTimeoutMs?: number;
   settle(reply: ProjectionJobReply | undefined): void;
 }
 
@@ -474,7 +491,7 @@ export function createProjectionWorkerHost(
     // The clock starts here. A job that waited behind another one did not spend
     // its budget waiting, and a queue must not turn into a death that punishes
     // the worker the queued jobs are about to use.
-    job.deadline = now() + jobTimeoutMs;
+    job.deadline = now() + (job.jobTimeoutMs ?? jobTimeoutMs);
     // In flight before the worker starts: a start failure settles this job
     // through noteDeath instead of leaving a promise nobody can resolve, which
     // would hold the body slot until the daemon restarted.
@@ -513,15 +530,22 @@ export function createProjectionWorkerHost(
 
   const project = (
     input: ProjectStoredContentInput,
+    options?: ProjectOptions,
   ): Promise<StoredContentProjection | undefined> => {
     if (closed) return Promise.resolve(undefined);
     if (now() < unavailableUntil) return Promise.resolve(undefined);
+    const requested = options?.jobTimeoutMs;
+    const perCallTimeout =
+      typeof requested === "number" && Number.isFinite(requested) && requested > 0
+        ? requested
+        : undefined;
     return new Promise((resolve) => {
       queue.push({
         id: nextId++,
         kind: "project",
         input,
         deadline: 0,
+        ...(perCallTimeout === undefined ? {} : { jobTimeoutMs: perCallTimeout }),
         settle: (reply) => resolve(projectionOf(reply)),
       });
       dispatch();

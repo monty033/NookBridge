@@ -27,6 +27,7 @@ import {
 } from "./service-audit.js";
 import {
   DEFAULT_SERVICE_ABUSE_BOUNDS,
+  SERVICE_ABUSE_BOUNDS_LIMITS,
   normalizeServiceAbuseBounds,
   type ServiceAbuseBounds,
 } from "./service-abuse-bounds.js";
@@ -71,7 +72,11 @@ import { isOperatorTransportMethod } from "./operator-methods.js";
 import type { OperatorPeer } from "./operator-server.js";
 import { defaultPeerCredentialHelperPath, resolvePeerAsync } from "./peer-credentials.js";
 import type { Logger } from "../logging/logger.js";
-import { RESPONSE_BODY_BYTES, RPC_FRAME_BYTES } from "../core/size-limits.js";
+import {
+  NEGOTIATED_READ_REQUEST_TIMEOUT_MS,
+  RESPONSE_BODY_BYTES,
+  RPC_FRAME_BYTES,
+} from "../core/size-limits.js";
 
 const FRAME_PREFIX_BYTES = 4;
 const MAX_FRAME_BYTES_ON_WIRE = RPC_FRAME_BYTES;
@@ -109,6 +114,19 @@ const REQUEST_DEADLINE_MARGIN_MS = 2_000;
 export function requestDeadline(requestTimeoutMs: number): number {
   const budget = Math.max(1_000, requestTimeoutMs - REQUEST_DEADLINE_MARGIN_MS);
   return nodePerformance.now() + budget;
+}
+
+/**
+ * The request timeout a negotiated `notes.get` runs under: at least the
+ * negotiated-read staging bound, at least the configured timeout (an
+ * operator-configured larger bound is never silently overridden down),
+ * and never above the schema maximum.
+ */
+export function negotiatedRequestTimeoutMs(configuredRequestTimeoutMs: number): number {
+  return Math.min(
+    Math.max(configuredRequestTimeoutMs, NEGOTIATED_READ_REQUEST_TIMEOUT_MS),
+    SERVICE_ABUSE_BOUNDS_LIMITS.maxRequestTimeoutMs,
+  );
 }
 
 /** Operator literals the daemon socket neither serves nor answers. */
@@ -1057,12 +1075,19 @@ export async function startNookdServer(
           } else {
             handlerRequest = request;
           }
+          // A negotiated `notes.get` (one that carried `accept`, known
+          // here before the race is armed) gets the negotiated-read
+          // timeout: its chunked projection is budgeted at 30 s plus a
+          // fallback allowance. Every other request keeps the configured
+          // request timeout. No row-size peek is needed — the offer is
+          // the size signal, and it is already parsed above.
+          const effectiveRequestTimeoutMs =
+            acceptBodyBytes !== undefined && request.method === "notes.get"
+              ? negotiatedRequestTimeoutMs(normalized.abuseBounds.requestTimeoutMs)
+              : normalized.abuseBounds.requestTimeoutMs;
           let timeoutHandle: ReturnType<typeof scheduleTimeout> | undefined;
           const timeout = new Promise<"timeout">((resolve) => {
-            timeoutHandle = scheduleTimeout(
-              () => resolve("timeout"),
-              normalized.abuseBounds.requestTimeoutMs,
-            );
+            timeoutHandle = scheduleTimeout(() => resolve("timeout"), effectiveRequestTimeoutMs);
           });
           const runtimeOp: Promise<RpcAnyResponseEnvelope> =
             request.method === "notes.capabilities"
@@ -1072,7 +1097,7 @@ export async function startNookdServer(
                   result: { kind: "capabilities", protocol: 2 },
                 })
               : handleRpcRequest(handlerRequest, normalized.runtime, normalized.policy, {
-                  requestDeadline: requestDeadline(normalized.abuseBounds.requestTimeoutMs),
+                  requestDeadline: requestDeadline(effectiveRequestTimeoutMs),
                   bodyPath: usedBody,
                   ...(acceptBodyBytes === undefined ? {} : { markdownBodyBytes: acceptBodyBytes }),
                 });

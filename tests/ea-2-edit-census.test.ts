@@ -572,13 +572,12 @@ describe("EA-2 — the census is read-only", () => {
     expect(result.projection.oversize).toBe(1);
     expect(result.projection.serializerFallback).toBe(1);
     expect(result.projection.unavailable).toBe(1);
-    // The oversized block trips the document validator's inline bound: a
-    // limit. The URL parser throw is named by no site: unclassified, never
-    // uninterpretable. The four classes add up to the refused notes.
-    expect(result.reasons).toEqual({ hostile: 0, uninterpretable: 0, limit: 1, unclassified: 1 });
-    expect(refused(result.reasons)).toBe(
-      result.projection.serializerFallback + result.projection.oversize,
-    );
+    // At the 1 MiB first-step caps the oversized block decodes strict and
+    // is refused only by the markdown bound, so it carries no refusal
+    // reason. The URL parser throw is named by no site: unclassified, never
+    // uninterpretable. The classes add up to the serializer-fallback notes.
+    expect(result.reasons).toEqual({ hostile: 0, uninterpretable: 0, limit: 0, unclassified: 1 });
+    expect(refused(result.reasons)).toBe(result.projection.serializerFallback);
   });
 
   it("keeps the refusal reason when the read-only fallback cannot render the note either", async () => {
@@ -659,9 +658,10 @@ describe("EA-2 — a scoped census decides visibility for the named note", () =>
 });
 
 /**
- * The native chunked tests' retry fixture: a callout whose own byte cap is
- * reached by its children's text, so the decode succeeds only on the second
- * (whole-document) fold. Both decodes agree on the document.
+ * The native chunked tests' former retry fixture: a callout whose own byte
+ * cap was reached by its children's text at the old constants. At the 1 MiB
+ * first-step caps it decodes on the first fold (`retried: 0` below); both
+ * decodes still agree on the document.
  */
 const tallPreserved = () => `<h4><span style="color:red">${"note ".repeat(800)}</span></h4>`;
 const oversizedCallout = () =>
@@ -717,7 +717,7 @@ describe("EA-2 — the chunked comparison is counted", () => {
       wholeRefused: 0,
       failedAfterScan: 1,
       refusedBoth: 1,
-      retried: 1,
+      retried: 0,
       scanRefused: 1,
       notCompared: 1,
     });
@@ -749,6 +749,64 @@ describe("EA-2 — the chunked comparison is counted", () => {
     expect((await census.corpus(77)).chunked.spanTokens).toBe(77);
     expect((await census.note("n-budget", CENSUS_HANDLE, 88))?.chunked.spanTokens).toBe(88);
     expect(seen).toEqual([77, 88]);
+  });
+
+  it("skips the inline comparison over 256 KiB and counts the note notCompared", async () => {
+    // The comparison decodes whole + chunked in-process; at the 1 MiB read
+    // bound that is seconds on the main thread. Above 262,144 bytes it is
+    // skipped (spy stays at zero) while classification still comes from
+    // the routed projection.
+    let compareCalls = 0;
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [{ id: "n-big" }],
+      readNoteSnapshot: async (id) => snapshot(id, `<p>${"x".repeat(1_000_000)}</p>`),
+      projectStored: async () =>
+        ({
+          outcome: "strict",
+          markdown: "x",
+          markdownBytes: 1,
+          preservedBlocks: 0,
+          preservedTaskLists: 0,
+          carriesBody: false,
+        }) as never,
+      compareChunked: () => {
+        compareCalls += 1;
+        return { scanned: true, equal: true, retried: false };
+      },
+    });
+    const result = await census.corpus();
+    expect(result.projection.strict).toBe(1);
+    expect(result.chunked.compared).toBe(0);
+    expect(result.chunked.notCompared).toBe(1);
+    expect(compareCalls).toBe(0);
+  });
+
+  it("measures the comparison gate in bytes, not code units", async () => {
+    // 200,007 chars but ~400 KB of UTF-8: a chars-based gate (mutation X3)
+    // would run the inline comparison on this row.
+    let compareCalls = 0;
+    const census = createNotesEditCensus({
+      listVisibleNotes: async () => [{ id: "n-multibyte" }],
+      readNoteSnapshot: async (id) => snapshot(id, `<p>${"é".repeat(200_000)}</p>`),
+      projectStored: async () =>
+        ({
+          outcome: "strict",
+          markdown: "x",
+          markdownBytes: 1,
+          preservedBlocks: 0,
+          preservedTaskLists: 0,
+          carriesBody: false,
+        }) as never,
+      compareChunked: () => {
+        compareCalls += 1;
+        return { scanned: true, equal: true, retried: false };
+      },
+    });
+    const result = await census.corpus();
+    expect(result.projection.strict).toBe(1);
+    expect(result.chunked.compared).toBe(0);
+    expect(result.chunked.notCompared).toBe(1);
+    expect(compareCalls).toBe(0);
   });
 
   it("defaults the budget and refuses a budget that is not a positive whole number", async () => {

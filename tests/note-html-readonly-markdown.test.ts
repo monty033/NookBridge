@@ -51,7 +51,8 @@ describe("read-only Notesnook HTML Markdown projection", () => {
     expect(result).not.toMatch(/<\/?[a-z]/i);
   });
   it("bounds input and nesting with a failure signal", () => {
-    expect(() => noteHtmlReadonlyMarkdown("<" + "p>" + "x".repeat(300_001))).toThrow();
+    // Byte bound is the derived 1 MiB read threshold (#337 first step).
+    expect(() => noteHtmlReadonlyMarkdown("<" + "p>" + "x".repeat(1_048_577))).toThrow();
     expect(() =>
       noteHtmlReadonlyMarkdown("<div>".repeat(66) + "x" + "</div>".repeat(66)),
     ).toThrow();
@@ -230,7 +231,9 @@ describe("read-only Notesnook HTML Markdown projection", () => {
   // fast instead of burning minutes of CI on an uninterruptible scan.
   it("stays fast at the production caps", () => {
     const started = Date.now();
-    expect(() => scanHtmlForTest("<!--".repeat(30_000))).toThrow("bounded HTML projection failed");
+    // 300k comment tokens are 1.2 MB: the derived byte cap refuses them
+    // before the (raised, 1M) token cap is reached.
+    expect(() => scanHtmlForTest("<!--".repeat(300_000))).toThrow("bounded HTML projection failed");
     expect(Date.now() - started).toBeLessThan(500);
   });
 
