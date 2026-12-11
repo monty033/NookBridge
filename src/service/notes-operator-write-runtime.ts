@@ -41,6 +41,7 @@ import type { RpcErrorCode } from "./rpc-protocol.js";
 import type { OperatorPeer } from "./operator-server.js";
 import type { OperationRecord, OperationState } from "./notes-undo-store.js";
 import type { NotesnookListKind } from "../core/notesnook-write-list-intent.js";
+import { NON_NEGOTIATED_ROW_BYTES } from "../core/size-limits.js";
 
 /** Bounded native stored content envelope. */
 export interface OperatorStoredContent {
@@ -293,6 +294,13 @@ export function createOperatorWriteRuntime(
     }
     if (observed === undefined) return fail("not_found");
     if (typeof observed.revision !== "string" || !REVISION_TOKEN.test(observed.revision)) {
+      return fail("service_unavailable");
+    }
+    // The operator surface keeps the pre-1 MiB read bound (see the view
+    // gate in operator-discovery-runtime.ts): refuse before the inline
+    // decode, fast. Follow-up: nookctl / the operator transport cannot
+    // fetch notes over 256 KiB.
+    if (byteLength(observed.content.data) > NON_NEGOTIATED_ROW_BYTES) {
       return fail("service_unavailable");
     }
     try {

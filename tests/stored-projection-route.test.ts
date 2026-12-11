@@ -171,6 +171,30 @@ describe("the stored projection route", () => {
     expect(taken.state.released).toBe(1);
   });
 
+  it("answers undefined on a worker miss above the routing bound, with no inline decode", async () => {
+    const taken = permit();
+    let inlineCalls = 0;
+    const route = createStoredProjectionRoute(
+      {
+        worker: { project: async () => undefined },
+        slot: { tryAcquire: () => taken.value, wait: async () => undefined, busy: true },
+        routingChars: 32_768,
+        slotChars: 8,
+      },
+      (input) => {
+        inlineCalls += 1;
+        return projectStoredContent(input);
+      },
+    );
+    const big = {
+      envelope: { type: "tiptap", data: `<p>${"x".repeat(40_000)}</p>` },
+      binding: { noteId: "n-big", revision: "rev_1" },
+    };
+    await expect(route(big)).resolves.toBeUndefined();
+    expect(inlineCalls).toBe(0);
+    expect(taken.state.released).toBe(1);
+  });
+
   it("projects inline when there is no worker at all", async () => {
     const route = createStoredProjectionRoute(
       { routingChars: 8, slotChars: 8 },

@@ -346,7 +346,10 @@ describe("span-by-span decode", () => {
     ).toBe("dir_unrecognised");
   });
 
-  it("retries an offending block inside its own span", () => {
+  it("decodes the former retry fixture inside its span without a retry", () => {
+    // At the 1 MiB first-step caps nothing in this fixture trips a bound,
+    // so no span re-folds: every budget agrees with the whole decode and
+    // reports `retried: false`.
     const source = retrySource();
     const env = envelope(source);
     const reference = whole(env).document;
@@ -354,8 +357,8 @@ describe("span-by-span decode", () => {
     const callout = reference.blocks.find((block) => block.type === "callout");
     expect(callout).toBeDefined();
     expect(
-      opaqueTexts({ version: 1, blocks: callout!.type === "callout" ? callout!.blocks : [] }).every(
-        (text) => text === undefined,
+      opaqueTexts({ version: 1, blocks: callout!.type === "callout" ? callout!.blocks : [] }).some(
+        (text) => text !== undefined,
       ),
     ).toBe(true);
     const outside = reference.blocks
@@ -367,17 +370,22 @@ describe("span-by-span decode", () => {
       const run = bySpan(env, { spanTokens });
       expect(print(run.document), `@${spanTokens}`).toBe(print(reference));
       expect(tokensOf(run.document), `@${spanTokens}`).toEqual(referenceTokens);
-      expect(run.retried, `@${spanTokens}`).toBe(true);
-      expect(compareChunkedProjection(env, binding, { spanTokens }).retried).toBe(true);
+      expect(run.retried, `@${spanTokens}`).toBe(false);
+      expect(compareChunkedProjection(env, binding, { spanTokens }).retried).toBe(false);
     }
   });
 
-  it("refuses a document-wide bound from the aggregate, identically", () => {
-    const source = Array.from({ length: 4_097 }, () => "<p>x</p>").join("");
+  it("refuses a document-wide bound from the decode bound, identically", () => {
+    // One block over the count cap is over the decode JSON bound first
+    // (262,145 × `<p>x</p>` = 2,097,160 B of data), so the refusal every
+    // path agrees on is the prologue's `document_too_large`; the aggregate
+    // count check behind it is unreachable from a stored body at these
+    // constants (the validator-level check is the next test).
+    const source = Array.from({ length: MAX_NOTE_DOCUMENT_BLOCKS + 1 }, () => "<p>x</p>").join("");
     const env = envelope(source);
-    expect(reasonOf(() => whole(env))).toBe("document_bounds_exceeded");
-    expect(reasonOf(() => chunked(env, { spanTokens: 128 }))).toBe("document_bounds_exceeded");
-    expect(reasonOf(() => bySpan(env, { spanTokens: 128 }))).toBe("document_bounds_exceeded");
+    expect(reasonOf(() => whole(env))).toBe("document_too_large");
+    expect(reasonOf(() => chunked(env, { spanTokens: 128 }))).toBe("document_too_large");
+    expect(reasonOf(() => bySpan(env, { spanTokens: 128 }))).toBe("document_too_large");
     expect(compareChunkedProjection(env, binding, { spanTokens: 128 }).retried).toBe(false);
   });
 

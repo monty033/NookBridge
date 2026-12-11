@@ -32,6 +32,7 @@ import {
 } from "../src/core/note-document-native.js";
 import { serializeNoteDocumentMarkdown } from "../src/core/note-document-markdown.js";
 import {
+  MAX_NOTE_DOCUMENT_BLOCKS,
   MAX_NOTE_DOCUMENT_BLOCK_BYTES,
   validateNoteDocument,
   type NoteDocumentV1,
@@ -309,22 +310,25 @@ describe("chunked decode", () => {
     });
   });
 
-  it("refuses with the decoder's reason when its block work is worse than the scan's fault", () => {
-    // The scan tolerates the CRLF and walks to the end; validation then refuses
-    // the oversized paragraph. A chunked decode that settled the scan's fault
-    // before folding would answer `crlf_line_ending` instead.
-    const source = `<p>${"a".repeat(9_000)}</p>\r\n`;
+  it("refuses with the prologue's reason when the decode bound is worse than the scan's fault", () => {
+    // At the 1 MiB first-step caps the bound that refuses first is the
+    // envelope prologue's JSON bound (`NATIVE_DECODE_BYTES`), in decodeInput,
+    // before any scan fault is weighed. A body one block over the count cap
+    // is also over that JSON bound (262,145 × `<p>x</p>` = 2,097,160 B of
+    // data alone), so every path answers `document_too_large` — never the
+    // tolerated CRLF the scan would have carried.
+    const source = `${"<p>x</p>".repeat(MAX_NOTE_DOCUMENT_BLOCKS + 1)}\r\n`;
     const env = envelope(source);
-    expect(reasonOf(() => whole(env))).toBe("document_bounds_exceeded");
+    expect(reasonOf(() => whole(env))).toBe("document_too_large");
     for (const options of optionSet) {
       expect(
         reasonOf(() => chunked(env, options)),
         `@${options.spanTokens}/${options.stepTokens}`,
-      ).toBe("document_bounds_exceeded");
+      ).toBe("document_too_large");
     }
   });
 
-  it("carries the opaque text budget and the whole-document retry", () => {
+  it("carries the opaque text budget and the former retry fixture", () => {
     // Each region is large enough that the document-wide budget binds partway,
     // so a fold that reset it per range would keep minting text to the end.
     const region = (n: number) =>
@@ -340,13 +344,12 @@ describe("chunked decode", () => {
       );
     }
 
-    // A callout whose own byte cap is reached by its children's text: the decode
-    // succeeds only on the second attempt, and that attempt re-folds the
-    // offending block alone. The container loses its text; the preserved regions
-    // outside it keep what they minted on the first fold, which is the whole
-    // point of the per-block retry (owner decision 6).
+    // The former retry fixture: at the 1 MiB first-step caps its callout is
+    // under every bound, so it decodes on the first fold with its text kept
+    // (the per-block retry is unreachable at these constants — see the
+    // per-block retry describe below) and every path agrees identically.
     const callout = oversizedCallout();
-    expect(Buffer.byteLength(callout, "utf8")).toBeGreaterThan(MAX_NOTE_DOCUMENT_BLOCK_BYTES);
+    expect(Buffer.byteLength(callout, "utf8")).toBeLessThan(MAX_NOTE_DOCUMENT_BLOCK_BYTES);
     const retried = envelope(
       `<p>before</p>${tallPreserved()}<p>between</p>${callout}<p>after</p>${tallPreserved()}`,
     );
@@ -360,26 +363,24 @@ describe("chunked decode", () => {
     } as NoteDocumentV1);
     expect(insideCallout.length, "preserved regions inside the callout").toBeGreaterThan(0);
     expect(
-      insideCallout.every((text) => text === undefined),
-      "the offending block loses its text",
+      insideCallout.some((text) => text !== undefined),
+      "the former offending block keeps its text at the raised caps",
     ).toBe(true);
     const outsideCallout = retriedReference.document.blocks
       .filter((block) => block !== calloutBlock)
       .flatMap((block) => opaqueTexts({ version: 1, blocks: [block] } as NoteDocumentV1));
-    expect(outsideCallout.length, "preserved regions outside the retried block").toBeGreaterThan(0);
+    expect(outsideCallout.length, "preserved regions outside the callout").toBeGreaterThan(0);
     expect(
       outsideCallout.every((text) => text !== undefined),
-      "every block outside the retried one keeps its text",
+      "every block outside the callout keeps its text",
     ).toBe(true);
     expect(
       opaqueTexts(whole(envelope(noRetryFixture())).document).some((text) => text !== undefined),
     ).toBe(true);
-    // Ordinals are unchanged, so the tokens the retry mints are the ones a
-    // layout that never retried produces; nothing shifts.
+    // Ordinals are the first fold's, so the tokens are the ones a layout
+    // that never retried produces; nothing shifts.
     const referenceTokens = tokensOf(whole(envelope(noRetryFixture())).document);
-    expect(tokensOf(retriedReference.document), "retry must not shift the tokens").toEqual(
-      referenceTokens,
-    );
+    expect(tokensOf(retriedReference.document), "tokens unchanged").toEqual(referenceTokens);
     const retriedEdit = rewriteEdit(retriedReference);
     for (const options of optionSet) {
       const run = chunked(retried, options);
@@ -437,17 +438,19 @@ describe("per-block mintText retry", () => {
   const blockTexts = (block: NoteDocumentV1["blocks"][number]) =>
     opaqueTexts({ version: 1, blocks: [block] } as NoteDocumentV1);
 
-  it("drops text only from the offending container, at every budget", () => {
-    // One top-level container's own byte cap is reached by its children's text.
-    // The per-block retry re-folds that block alone: its preserved regions lose
-    // their readable text, while the preserved regions outside it keep what they
-    // minted on the first fold and no opaque ordinal moves.
+  it("keeps text in the former offending container, at every budget", () => {
+    // At the 1 MiB first-step caps no container in this fixture reaches a
+    // bound its minted text could cause (the smallest fixture that trips a
+    // count cap is already over the decode JSON bound), so the per-block
+    // retry never fires: every preserved region keeps its first-fold text
+    // and no opaque ordinal moves. Parity across budgets is the property
+    // under test now.
     const source = retrySource();
     const env = envelope(source);
     const reference = whole(env);
     const callout = reference.document.blocks.find((block) => block.type === "callout");
     expect(callout, "callout present").toBeDefined();
-    expect(blockTexts(callout!).every((text) => text === undefined)).toBe(true);
+    expect(blockTexts(callout!).some((text) => text !== undefined)).toBe(true);
     const keptOutside = reference.document.blocks
       .filter((block) => block !== callout)
       .flatMap(blockTexts)
@@ -483,12 +486,10 @@ describe("per-block mintText retry", () => {
     }
   });
 
-  it("re-folds every offending block, not just the first", () => {
-    // Two containers each break their own cap through text. Both must be
-    // re-decoded; the preserved region before them keeps its text. Each callout
-    // keeps one preserved region so the first fold can mint enough text into
-    // both of them (three each would exhaust the document-wide budget on the
-    // first, leaving the second under its own cap).
+  it("keeps text in both former offending callouts", () => {
+    // Two containers that broke their own caps at the old constants. At the
+    // raised caps neither re-folds; the preserved region before them keeps
+    // its text, as do both callouts.
     const midCallout = () =>
       `<div data-type="callout" data-variant="info">${`<p>${"word ".repeat(1400)}</p>`.repeat(9)}${tallPreserved()}</div>`;
     const source = `<p>lead</p>${tallPreserved()}<p>gap</p>${midCallout()}<p>middle</p>${midCallout()}<p>tail</p>`;
@@ -498,8 +499,8 @@ describe("per-block mintText retry", () => {
     expect(callouts).toHaveLength(2);
     for (const callout of callouts) {
       expect(
-        blockTexts(callout).every((text) => text === undefined),
-        "both lose text",
+        blockTexts(callout).some((text) => text !== undefined),
+        "both keep text",
       ).toBe(true);
     }
     const firstOpaque = reference.document.blocks.findIndex((block) => block.type === "opaque");
@@ -539,18 +540,20 @@ describe("per-block mintText retry", () => {
   });
 
   it("still refuses a document-wide bound that no block's own bound explains", () => {
-    // One block more than the document's block cap. No block fails its own
-    // bound, so the per-block retry has nothing to re-fold and the whole-document
-    // retry cannot remove blocks either: the refusal is unchanged.
-    const source = Array.from({ length: 4_097 }, () => "<p>x</p>").join("");
+    // One block more than the document's block cap. At the 1 MiB first-step
+    // constants that body is over the decode JSON bound before any fold
+    // runs, so every path refuses `document_too_large` in the prologue —
+    // the aggregate count bound sits behind it and is unreachable from a
+    // stored body (the validator-level check is pinned in native-span-fold).
+    const source = Array.from({ length: MAX_NOTE_DOCUMENT_BLOCKS + 1 }, () => "<p>x</p>").join("");
     const env = envelope(source);
-    expect(reasonOf(() => whole(env))).toBe("document_bounds_exceeded");
-    expect(reasonOf(() => chunked(env, { spanTokens: 128 }))).toBe("document_bounds_exceeded");
+    expect(reasonOf(() => whole(env))).toBe("document_too_large");
+    expect(reasonOf(() => chunked(env, { spanTokens: 128 }))).toBe("document_too_large");
     expect(compareChunkedProjection(env, binding, { spanTokens: 128 })).toEqual({
-      scanned: true,
+      scanned: false,
       equal: false,
-      whole: "document_bounds_exceeded",
-      chunked: "document_bounds_exceeded",
+      whole: "document_too_large",
+      chunked: "document_too_large",
       retried: false,
     });
   });
@@ -577,14 +580,17 @@ describe("chunked projection comparison", () => {
   });
 
   it("reports both reasons on a body both sides refuse", () => {
-    const bounds = compareChunkedProjection(envelope(`<p>${"a".repeat(9_000)}</p>\r\n`), binding, {
-      spanTokens: 1,
-    });
+    // Over the decode JSON bound: refused in the prologue, before any scan.
+    const bounds = compareChunkedProjection(
+      envelope(`${"<p>x</p>".repeat(MAX_NOTE_DOCUMENT_BLOCKS + 1)}\r\n`),
+      binding,
+      { spanTokens: 1 },
+    );
     expect(bounds).toEqual({
-      scanned: true,
+      scanned: false,
       equal: false,
-      whole: "document_bounds_exceeded",
-      chunked: "document_bounds_exceeded",
+      whole: "document_too_large",
+      chunked: "document_too_large",
       retried: false,
     });
     // A tolerated fault is refused only when the decode settles, after the scan:
@@ -613,13 +619,14 @@ describe("chunked projection comparison", () => {
   it("reports whether an accepted note needed a retry", () => {
     // `retried` means the accepted document came from any `mintText` retry,
     // per block or whole document; it is not a count of affected blocks.
+    // The former retry fixture needs none at the 1 MiB first-step caps.
     const retry = envelope(
       `<p>before</p>${tallPreserved()}<p>between</p>${oversizedCallout()}<p>after</p>${tallPreserved()}`,
     );
     expect(compareChunkedProjection(retry, binding, { spanTokens: 2 })).toEqual({
       scanned: true,
       equal: true,
-      retried: true,
+      retried: false,
     });
     expect(
       compareChunkedProjection(envelope(noRetryFixture()), binding, { spanTokens: 2 }),

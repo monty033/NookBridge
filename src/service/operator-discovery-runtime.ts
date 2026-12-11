@@ -13,6 +13,7 @@ import type { OperatorPeer } from "./operator-server.js";
 import { OperatorWriteError } from "./notes-operator-write-runtime.js";
 import { createNotesEditCensus } from "./notes-edit-census.js";
 import type { StoredProjectionRoute } from "./stored-projection-route.js";
+import { NON_NEGOTIATED_ROW_BYTES } from "../core/size-limits.js";
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
 const MAX_CURSOR_COUNT = 512;
@@ -186,6 +187,15 @@ export function createOperatorDiscoveryRuntime(
         throw new Error("content unavailable");
       }
       const { metadata, content } = snapshot;
+      // The operator surface keeps the pre-1 MiB read bound: it decodes
+      // inline on the daemon's main thread (no worker, no negotiated
+      // body), and an edit preimage for such a note cannot be written
+      // back under the unchanged admission bound anyway. Follow-up:
+      // nookctl / the operator transport cannot fetch notes over
+      // 256 KiB — refuse fast, before any decode.
+      if (Buffer.byteLength(content.data, "utf8") > NON_NEGOTIATED_ROW_BYTES) {
+        throw new Error("content unavailable");
+      }
       const revision = metadata.revision ?? `rev_${"0".repeat(32)}`;
       let markdown: string;
       try {

@@ -1,7 +1,11 @@
 import { Buffer } from "node:buffer";
 import { PROJECTION_HTML_BYTES } from "./size-limits.js";
 
-const MAX_TOKENS = 30_000;
+// Staging token cap for the 1 MiB first step (#337): the most tokens a
+// ≤1 MiB row tokenises into is ~524k (≥2 bytes per token); 1,000,000
+// leaves ~2× headroom and the derived byte cap binds first in practice.
+// The ceiling step replaces it.
+const MAX_TOKENS = 1_000_000;
 const MAX_DEPTH = 64;
 const MAX_BYTES = PROJECTION_HTML_BYTES;
 type Node = { tag: string; attrs: Record<string, string>; children: Array<Node | string> };

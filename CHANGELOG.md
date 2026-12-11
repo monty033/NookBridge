@@ -112,6 +112,25 @@ release entries describe the supported boundary at the time of the release.
   left before the request deadline, and the read ceiling does not move in this
   slice: the routing bound stays below today's read bound, so the chunked path is
   exercised within the staging caps.
+- The first #337 read-bound step: a negotiated read (one that offered to
+  take its Markdown as a declared body) may now return a stored row up to
+  1 MiB (1,048,576 bytes), projected span by span in the worker under the
+  30 s chunked deadline. The daemon gives such a read a 42 s request
+  timeout and the MCP proxy waits 44 s in total for it (extended when the
+  accept exchange is made); every other request keeps 10 s / 12 s, and
+  the Hermes client timeout is unchanged. A read that did not negotiate
+  answers `oversize` without projecting when its row is over 256 KiB —
+  the signal the proxy retries on — and a row over 1 MiB keeps today's
+  `unavailable`. After a worker miss, only rows at or under the 32,768
+  routing bound fall back to decoding inline; larger reads answer
+  `unavailable` instead of stalling the main thread. The decoder,
+  parser and read-only fallback caps are raised to fit the 1 MiB step
+  (including nesting depth 16 → 64, so deeper notes now read strict
+  rather than through the fallback); they remain staging values issue
+  #337 replaces with Notesnook's own limits. Writes and admission
+  bounds are unchanged, so a note readable at 1 MiB is still read-only
+  through the edit tools. The operator view and edit preimage keep the
+  256 KiB bound.
 
 ### Fixed
 

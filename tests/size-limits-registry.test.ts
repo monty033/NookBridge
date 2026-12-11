@@ -104,34 +104,36 @@ describe("size limit registry", () => {
       MCP_MESSAGE_BYTES: 65_536,
       MCP_QUERY_BYTES: 512,
       STORED_CONTENT_BYTES: 262_144,
-      STORED_CONTENT_READ_BYTES: 262_144,
+      STORED_CONTENT_READ_BYTES: 1_048_576,
       ADMISSION_ROW_BYTES: 262_144,
       REQUEST_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
       RESPONSE_BODY_BYTES: 2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
       COMPOSITION_RELAY_BYTES: 262_144,
-      LARGE_BODY_SLOT_BYTES: 524_288,
+      LARGE_BODY_SLOT_BYTES: 2_097_152,
       MAIN_THREAD_ROW_CHARS: 262_144,
       WORKER_ROUTING_CHARS: 32_768,
       CHUNKED_SPAN_TOKENS: 128,
       CHUNKED_READ_DEADLINE_MS: 30_000,
+      NEGOTIATED_READ_REQUEST_TIMEOUT_MS: 42_000,
+      NON_NEGOTIATED_ROW_BYTES: 262_144,
       PROJECTION_WORKER_OLD_GENERATION_MB: 256,
       PROJECTION_WORKER_YOUNG_GENERATION_MB: 32,
       PROJECTION_WORKER_STACK_MB: 8,
       BODY_RECEIVE_TIMEOUT_MS: 30_000,
-      NATIVE_DECODE_BYTES: 262_144,
+      NATIVE_DECODE_BYTES: 2_097_152,
       NATIVE_EMIT_BYTES: 262_144,
       STORED_TITLE_BYTES: 1_024,
       FRAGMENT_BYTES: 32_768,
       MARKDOWN_CODEC_STORED_BYTES: 1_048_576,
       CONFLICT_RESOLVE_PAYLOAD_BYTES: 65_536,
-      DOCUMENT_BLOCK_BYTES: 65_536,
-      DOCUMENT_INLINE_BYTES: 8_192,
+      DOCUMENT_BLOCK_BYTES: 2_097_152,
+      DOCUMENT_INLINE_BYTES: 2_097_152,
       DOCUMENT_OPAQUE_SENTINEL_BYTES: 128,
       DOCUMENT_OPAQUE_TEXT_BYTES: 8_192,
       DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES: 16_384,
       DOCUMENT_REFERENCE_URL_BYTES: 2_048,
       DOCUMENT_REFERENCE_LABEL_BYTES: 256,
-      PROJECTION_HTML_BYTES: 262_144,
+      PROJECTION_HTML_BYTES: 1_048_576,
       NOTES_GET_MARKDOWN_BYTES: 262_144,
       NOTES_QUERY_BYTES: 4_194_304,
       DOCUMENT_MARKDOWN_BYTES: 4_194_304,
@@ -249,12 +251,14 @@ describe("size limit registry", () => {
     // On the read paths the decoder is charged on a row the read threshold has
     // already admitted, so that threshold is the read side's ceiling. It is not a
     // global one: the write adapter also decodes rows straight from its own store
-    // (`notesnook-write-adapter.ts`), under this same entry. And it is not a
-    // promise that every admitted row decodes — the decoder measures the whole
-    // JSON envelope while the read threshold measures `data`, so envelopes at the
-    // very top of the admitted range take the Markdown fallback by design.
-    expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
-      SIZE_LIMITS.NATIVE_DECODE_BYTES,
+    // (`notesnook-write-adapter.ts`), under this same entry. The decode bound
+    // sits at twice the read threshold (1 MiB first step): it measures the
+    // whole JSON envelope while the read threshold measures `data`, and the
+    // JSON overhead over a row at exactly the threshold is what the factor
+    // covers — at equality every maximal row would take the Markdown
+    // fallback by design accident rather than by measurement.
+    expect(SIZE_LIMITS.NATIVE_DECODE_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
     );
     // And what the serializer emits, the decoder must be able to open again —
     // otherwise the bridge writes a document it cannot read back. This is the

@@ -10,6 +10,7 @@ import {
   STAGE5_RPC_LIMITS,
   type RpcRequest,
 } from "../src/service/rpc-protocol.js";
+import { NOTE_DOCUMENT_MARKDOWN_HEADER } from "../src/core/note-document-markdown.js";
 
 const MAX = STAGE5_RPC_LIMITS.maxResponseBytes;
 const OVERHEAD = 1024;
@@ -175,19 +176,19 @@ describe("notes.get exact accounting", () => {
   it("is ok at exactly id + metadata + Markdown + 1,024 = 65,536 and oversize one byte more", async () => {
     const requestId = "get-1";
     const markdownLength = MAX - OVERHEAD - fixedBytes(requestId);
-    const exact = await handleRpcRequest(
-      getRequest(requestId),
-      noteRuntime(htmlOf(markdownLength)),
-    );
+    // The strict projection wraps the body in the document header, a blank
+    // line and a trailing newline, all part of the charged Markdown and
+    // charged at their JSON-encoded size (at the raised caps this body
+    // decodes strict rather than through the headerless fallback).
+    const prefix = NOTE_DOCUMENT_MARKDOWN_HEADER + "\n";
+    const textLength = markdownLength - actualJsonBytes(prefix) - actualJsonBytes("\n");
+    const exact = await handleRpcRequest(getRequest(requestId), noteRuntime(htmlOf(textLength)));
     expect(exact).toMatchObject({ ok: true, result: { contentStatus: "ok" } });
     if (!exact.ok || exact.result.kind !== "note") throw new Error("expected note result");
-    expect(exact.result.markdown).toHaveLength(markdownLength);
+    expect(exact.result.markdown).toHaveLength(prefix.length + textLength + 1);
     expect(() => serializeRpcResponse(exact)).not.toThrow();
 
-    const over = await handleRpcRequest(
-      getRequest(requestId),
-      noteRuntime(htmlOf(markdownLength + 1)),
-    );
+    const over = await handleRpcRequest(getRequest(requestId), noteRuntime(htmlOf(textLength + 1)));
     expect(over).toMatchObject({ ok: true, result: { contentStatus: "oversize" } });
     expect(() => serializeRpcResponse(over)).not.toThrow();
   });

@@ -49,14 +49,17 @@ not withhold note content that Notesnook itself accepts. That limit is not in
 force yet, and the bounds below are staging values rather than policy.
 
 A read is bounded in several places. A stored content row over
-`STORED_CONTENT_READ_BYTES` (262,144 bytes) is refused before any projection
+`STORED_CONTENT_READ_BYTES` (1,048,576 bytes) is refused before any projection
 runs, and the caller sees `unavailable` rather than `oversize` — on every read,
 framed or not, so a read that answered `oversize` is already under that
-threshold. A read without `accept` is bounded by the response budget (65,536
-bytes less the envelope allowance and the note's charged metadata). A
+threshold. A read without `accept` of a row over 262,144 bytes answers
+`oversize` from the row size alone, without projecting: that is the answer the
+MCP proxy retries on with `accept`, and no content is returned either way. A
+read without `accept` at or under that size is bounded by the response budget
+(65,536 bytes less the envelope allowance and the note's charged metadata). A
 protocol-2 caller may offer to accept a response body (`accept: { bodyBytes }`),
 which sets that read's content bound to the smaller of its offer and
-`RESPONSE_BODY_BYTES` (524,288 bytes) — an offer below the single-frame budget
+`RESPONSE_BODY_BYTES` (2,097,152 bytes) — an offer below the single-frame budget
 therefore lowers it. That is twice the stored-row threshold, so a
 body read of a large note normally hits the threshold first. Projection is not
 bounded at twice the stored row, though: an `accept` offer below that bound, a
@@ -81,10 +84,12 @@ Markdown is produced. `NATIVE_EMIT_BYTES` is the write side instead: it bounds
 what the native serializer will produce, and it never decides whether a note can
 be read.
 
-The content bounds here are staging values rather than policy, because decoding,
-projection and encoding run on the daemon's main thread: the stored-row
+The content bounds here are staging values rather than policy: the stored-row
 threshold, the wire body bound, the decoder limits and the fallback's byte,
-token and depth caps are replaced with Notesnook's own limits by issue #337.
+token and depth caps are now sized to the 1 MiB first step (negotiated reads
+decode and project span by span in the worker; the main thread joins the
+pieces and encodes the body) and are replaced with Notesnook's own limits by
+issue #337.
 Neither the single-frame response budget nor `PROJECTION_MARKDOWN_BYTES` is one
 of them — the budget is the frame every client has to accept and
 `PROJECTION_MARKDOWN_BYTES` is defined as it, so a caller that does not

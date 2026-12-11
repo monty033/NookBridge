@@ -38,6 +38,7 @@
 
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
+import { performance as nodePerformance } from "node:perf_hooks";
 import { createConnection, type Socket } from "node:net";
 import { isAbsolute, resolve } from "node:path";
 import { TextDecoder } from "node:util";
@@ -64,6 +65,7 @@ import {
 } from "../core/notesnook-write-list-intent.js";
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "../service/service-abuse-bounds.js";
 import {
+  NEGOTIATED_READ_REQUEST_TIMEOUT_MS,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   RPC_RESPONSE_BYTES,
@@ -443,6 +445,14 @@ export class NookdSocketClient {
       return single;
     }
     if (protocol !== 2) return single;
+    // The accept exchange is the one phase allowed past this call's
+    // ordinary deadline: the daemon budgets a negotiated read at
+    // NEGOTIATED_READ_REQUEST_TIMEOUT_MS from the accept frame, and this
+    // deadline — measured from the call's start, so a slow first read
+    // cannot push the total past the MCP client's own timeout — is
+    // extended to cover it plus the usual 2 s margin. Every other phase
+    // of every other call keeps the per-call deadline untouched.
+    deadline.extendTo(NEGOTIATED_READ_REQUEST_TIMEOUT_MS + 2_000);
     return this.#exchange(id, method, acceptFrame, deadline, undefined, RESPONSE_BODY_BYTES);
   }
 
@@ -562,19 +572,37 @@ export class NookdSocketClient {
  */
 class RequestDeadline {
   readonly #controller = new AbortController();
-  readonly #timer: ReturnType<typeof globalThis.setTimeout>;
+  #timer: ReturnType<typeof globalThis.setTimeout>;
+  readonly #startedAt: number;
   readonly expired: Promise<never>;
+  readonly #expire: (error: Error) => void;
 
   constructor(timeoutMs: number) {
+    this.#startedAt = nodePerformance.now();
     let reject: ((error: Error) => void) | undefined;
     this.expired = new Promise<never>((_resolve, rejectExpired) => {
       reject = rejectExpired;
     });
     this.expired.catch(() => undefined);
-    this.#timer = globalThis.setTimeout(() => {
+    this.#expire = (error: Error) => {
       this.#controller.abort();
-      reject?.(new Error("timeout"));
-    }, timeoutMs);
+      reject?.(error);
+    };
+    this.#timer = globalThis.setTimeout(() => this.#expire(new Error("timeout")), timeoutMs);
+  }
+
+  /**
+   * Extend the deadline to `totalMs` measured from this call's start.
+   * Never shortens it: a caller-supplied longer deadline stands. Once
+   * expired, extension cannot revive the call — the abort has already
+   * fired and the races are settled.
+   */
+  extendTo(totalMs: number): void {
+    if (this.#controller.signal.aborted) return;
+    const remaining = totalMs - (nodePerformance.now() - this.#startedAt);
+    if (remaining <= 0) return;
+    globalThis.clearTimeout(this.#timer);
+    this.#timer = globalThis.setTimeout(() => this.#expire(new Error("timeout")), remaining);
   }
 
   get signal(): AbortSignal {

@@ -1,5 +1,13 @@
 import { describe, expect, it, vi } from "vitest";
-import { NoteDocumentError, type NoteDocumentV1 } from "../src/core/note-document.js";
+import {
+  MAX_NOTE_DOCUMENT_BLOCK_BYTES,
+  MAX_NOTE_DOCUMENT_BLOCKS,
+  MAX_NOTE_DOCUMENT_DEPTH,
+  MAX_NOTE_DOCUMENT_INLINE_BYTES,
+  MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST,
+  NoteDocumentError,
+  type NoteDocumentV1,
+} from "../src/core/note-document.js";
 import {
   inspectNoteDocumentMarkdownWithoutTaskTitles,
   parseNoteDocumentMarkdown as parse,
@@ -287,26 +295,49 @@ describe("T02 deterministic Markdown interchange", () => {
     );
   });
   it("enforces byte, inline, block, item and depth budgets", () => {
+    // Magnitudes are one past the 1 MiB first-step caps (inline cap in
+    // bytes, so `é` at two bytes each needs cap/2 + 1 repetitions).
     rejects(() => parse(header + "é".repeat(LIMIT / 2)), "oversize_document");
-    rejects(() => parse(md("é".repeat(4097))), "oversize_inline");
+    rejects(() => parse(md("é".repeat(MAX_NOTE_DOCUMENT_INLINE_BYTES / 2 + 1))), "oversize_inline");
     rejects(
-      () => parse(md(Array.from({ length: 4097 }, () => "a").join("\n\n"))),
+      () => parse(md(Array.from({ length: MAX_NOTE_DOCUMENT_BLOCKS + 1 }, () => "a").join("\n\n"))),
       "oversize_document",
     );
-    rejects(
-      () => parse(md(Array.from({ length: 2049 }, () => "- a").join("\n"))),
-      "oversize_document",
-    );
-    rejects(
-      () =>
-        parse(md(":::nookbridge callout info\n".repeat(17) + "a\n" + ":::\n".repeat(16) + ":::")),
-      "depth_exceeded",
-    );
-    rejects(() => parse(md("```\n" + "é".repeat(4097) + "\n```")), "oversize_inline");
     rejects(
       () =>
         parse(
-          md(':::nookbridge table\n{"columns":["x"],"rows":[["' + "a".repeat(65536) + '"]]}\n:::'),
+          md(
+            Array.from({ length: MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST + 1 }, () => "- a").join(
+              "\n",
+            ),
+          ),
+        ),
+      "oversize_document",
+    );
+    rejects(
+      () =>
+        parse(
+          md(
+            ":::nookbridge callout info\n".repeat(MAX_NOTE_DOCUMENT_DEPTH + 1) +
+              "a\n" +
+              ":::\n".repeat(MAX_NOTE_DOCUMENT_DEPTH) +
+              ":::",
+          ),
+        ),
+      "depth_exceeded",
+    );
+    rejects(
+      () => parse(md("```\n" + "é".repeat(MAX_NOTE_DOCUMENT_INLINE_BYTES / 2 + 1) + "\n```")),
+      "oversize_inline",
+    );
+    rejects(
+      () =>
+        parse(
+          md(
+            ':::nookbridge table\n{"columns":["x"],"rows":[["' +
+              "a".repeat(MAX_NOTE_DOCUMENT_BLOCK_BYTES + 1) +
+              '"]]}\n:::',
+          ),
         ),
       "oversize_block",
     );

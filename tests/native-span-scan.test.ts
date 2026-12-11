@@ -491,11 +491,14 @@ describe("native span scan", () => {
     // on to refuse more severely. A scan builds no blocks, so raising the
     // tolerated fault itself would answer with a class the decoder never gives
     // for the same body — the fault has to travel with the result.
-    const long = "a".repeat(9_000);
+    // The decoder refuses more severely on the list block's serialized
+    // size (over the block cap at the 1 MiB first-step constants), which
+    // the scan never builds.
+    const longList = `<ul>${"<li>x</li>".repeat(100_000)}</ul>`;
     const rows: readonly (readonly [string, string])[] = [
-      [`<p>${long}</p>\r\n`, "crlf_line_ending"],
-      [`<p data-x="1" foo="1">${long}</p>`, "attr_unrecognised"],
-      [`<p><a href="#x">${long}</a></p>`, "url_inert"],
+      [`<p>a</p>${longList}\r\n`, "crlf_line_ending"],
+      [`<p data-x="1" foo="1">a</p>${longList}`, "attr_unrecognised"],
+      [`<p><a href="#x">a</a></p>${longList}`, "url_inert"],
     ];
     for (const [html, tolerated] of rows) {
       // The handle reports it and does not throw: nothing worse can have

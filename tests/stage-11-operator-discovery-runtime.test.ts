@@ -301,6 +301,16 @@ describe("daemon operator discovery runtime", () => {
     expect(Object.keys(first ?? {}).sort()).toEqual(["contentBytes", "id", "markdown", "revision"]);
   });
 
+  it("refuses a view over the 256 KiB operator bound before decoding", async () => {
+    // The operator surface keeps the pre-1 MiB bound (#337 first step):
+    // a 300 KB row is refused fast, not decoded inline on the main thread.
+    const { runtime, handle } = await viewFixture(async () => ({
+      type: "tiptap",
+      data: `<p>${"x".repeat(300_000)}</p>`,
+    }));
+    await expect(runtime.view?.({ id: handle }, PEER_A)).rejects.toThrow("content unavailable");
+  });
+
   it("falls back to tolerant Markdown when the strict decoder rejects stored content", async () => {
     // D6-2: `javascript:` is outside the strict decoder's safe URL allowlist.
     // The view must degrade to the same read-only approximation notes.get uses

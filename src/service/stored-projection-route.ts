@@ -78,10 +78,19 @@ export function createStoredProjectionRoute(
       if (permit === undefined) return undefined;
     }
     try {
-      return (await deps.worker.project(input)) ?? inline(input);
+      const projected = await deps.worker.project(input);
+      if (projected !== undefined) return projected;
+      // Above the routing bound a miss is "could not project", never an
+      // inline decode: at the 1 MiB read bound that decode is seconds on
+      // the main thread. The caller already treats `undefined` that way.
+      // The registry routing bound is the gate, not an injected test
+      // routing value, so the meaning is the same in every embedding.
+      if (chars > WORKER_ROUTING_CHARS) return undefined;
+      return inline(input);
     } catch {
       // A worker that throws is the same categorical miss as one that dies, and
-      // the caller's inline path is still truthful.
+      // the caller's inline path is still truthful — below the gate above.
+      if (chars > WORKER_ROUTING_CHARS) return undefined;
       return inline(input);
     } finally {
       permit?.release();

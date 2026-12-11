@@ -572,13 +572,12 @@ describe("EA-2 — the census is read-only", () => {
     expect(result.projection.oversize).toBe(1);
     expect(result.projection.serializerFallback).toBe(1);
     expect(result.projection.unavailable).toBe(1);
-    // The oversized block trips the document validator's inline bound: a
-    // limit. The URL parser throw is named by no site: unclassified, never
-    // uninterpretable. The four classes add up to the refused notes.
-    expect(result.reasons).toEqual({ hostile: 0, uninterpretable: 0, limit: 1, unclassified: 1 });
-    expect(refused(result.reasons)).toBe(
-      result.projection.serializerFallback + result.projection.oversize,
-    );
+    // At the 1 MiB first-step caps the oversized block decodes strict and
+    // is refused only by the markdown bound, so it carries no refusal
+    // reason. The URL parser throw is named by no site: unclassified, never
+    // uninterpretable. The classes add up to the serializer-fallback notes.
+    expect(result.reasons).toEqual({ hostile: 0, uninterpretable: 0, limit: 0, unclassified: 1 });
+    expect(refused(result.reasons)).toBe(result.projection.serializerFallback);
   });
 
   it("keeps the refusal reason when the read-only fallback cannot render the note either", async () => {
@@ -659,9 +658,10 @@ describe("EA-2 — a scoped census decides visibility for the named note", () =>
 });
 
 /**
- * The native chunked tests' retry fixture: a callout whose own byte cap is
- * reached by its children's text, so the decode succeeds only on the second
- * (whole-document) fold. Both decodes agree on the document.
+ * The native chunked tests' former retry fixture: a callout whose own byte
+ * cap was reached by its children's text at the old constants. At the 1 MiB
+ * first-step caps it decodes on the first fold (`retried: 0` below); both
+ * decodes still agree on the document.
  */
 const tallPreserved = () => `<h4><span style="color:red">${"note ".repeat(800)}</span></h4>`;
 const oversizedCallout = () =>
@@ -717,7 +717,7 @@ describe("EA-2 — the chunked comparison is counted", () => {
       wholeRefused: 0,
       failedAfterScan: 1,
       refusedBoth: 1,
-      retried: 1,
+      retried: 0,
       scanRefused: 1,
       notCompared: 1,
     });

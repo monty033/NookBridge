@@ -67,8 +67,11 @@ const TABLE: ReadonlyArray<Entry> = [
   {
     reason: "document_bounds_exceeded",
     failureClass: "limit",
-    // Under the decode bound, over the validator's inline byte bound.
-    exercise: decode(`<p>${"x".repeat(Math.floor(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES / 2))}</p>`),
+    // Under the decode bound, over the validator's serialized block bound:
+    // a 100,000-item list's serialized form is several MB against the 2 MiB
+    // cap (1 MiB first-step constants; a plain paragraph strong enough to
+    // trip the inline bound is over the decode JSON bound first).
+    exercise: decode(`<ul>${"<li>x</li>".repeat(100_000)}</ul>`),
   },
   {
     reason: "control_character",
@@ -816,12 +819,12 @@ describe("EA-2 — the worst fault decides the class", () => {
       ],
       [
         "a CRLF before the validator's bound",
-        decode(`<p>a\r\nb</p><p>${"x".repeat(200_000)}</p>`),
+        decode(`<p>a\r\nb</p><ul>${"<li>x</li>".repeat(100_000)}</ul>`),
         "document_bounds_exceeded",
       ],
       [
         "a duplicate mark before the validator's bound",
-        decode(`<p><strong><b>x</b></strong></p><p>${"x".repeat(200_000)}</p>`),
+        decode(`<p><strong><b>x</b></strong></p><ul>${"<li>x</li>".repeat(100_000)}</ul>`),
         "document_bounds_exceeded",
       ],
     ],
