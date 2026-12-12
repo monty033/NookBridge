@@ -138,7 +138,9 @@ describe("deterministic Markdown codec list fidelity", () => {
     const projected = noteHtmlReadonlyMarkdown("<p>1234567890. This is prose</p>");
     const written = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(projected);
     expect(projected).toBe("1234567890. This is prose");
-    expect(written.data).toBe('<div data-type="document"><p>1234567890. This is prose</p></div>');
+    expect(written.data).toBe(
+      '<div data-type="document" data-block-id="div1"><p data-block-id="p2">1234567890. This is prose</p></div>',
+    );
   });
 });
 
@@ -776,15 +778,15 @@ describe("Stage 4 write adapter — createNote", () => {
     await adapter.createNote({ title: "CRLF", content: "first line\r\nsecond line" });
 
     const stored = database.calls.add[0]?.contentData;
-    expect(stored).toContain("<p>first line<br />second line</p>");
+    expect(stored).toContain('<p data-block-id="p2">first line<br/>second line</p>');
     expect(stored).not.toContain("\r");
   });
 
   it.each([
-    ["- ", "<ul><li>Settings</li></ul>"],
-    ["* ", "<ul><li>Settings</li></ul>"],
-    ["+ ", "<ul><li>Settings</li></ul>"],
-    ["1. ", "<ol><li>Settings</li></ol>"],
+    ["- ", '<ul data-block-id="ul3"><li>Settings</li></ul>'],
+    ["* ", '<ul data-block-id="ul3"><li>Settings</li></ul>'],
+    ["+ ", '<ul data-block-id="ul3"><li>Settings</li></ul>'],
+    ["1. ", '<ol data-block-id="ol3"><li>Settings</li></ol>'],
   ])("starts a %s list after a text line", async (marker, expectedList) => {
     const database = createFakeDatabase();
     const adapter = createNotesnookWriteAdapter({
@@ -794,7 +796,9 @@ describe("Stage 4 write adapter — createNote", () => {
 
     await adapter.createNote({ title: "List interruption", content: `Notes:\n${marker}Settings` });
 
-    expect(database.calls.add[0]?.contentData).toContain(`<p>Notes:</p>${expectedList}`);
+    expect(database.calls.add[0]?.contentData).toContain(
+      `<p data-block-id="p2">Notes:</p>${expectedList}`,
+    );
   });
 
   it.each(["\u0000", "\u001b", "\u007f"])(
@@ -1065,7 +1069,9 @@ describe("Stage 4 write adapter — appendNote", () => {
     });
 
     const next = (await database.contentFindByNoteId(NOTE_ID))!;
-    expect(next.data).toContain("<p>Notes:</p><ul><li>Settings (advanced)</li></ul>");
+    expect(next.data).toContain(
+      '<p data-block-id="p3">Notes:</p><ul data-block-id="ul4"><li>Settings (advanced)</li></ul>',
+    );
     expect(next.data).not.toContain("\r");
     const readMarkdown = serializeNoteDocumentMarkdown(
       decodeNoteDocumentNative(
@@ -1612,7 +1618,7 @@ describe("Stage 4 write adapter — updateNote", () => {
     const updated = (await database.contentFindByNoteId(NOTE_ID))!.data;
     expect(updated).toContain('<p style="text-align:left" id="legacy-id">Kickoff</p>');
     expect(updated).toContain('<legacy-widget data-kind="memo">Preserved</legacy-widget>');
-    expect(updated).toContain("<p>Edited paragraph</p>");
+    expect(updated).toContain('<p data-block-id="p1">Edited paragraph</p>');
     expect(database.calls.contentUpdate).toHaveLength(1);
   });
 
@@ -3225,8 +3231,10 @@ nookbridge-format: 1
     expect(stored).toContain(preservedHeading);
     // Both checkbox flips are in the stored HTML, not just "the title is there":
     // Done lost its checked class and Todo gained it.
-    expect(stored).toContain('<li class="checklist--item"><p>Done</p></li>');
-    expect(stored).toContain('<li class="checked checklist--item"><p>Todo</p></li>');
+    expect(stored).toContain('<li class="checklist--item"><p data-block-id="p3">Done</p></li>');
+    expect(stored).toContain(
+      '<li class="checked checklist--item"><p data-block-id="p4">Todo</p></li>',
+    );
   });
 
   it("refuses a preserved region whose derived text was edited", async () => {

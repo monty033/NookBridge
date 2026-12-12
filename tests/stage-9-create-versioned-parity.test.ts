@@ -236,7 +236,9 @@ describe("public notes.create → persisted content row → public notes.get par
 
       const row = world.rows.get(id);
       expect(row?.content.type).toBe("tiptap");
-      expect(row?.content.data.startsWith('<div data-type="document">')).toBe(true);
+      expect(row?.content.data.startsWith('<div data-type="document" data-block-id="div1">')).toBe(
+        true,
+      );
       // The stored row decodes strictly and re-serializes to the input bytes.
       const decoded = decodeNoteDocumentNative(row?.content, {
         noteId: id,
@@ -259,7 +261,9 @@ describe("public notes.create → persisted content row → public notes.get par
     });
     const data = world.rows.get(id)?.content.data ?? "";
     expect(data).toContain("<hr style=");
-    expect(data).toContain("<blockquote><p>two</p></blockquote>");
+    expect(data).toContain(
+      '<blockquote data-block-id="blockquote3"><p data-block-id="p4">two</p></blockquote>',
+    );
   });
 
   it("honours an explicit list intent for unwrapped task lists and reads it back", async () => {
@@ -269,7 +273,9 @@ describe("public notes.create → persisted content row → public notes.get par
       content: canonical("- [ ] one\n- [x] two"),
       listKind: "task-list",
     });
-    expect(world.rows.get(id)?.content.data).toContain('<ul class="checklist">');
+    expect(world.rows.get(id)?.content.data).toContain(
+      '<ul class="checklist" data-block-id="ul2">',
+    );
     const note = await world.publicGet(id);
     expect(note.contentStatus).toBe("ok");
     expect(note.markdown).toBe(
@@ -283,7 +289,9 @@ describe("public notes.create → persisted content row → public notes.get par
       title: "default intent",
       content: canonical("- [ ] one"),
     });
-    expect(world.rows.get(id)?.content.data).toContain('<ul class="simple-checklist">');
+    expect(world.rows.get(id)?.content.data).toContain(
+      '<ul class="simple-checklist" data-block-id="ul2">',
+    );
     const note = await world.publicGet(id);
     expect(note.markdown).toBe(canonical(":::nookbridge list simple-checklist\n- [ ] one\n:::"));
   });
@@ -296,7 +304,9 @@ describe("public notes.create → persisted content row → public notes.get par
       content: wrapped,
       listKind: "task-list",
     });
-    expect(world.rows.get(id)?.content.data).toContain('<ul class="simple-checklist">');
+    expect(world.rows.get(id)?.content.data).toContain(
+      '<ul class="simple-checklist" data-block-id="ul2">',
+    );
     expect((await world.publicGet(id)).markdown).toBe(wrapped);
   });
 

@@ -20,9 +20,13 @@
  *   - **Escaping first.**  Every byte of operator Markdown is HTML-escaped
  *     before any structural markup is added, so no operator input can ever
  *     be interpreted as markup, an attribute, or a script.
- *   - **Append preserves the stored bytes verbatim.**  The append path
- *     concatenates `storedData` and exactly one freshly encoded block.  It
- *     never re-parses, re-serialises, or rewrites the existing stored data.
+ *   - **Append preserves the stored bytes ahead of the fragment** apart from
+ *     block-id assignment over the final HTML.  The append path concatenates
+ *     `storedData` and exactly one freshly encoded block, then assigns core
+ *     block ids (see `block-ids.ts`) so a composed row never triggers core's
+ *     read-time rewrite (#366).  Existing ids — bridge sequential or foreign
+ *     app ids — are preserved verbatim; numbering continues from the maximum
+ *     sequential index already present.
  *   - **Nothing is logged or printed.**  This module has no logger, no
  *     `process` access, and returns content only to its caller.
  *
@@ -57,6 +61,7 @@
 
 import { Buffer } from "node:buffer";
 
+import { withBlockIds } from "./block-ids.js";
 import { STAGE4_WRITE_LIMITS } from "./notesnook-write-contract.js";
 import { MARKDOWN_CODEC_STORED_BYTES } from "./size-limits.js";
 import type {
@@ -1197,7 +1202,7 @@ export function createDeterministicMarkdownCodec(): NotesnookWriteMarkdownCodec 
       const resolvedKind = normaliseNotesnookListKind(listKind);
       return boundedStored(
         "tiptap",
-        `<div data-type="document">${renderMarkdown(safe, resolvedKind)}</div>`,
+        withBlockIds(`<div data-type="document">${renderMarkdown(safe, resolvedKind)}</div>`),
       );
     },
     appendMarkdownToStoredContent: (input: {
@@ -1214,11 +1219,12 @@ export function createDeterministicMarkdownCodec(): NotesnookWriteMarkdownCodec 
         STAGE4_WRITE_LIMITS.maxFragmentBytes,
       );
       const resolvedKind = normaliseNotesnookListKind((input as { listKind?: unknown }).listKind);
-      // Exactly one appended block; the existing stored bytes are preserved
-      // byte-for-byte ahead of it and are never re-parsed.
+      // Exactly one appended block. The composed HTML then carries core block
+      // ids (existing ids preserved, numbering continued — see `block-ids.ts`),
+      // so the composed row is a no-op for core's read-time `preProcess`.
       return boundedStored(
         storedType,
-        appendStored(storedType, storedData, renderMarkdown(fragment, resolvedKind)),
+        withBlockIds(appendStored(storedType, storedData, renderMarkdown(fragment, resolvedKind))),
       );
     },
   });

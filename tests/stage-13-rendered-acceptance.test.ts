@@ -125,28 +125,30 @@ describe("T13 rendered acceptance — the tree a created note renders from", () 
     expect(captured).toHaveLength(1);
     expect(captured[0]?.title).toBe("Delivery checklist");
     expect(captured[0]?.content.type).toBe("tiptap");
-    expect(captured[0]?.content.data.startsWith('<div data-type="document">')).toBe(true);
+    expect(
+      captured[0]?.content.data.startsWith('<div data-type="document" data-block-id="div1">'),
+    ).toBe(true);
   });
 
   it("renders the heading spine as h1 / h2 / h3", async () => {
     const { captured } = await createDocument();
     const data = captured[0]?.content.data ?? "";
-    expect(data).toContain("<h1>Delivery checklist</h1>");
-    expect(data).toContain("<h2>Second section</h2>");
-    expect(data).toContain("<h3>Third section</h3>");
+    expect(data).toContain('<h1 data-block-id="h12">Delivery checklist</h1>');
+    expect(data).toContain('<h2 data-block-id="h210">Second section</h2>');
+    expect(data).toContain('<h3 data-block-id="h311">Third section</h3>');
   });
 
   it("renders the paragraph and escapes operator text", async () => {
     const { captured } = await createDocument();
     const data = captured[0]?.content.data ?? "";
-    expect(data).toContain("<p>Short intro paragraph &amp; an ampersand.</p>");
+    expect(data).toContain('<p data-block-id="p3">Short intro paragraph &amp; an ampersand.</p>');
   });
 
   it("renders the inline mark set as the tags the projection reads back", async () => {
     const { captured } = await createDocument();
     const data = captured[0]?.content.data ?? "";
     expect(data).toContain(
-      "<p>Inline <strong>bold</strong>, <em>slanted</em> and <code>code()</code> marks.</p>",
+      '<p data-block-id="p4">Inline <strong>bold</strong>, <em>slanted</em> and <code>code()</code> marks.</p>',
     );
     // The delimiters themselves must not survive as literal text.
     expect(data).not.toContain("**bold**");
@@ -181,18 +183,20 @@ describe("T13 rendered acceptance — the tree a created note renders from", () 
   it("renders a plain unordered list without any checklist markup", async () => {
     const { captured } = await createDocument();
     const data = captured[0]?.content.data ?? "";
-    expect(data).toContain("<ul><li>plain item</li><li>another item</li></ul>");
+    expect(data).toContain(
+      '<ul data-block-id="ul12"><li>plain item</li><li>another item</li></ul>',
+    );
   });
 
   it("renders the lightweight read-only checklist by default", async () => {
     const { captured } = await createDocument();
     const data = captured[0]?.content.data ?? "";
-    expect(data).toContain('<ul class="simple-checklist">');
+    expect(data).toContain('<ul class="simple-checklist" data-block-id="ul5">');
     expect(data).toContain('class="simple-checklist--item"');
     expect(data).toContain('class="checked simple-checklist--item"');
     // The checked item is the one marked [x].
     expect(data).toContain(
-      '<li class="checked simple-checklist--item"><p>sign the manifest</p></li>',
+      '<li class="checked simple-checklist--item"><p data-block-id="p9">sign the manifest</p></li>',
     );
   });
 
@@ -200,16 +204,18 @@ describe("T13 rendered acceptance — the tree a created note renders from", () 
     const { captured } = await createDocument();
     const data = captured[0]?.content.data ?? "";
     // Two opens: the outer list and the child list owned by "unpack the crates".
-    expect((data.match(/<ul class="simple-checklist">/g) ?? []).length).toBe(2);
+    expect(
+      (data.match(/<ul class="simple-checklist"(?: data-block-id="[^"]*")?>/g) ?? []).length,
+    ).toBe(2);
     expect(data).toContain(
-      '<li class="simple-checklist--item"><p>unpack the crates</p><ul class="simple-checklist">',
+      '<li class="simple-checklist--item"><p data-block-id="p6">unpack the crates</p><ul class="simple-checklist" data-block-id="ul7">',
     );
   });
 
   it("renders the rich interactive checklist when task-list is selected", async () => {
     const { captured } = await createDocument("task-list");
     const data = captured[0]?.content.data ?? "";
-    expect(data).toContain('<ul class="checklist">');
+    expect(data).toContain('<ul class="checklist" data-block-id="ul5">');
     expect(data).toContain('class="checklist--item"');
     expect(data).toContain('class="checked checklist--item"');
     // The two kinds are distinct: neither class leaks into the other.
@@ -280,7 +286,9 @@ describe("T13 rendered acceptance — Wave 1 native blocks", () => {
     const adapter = adapterOver(captured);
     await adapter.createNote({ title: "Code note", content: "```js\nconst x = 1;\n```\n" });
     const data = captured[0]?.content.data ?? "";
-    expect(data).toContain('<pre><code class="language-js">const x = 1;</code></pre>');
+    expect(data).toContain(
+      '<pre data-block-id="pre2"><code class="language-js">const x = 1;</code></pre>',
+    );
     expect(data).not.toContain("```");
   });
 
@@ -289,7 +297,9 @@ describe("T13 rendered acceptance — Wave 1 native blocks", () => {
     const adapter = adapterOver(captured);
     await adapter.createNote({ title: "Quote note", content: "> a wise quote\n" });
     const data = captured[0]?.content.data ?? "";
-    expect(data).toContain("<blockquote><p>a wise quote</p></blockquote>");
+    expect(data).toContain(
+      '<blockquote data-block-id="blockquote2"><p data-block-id="p3">a wise quote</p></blockquote>',
+    );
     expect(data).not.toContain("&gt; a wise quote");
   });
 
@@ -299,7 +309,7 @@ describe("T13 rendered acceptance — Wave 1 native blocks", () => {
     await adapter.createNote({ title: "Rule note", content: "above\n\n---\n\nbelow\n" });
     const data = captured[0]?.content.data ?? "";
     expect(data).toContain(
-      '<p>above</p><hr style="display:block;border:0;border-top:1px solid currentColor;height:0;margin:1em 0" /><p>below</p>',
+      '<p data-block-id="p2">above</p><hr style="display:block;border:0;border-top:1px solid currentColor;height:0;margin:1em 0"/><p data-block-id="p3">below</p>',
     );
     expect(data).not.toContain(">---</hr>");
   });

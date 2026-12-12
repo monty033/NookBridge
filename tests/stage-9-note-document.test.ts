@@ -68,7 +68,7 @@ describe("NoteDocumentV1 — horizontal-rule block", () => {
         binding: { noteId: "fixture-note", revision: "fixture-revision" },
       }).data,
     ).toContain(
-      '<hr style="display:block;border:0;border-top:1px solid currentColor;height:0;margin:1em 0" />',
+      '<hr style="display:block;border:0;border-top:1px solid currentColor;height:0;margin:1em 0"/>',
     );
   });
 
