@@ -225,7 +225,7 @@ describe("T03 native HTML adapter", () => {
     });
     const stored = serializeNoteDocumentNative(edited, { context: decoded.context, binding });
     expect(stored.data).toContain(heading);
-    expect(stored.data).toContain("<p>changed</p>");
+    expect(stored.data).toContain('<p data-block-id="p1">changed</p>');
   });
 
   it.each([1, 2, 3, 4, 5, 6])(
@@ -241,7 +241,7 @@ describe("T03 native HTML adapter", () => {
       });
       const stored = serializeNoteDocumentNative(edited, { context: decoded.context, binding });
       expect(stored.data).toContain(heading);
-      expect(stored.data).toContain("<p>changed</p>");
+      expect(stored.data).toContain('<p data-block-id="p1">changed</p>');
     },
   );
 
@@ -264,7 +264,7 @@ describe("T03 native HTML adapter", () => {
     });
     const stored = serializeNoteDocumentNative(edited, { context: decoded.context, binding });
     expect(stored.data).toContain(quote);
-    expect(stored.data).toContain("<p>changed</p>");
+    expect(stored.data).toContain('<p data-block-id="p1">changed</p>');
   });
 
   it.each(["ltr", "rtl", "auto", "RTL"])(
@@ -279,7 +279,7 @@ describe("T03 native HTML adapter", () => {
       });
       const stored = serializeNoteDocumentNative(edited, { context: decoded.context, binding });
       expect(stored.data).toContain(decorated);
-      expect(stored.data).toContain("<p>changed</p>");
+      expect(stored.data).toContain('<p data-block-id="p1">changed</p>');
     },
   );
 
@@ -415,7 +415,7 @@ describe("T03 native HTML adapter", () => {
     expect(stored.data).toContain('data-title="Keep title"');
     expect(stored.data).toContain(`<hr style="${style}" />`);
     expect(stored.data).toContain(opaque);
-    expect(stored.data).toContain("<p>after</p>");
+    expect(stored.data).toContain('<p data-block-id="p1">after</p>');
   });
 
   it.each([
@@ -435,7 +435,7 @@ describe("T03 native HTML adapter", () => {
     });
     const stored = serializeNoteDocumentNative(edited, { context: initial.context, binding });
     expect(stored.data).toContain(hr);
-    expect(stored.data).toContain("<p>changed</p>");
+    expect(stored.data).toContain('<p data-block-id="p1">changed</p>');
   });
 
   it.each(["ul", "ol"] as const)(
@@ -453,7 +453,7 @@ describe("T03 native HTML adapter", () => {
           preimage: decoded.document,
         });
         const stored = serializeNoteDocumentNative(edited, { context: decoded.context, binding });
-        expect(stored.data).toContain("<p>edited outside</p>");
+        expect(stored.data).toContain('<p data-block-id="p1">edited outside</p>');
         expect(stored.data).toContain("<p>inside</p>");
       }
     },
@@ -476,7 +476,7 @@ describe("T03 native HTML adapter", () => {
       });
       const stored = serializeNoteDocumentNative(edited, { context: decoded.context, binding });
       expect(stored.data).toContain(list);
-      expect(stored.data).toContain("<p>edited outside</p>");
+      expect(stored.data).toContain('<p data-block-id="p1">edited outside</p>');
     }
   });
 
@@ -554,8 +554,8 @@ describe("T03 native HTML adapter", () => {
       ],
     };
     const output = serializeNoteDocumentNative(doc, { listKind: "task-list" });
-    expect(output.data).toContain('<ul class="checklist">');
-    expect(output.data).toContain('<ul class="simple-checklist">');
+    expect(output.data).toContain('<ul class="checklist" data-block-id="ul2">');
+    expect(output.data).toContain('<ul class="simple-checklist" data-block-id="ul4">');
     expect(output.data).toContain("&lt;&amp;&gt;");
   });
   it("mints stable opaque references so a preimage survives a later decode", () => {
@@ -895,7 +895,7 @@ describe("T13 document container tolerance", () => {
       const stored = serializeNoteDocumentNative(edited, { context: decoded.context, binding });
 
       expect(stored.data).toContain(decorated);
-      expect(stored.data).toContain("<p>updated</p>");
+      expect(stored.data).toContain('<p data-block-id="p1">updated</p>');
 
       const opaqueBlock = markdown.match(/:::nookbridge opaque p text="old"\n[^\n]+\n:::/)?.[0];
       expect(opaqueBlock).toBeDefined();

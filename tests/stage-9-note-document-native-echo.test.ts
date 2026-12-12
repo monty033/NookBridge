@@ -44,14 +44,14 @@ describe("A1 byte-preserving native echo", () => {
   it("keeps an unedited decorated paragraph byte for byte when its neighbour changes", () => {
     const note = open(P_X + P_Y);
     const out = note.edit([note.blocks[0]!, para("changed")]);
-    expect(out.data).toBe(`${CONTAINER}${P_X}<p>changed</p></div>`);
+    expect(out.data).toBe(`${CONTAINER}${P_X}<p data-block-id="p1">changed</p></div>`);
   });
 
   it("accepts a paragraph inserted before a preserved region and keeps its bytes", () => {
     const note = open(P_X + H4);
     expect(note.blocks[1]!.type).toBe("opaque");
     const out = note.edit([para("new"), ...note.blocks]);
-    expect(out.data).toBe(`${CONTAINER}<p>new</p>${P_X}${H4}</div>`);
+    expect(out.data).toBe(`${CONTAINER}<p data-block-id="p1">new</p>${P_X}${H4}</div>`);
   });
 
   it("accepts deleting an ordinary block between two preserved regions", () => {
@@ -112,7 +112,7 @@ describe("A1 byte-preserving native echo", () => {
       const quote = quoted.blocks[0] as Extract<NoteBlock, { type: "blockquote" }>;
       const out = quoted.edit([{ type: "blockquote", blocks: [para("first"), quote.blocks[1]!] }]);
       expect(out.data).toBe(
-        `${CONTAINER}<blockquote class="q"><p>first</p><h4>Nested</h4></blockquote></div>`,
+        `${CONTAINER}<blockquote class="q"><p data-block-id="p1">first</p><h4>Nested</h4></blockquote></div>`,
       );
     });
   });
@@ -122,7 +122,7 @@ describe("A1 byte-preserving native echo", () => {
     const note = open(P_X + P_Y, tag);
     const out = note.edit([note.blocks[0]!, para("changed")]);
     expect(out.data.startsWith(tag)).toBe(true);
-    expect(out.data).toBe(`${tag}${P_X}<p>changed</p></div>`);
+    expect(out.data).toBe(`${tag}${P_X}<p data-block-id="p1">changed</p></div>`);
   });
 
   it("rebuilds an edited container that holds no preserved region with the canonical tag", () => {
@@ -138,15 +138,15 @@ describe("A1 byte-preserving native echo", () => {
       Extract<NoteBlock, { type: "callout" }>,
     ];
     expect(note.edit([quote, para("after")]).data).toBe(
-      `${CONTAINER}${html.slice(0, html.indexOf("<div"))}<p>after</p></div>`,
+      `${CONTAINER}${html.slice(0, html.indexOf("<div"))}<p data-block-id="p1">after</p></div>`,
     );
     const out = note.edit([
       { type: "blockquote", blocks: [quote.blocks[0]!, para("B")] },
       { ...callout, blocks: [para("N"), ...callout.blocks] },
     ]);
     expect(out.data).toBe(
-      `${CONTAINER}<blockquote><p>a</p><p>B</p></blockquote>` +
-        '<div data-type="callout" data-variant="info"><p>N</p><p>n</p></div></div>',
+      `${CONTAINER}<blockquote data-block-id="blockquote1"><p data-block-id="p2">a</p><p data-block-id="p3">B</p></blockquote>` +
+        '<div data-type="callout" data-variant="info" data-block-id="div4"><p data-block-id="p5">N</p><p data-block-id="p6">n</p></div></div>',
     );
   });
 
@@ -161,8 +161,12 @@ describe("A1 byte-preserving native echo", () => {
   it("emits each original slice at most once when a block is copied in the same edit", () => {
     const note = open(P_X + P_Y);
     const [x, y] = note.blocks as [NoteBlock, NoteBlock];
-    expect(note.edit([x, y, x]).data).toBe(`${CONTAINER}${P_X}${P_Y}<p>a</p></div>`);
-    expect(note.edit([x, x, y]).data).toBe(`${CONTAINER}${P_X}<p>a</p>${P_Y}</div>`);
+    expect(note.edit([x, y, x]).data).toBe(
+      `${CONTAINER}${P_X}${P_Y}<p data-block-id="p1">a</p></div>`,
+    );
+    expect(note.edit([x, x, y]).data).toBe(
+      `${CONTAINER}${P_X}<p data-block-id="p1">a</p>${P_Y}</div>`,
+    );
     expect(note.edit([y, x, x]).data.split(P_X).length - 1).toBe(1);
   });
 
@@ -243,7 +247,7 @@ describe("A1 byte-preserving native echo", () => {
       const html = `<blockquote class="a">${T}</blockquote>${INFO.replace(">", ' class="c">')}${U}</div>`;
       const note = open(html);
       expect(note.edit([para("new"), ...note.blocks]).data).toBe(
-        `${CONTAINER}<p>new</p>${html}</div>`,
+        `${CONTAINER}<p data-block-id="p1">new</p>${html}</div>`,
       );
     });
 
@@ -266,11 +270,11 @@ describe("A1 byte-preserving native echo", () => {
     it("accepts a container of another type or variant inserted before an anchored one", () => {
       const quoted = open(`<blockquote class="a">${T}</blockquote>`);
       expect(quoted.edit([callout("info", [para("n")]), ...quoted.blocks]).data).toBe(
-        `${CONTAINER}${INFO}<p>n</p></div><blockquote class="a">${T}</blockquote></div>`,
+        `${CONTAINER}<div data-type="callout" data-variant="info" data-block-id="div1"><p data-block-id="p2">n</p></div><blockquote class="a">${T}</blockquote></div>`,
       );
       const called = open(`${INFO.replace(">", ' class="c">')}${T}</div>`);
       expect(called.edit([callout("warning", [para("n")]), ...called.blocks]).data).toBe(
-        `${CONTAINER}<div data-type="callout" data-variant="warning"><p>n</p></div>` +
+        `${CONTAINER}<div data-type="callout" data-variant="warning" data-block-id="div1"><p data-block-id="p2">n</p></div>` +
           `<div data-type="callout" data-variant="info" class="c">${T}</div></div>`,
       );
     });
@@ -278,7 +282,9 @@ describe("A1 byte-preserving native echo", () => {
     it("rebuilds a replacement container canonically without borrowing the deleted one's bytes", () => {
       const note = open('<blockquote data-uid="X1"><p>x</p></blockquote><p>tail</p>');
       const out = note.edit([bq([para("y")]), note.blocks[1]!]);
-      expect(out.data).toBe(`${CONTAINER}<blockquote><p>y</p></blockquote><p>tail</p></div>`);
+      expect(out.data).toBe(
+        `${CONTAINER}<blockquote data-block-id="blockquote1"><p data-block-id="p2">y</p></blockquote><p>tail</p></div>`,
+      );
       expect(out.data).not.toContain("X1");
     });
 
@@ -312,8 +318,8 @@ describe("A1 byte-preserving native echo", () => {
       const [a, b] = note.blocks as [NoteBlock, NoteBlock];
       const out = note.edit([bq([para("t2"), kids(a)[1]!]), bq([para("u2")])]).data;
       expect(out).toBe(
-        `${CONTAINER}<blockquote class="a" data-k="1"><p>t2</p>${T}</blockquote>` +
-          "<blockquote><p>u2</p></blockquote></div>",
+        `${CONTAINER}<blockquote class="a" data-k="1"><p data-block-id="p1">t2</p>${T}</blockquote>` +
+          '<blockquote data-block-id="blockquote2"><p data-block-id="p3">u2</p></blockquote></div>',
       );
       expect(b.type).toBe("blockquote");
     });

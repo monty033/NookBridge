@@ -64,7 +64,9 @@ refused before any decode (`unsupported_content`, or `too_large` for a
 versioned body), exactly as they were before the bound moved: MCP tool
 content is capped at 27,000 bytes, the write admission bound is
 unchanged at 262,144 bytes, and the write path gates the stored row at
-that bound. The operator surface (`nookctl notes get`, the operator
+that bound. Rows the bridge writes carry Notesnook block ids, and admission
+measures that stored form; rows stored without ids by other writers are
+still rewritten once by core on first read (issue #366). The operator surface (`nookctl notes get`, the operator
 view and edit preimage) still refuses stored rows over 256 KiB.
 
 Known limit: a note that is a single top-level block of ~1 MiB (for

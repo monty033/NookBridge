@@ -31,6 +31,7 @@ import {
   normaliseNotesnookListKind,
   type NotesnookListKind,
 } from "./notesnook-write-list-intent.js";
+import { joinSegmentsWithBlockIds, type BlockIdSegment } from "./block-ids.js";
 import type { NotesnookStoredContent } from "./notesnook-write-adapter.js";
 import { NATIVE_DECODE_BYTES, NATIVE_EMIT_BYTES } from "./size-limits.js";
 
@@ -3269,63 +3270,135 @@ function renderInline(inlines: readonly NoteInline[]): string {
     })
     .join("");
 }
-function renderTasks(items: readonly NoteTaskItem[], kind: NotesnookListKind): string {
+function renderTasks(items: readonly NoteTaskItem[], kind: NotesnookListKind): BlockIdSegment[] {
   const cls = kind === "task-list" ? "checklist" : "simple-checklist";
-  return `<ul class="${cls}">${items.map((item) => `<li class="${item.checked ? "checked " : ""}${cls}--item"><p>${renderInline(item.inlines)}</p>${item.children.length ? renderTasks(item.children, kind) : ""}</li>`).join("")}</ul>`;
+  const fresh = (text: string): BlockIdSegment => ({ text, fresh: true });
+  const out: BlockIdSegment[] = [fresh(`<ul class="${cls}">`)];
+  for (const item of items) {
+    out.push(
+      fresh(
+        `<li class="${item.checked ? "checked " : ""}${cls}--item"><p>${renderInline(item.inlines)}</p>`,
+      ),
+    );
+    if (item.children.length) out.push(...renderTasks(item.children, kind));
+    out.push(fresh("</li>"));
+  }
+  out.push(fresh("</ul>"));
+  return out;
 }
 function renderBlocks(
   blocks: readonly NoteBlock[],
   kind: NotesnookListKind,
   payloads?: Map<string, string>,
   records?: readonly BlockRecord[],
-): string {
+): BlockIdSegment[] {
   const render = (bs: readonly NoteBlock[], rs?: readonly BlockRecord[]) =>
     renderBlocks(bs, kind, payloads, rs);
   const plan = records && align(blocks, records);
-  return blocks
-    .map((b, i) => {
-      const aligned = plan?.[i];
-      // An unchanged block keeps the bytes it was decoded from.
-      if (aligned?.exact) return aligned.record.raw;
-      switch (b.type) {
-        case "paragraph":
-          return `<p>${renderInline(b.inlines)}</p>`;
-        case "heading":
-          return `<h${b.level}>${renderInline(b.inlines)}</h${b.level}>`;
-        case "bullet-list":
-        case "ordered-list": {
-          const tag = b.type === "bullet-list" ? "ul" : "ol";
-          return `<${tag}>${b.items.map((item) => `<li><p>${renderInline(item.inlines)}</p>${render(item.blocks ?? [])}</li>`).join("")}</${tag}>`;
+  const fresh = (text: string): BlockIdSegment => ({ text, fresh: true });
+  const preserved = (text: string): BlockIdSegment => ({ text, fresh: false });
+  const out: BlockIdSegment[] = [];
+  blocks.forEach((b, i) => {
+    const aligned = plan?.[i];
+    // An unchanged block keeps the bytes it was decoded from.
+    if (aligned?.exact) {
+      out.push(preserved(aligned.record.raw));
+      return;
+    }
+    switch (b.type) {
+      case "paragraph":
+        out.push(fresh(`<p>${renderInline(b.inlines)}</p>`));
+        return;
+      case "heading":
+        out.push(fresh(`<h${b.level}>${renderInline(b.inlines)}</h${b.level}>`));
+        return;
+      case "bullet-list":
+      case "ordered-list": {
+        const tag = b.type === "bullet-list" ? "ul" : "ol";
+        out.push(fresh(`<${tag}>`));
+        for (const item of b.items) {
+          out.push(fresh(`<li><p>${renderInline(item.inlines)}</p>`));
+          out.push(...render(item.blocks ?? []));
+          out.push(fresh(`</li>`));
         }
-        case "task-list": {
-          const taskKind = b.kind ?? kind;
-          const title =
-            b.title === undefined || b.title.length === 0 ? "" : ` data-title="${escape(b.title)}"`;
-          return `<ul class="${taskKind === "task-list" ? "checklist" : "simple-checklist"}"${title}>${b.items.map((item) => `<li class="${item.checked ? "checked " : ""}${taskKind === "task-list" ? "checklist" : "simple-checklist"}--item"><p>${renderInline(item.inlines)}</p>${item.children.length ? renderTasks(item.children, taskKind) : ""}</li>`).join("")}</ul>`;
-        }
-        case "blockquote":
-          return `${aligned?.record.open ?? "<blockquote>"}${render(b.blocks, aligned?.record.children)}</blockquote>`;
-        case "code-block":
-          if (b.language !== undefined && !/^[A-Za-z0-9_+-]+$/.test(b.language))
-            fail("code_language_invalid");
-          return `<pre><code${b.language ? ` class="language-${escape(b.language)}"` : ""}>${escape(b.text)}</code></pre>`;
-        case "table":
-          if (!b.columns.length) fail("table_without_columns");
-          return `<table><thead><tr>${b.columns.map((c) => `<th>${escape(c)}</th>`).join("")}</tr></thead><tbody>${b.rows.map((row) => `<tr>${row.map((c) => `<td>${escape(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`;
-        case "callout":
-          return `${aligned?.record.open ?? `<div data-type="callout" data-variant="${b.variant}">`}${render(b.blocks, aligned?.record.children)}</div>`;
-        case "horizontal-rule":
-          return '<hr style="display:block;border:0;border-top:1px solid currentColor;height:0;margin:1em 0" />';
-        case "image":
-        case "attachment":
-        case "embed":
-          // These node types still have no native HTML encoding.
-          return fail("block_not_serializable");
-        case "opaque":
-          return payloads?.get(b.sentinel.token) ?? fail("opaque_payload_missing");
+        out.push(fresh(`</${tag}>`));
+        return;
       }
-    })
-    .join("");
+      case "task-list": {
+        const taskKind = b.kind ?? kind;
+        const title =
+          b.title === undefined || b.title.length === 0 ? "" : ` data-title="${escape(b.title)}"`;
+        const cls = taskKind === "task-list" ? "checklist" : "simple-checklist";
+        out.push(fresh(`<ul class="${cls}"${title}>`));
+        for (const item of b.items) {
+          out.push(
+            fresh(
+              `<li class="${item.checked ? "checked " : ""}${cls}--item"><p>${renderInline(item.inlines)}</p>`,
+            ),
+          );
+          if (item.children.length) out.push(...renderTasks(item.children, taskKind));
+          out.push(fresh("</li>"));
+        }
+        out.push(fresh("</ul>"));
+        return;
+      }
+      case "blockquote":
+        out.push(
+          aligned?.record.open !== undefined
+            ? preserved(aligned.record.open)
+            : fresh("<blockquote>"),
+        );
+        out.push(...render(b.blocks, aligned?.record.children));
+        out.push(fresh("</blockquote>"));
+        return;
+      case "code-block":
+        if (b.language !== undefined && !/^[A-Za-z0-9_+-]+$/.test(b.language))
+          fail("code_language_invalid");
+        out.push(
+          fresh(
+            `<pre><code${b.language ? ` class="language-${escape(b.language)}"` : ""}>${escape(b.text)}</code></pre>`,
+          ),
+        );
+        return;
+      case "table":
+        if (!b.columns.length) fail("table_without_columns");
+        out.push(
+          fresh(
+            `<table><thead><tr>${b.columns.map((c) => `<th>${escape(c)}</th>`).join("")}</tr></thead><tbody>${b.rows.map((row) => `<tr>${row.map((c) => `<td>${escape(c)}</td>`).join("")}</tr>`).join("")}</tbody></table>`,
+          ),
+        );
+        return;
+      case "callout":
+        out.push(
+          aligned?.record.open !== undefined
+            ? preserved(aligned.record.open)
+            : fresh(`<div data-type="callout" data-variant="${b.variant}">`),
+        );
+        out.push(...render(b.blocks, aligned?.record.children));
+        out.push(fresh("</div>"));
+        return;
+      case "horizontal-rule":
+        out.push(
+          fresh(
+            '<hr style="display:block;border:0;border-top:1px solid currentColor;height:0;margin:1em 0" />',
+          ),
+        );
+        return;
+      case "image":
+      case "attachment":
+      case "embed":
+        // These node types still have no native HTML encoding.
+        fail("block_not_serializable");
+        return;
+      case "opaque": {
+        const payload = payloads?.get(b.sentinel.token);
+        if (payload === undefined) fail("opaque_payload_missing");
+        out.push(preserved(payload as string));
+        return;
+      }
+    }
+  });
+  return out;
 }
 // T01 validates values; this boundary additionally refuses fields it cannot emit.
 function closedDocument(doc: NoteDocumentV1): void {
@@ -3411,10 +3484,21 @@ export function serializeNoteDocumentNative(
       // measured again against what the serializer is willing to emit.
       return bounded(context.original, MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES);
     }
+    // Freshly rendered runs carry core block ids (issue #366); preserved runs
+    // decoded from the stored row keep their bytes. The emit bound below
+    // therefore measures the id-carrying form that will be pushed.
+    const segments: BlockIdSegment[] = [
+      {
+        text: context?.container ?? '<div data-type="document">',
+        fresh: context?.container === undefined,
+      },
+      ...renderBlocks(doc.blocks, kind, context?.payloads, context?.blocks),
+      { text: "</div>", fresh: false },
+    ];
     return bounded(
       {
         type: context?.original.type ?? "tiptap",
-        data: `${context?.container ?? '<div data-type="document">'}${renderBlocks(doc.blocks, kind, context?.payloads, context?.blocks)}</div>`,
+        data: joinSegmentsWithBlockIds(segments),
       },
       MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES,
     );

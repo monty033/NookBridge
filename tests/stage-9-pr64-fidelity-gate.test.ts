@@ -189,13 +189,13 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
   });
 
   describe("task-list codec fidelity (P1-7 follow-up)", () => {
-    const wrap = (inner: string) => `<div data-type="document">${inner}</div>`;
+    const wrap = (inner: string) => `<div data-type="document" data-block-id="div1">${inner}</div>`;
 
     it("encodes interactive Notesnook simple-checklist nodes", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- [x] done\n    - [ ] child");
       expect(encoded.data).toBe(
         wrap(
-          '<ul class="simple-checklist"><li class="checked simple-checklist--item"><p>done</p><ul class="simple-checklist"><li class="simple-checklist--item"><p>child</p></li></ul></li></ul>',
+          '<ul class="simple-checklist" data-block-id="ul2"><li class="checked simple-checklist--item"><p data-block-id="p3">done</p><ul class="simple-checklist" data-block-id="ul4"><li class="simple-checklist--item"><p data-block-id="p5">child</p></li></ul></li></ul>',
         ),
       );
     });
@@ -204,7 +204,7 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- [x] done\n    - [ ] child");
       expect(encoded.data).toBe(
         wrap(
-          '<ul class="simple-checklist"><li class="checked simple-checklist--item"><p>done</p><ul class="simple-checklist"><li class="simple-checklist--item"><p>child</p></li></ul></li></ul>',
+          '<ul class="simple-checklist" data-block-id="ul2"><li class="checked simple-checklist--item"><p data-block-id="p3">done</p><ul class="simple-checklist" data-block-id="ul4"><li class="simple-checklist--item"><p data-block-id="p5">child</p></li></ul></li></ul>',
         ),
       );
     });
@@ -215,7 +215,7 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       );
       expect(encoded.data).toBe(
         wrap(
-          '<h2>Simple checklist canary</h2><ul class="simple-checklist"><li class="checked simple-checklist--item"><p>done</p><ul class="simple-checklist"><li class="simple-checklist--item"><p>child</p></li></ul></li></ul>',
+          '<h2 data-block-id="h22">Simple checklist canary</h2><ul class="simple-checklist" data-block-id="ul3"><li class="checked simple-checklist--item"><p data-block-id="p4">done</p><ul class="simple-checklist" data-block-id="ul5"><li class="simple-checklist--item"><p data-block-id="p6">child</p></li></ul></li></ul>',
         ),
       );
     });
@@ -225,14 +225,14 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       expect(unchecked.type).toBe("tiptap");
       expect(unchecked.data).toBe(
         wrap(
-          '<ul class="simple-checklist"><li class="simple-checklist--item"><p>todo</p></li></ul>',
+          '<ul class="simple-checklist" data-block-id="ul2"><li class="simple-checklist--item"><p data-block-id="p3">todo</p></li></ul>',
         ),
       );
 
       const checked = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- [x] done");
       expect(checked.data).toBe(
         wrap(
-          '<ul class="simple-checklist"><li class="checked simple-checklist--item"><p>done</p></li></ul>',
+          '<ul class="simple-checklist" data-block-id="ul2"><li class="checked simple-checklist--item"><p data-block-id="p3">done</p></li></ul>',
         ),
       );
       expect(checked.data).not.toContain("&lt;ul");
@@ -243,8 +243,10 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(
         '- [x] <script>alert("x")</script> & 1 < 2',
       );
-      expect(encoded.data).toContain('<ul class="simple-checklist">');
-      expect(encoded.data).toContain('<li class="checked simple-checklist--item"><p>');
+      expect(encoded.data).toContain('<ul class="simple-checklist" data-block-id="ul2">');
+      expect(encoded.data).toContain(
+        '<li class="checked simple-checklist--item"><p data-block-id="p3">',
+      );
       expect(encoded.data).toContain("&lt;script&gt;");
       expect(encoded.data).toContain("&amp;");
       expect(encoded.data).toContain("&quot;");
@@ -255,27 +257,34 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       const markdown =
         "- [ ] parent\n" + "\t- [ ] child A\n" + "\t- [x] child B\n" + "\t\t- [ ] grandchild\n";
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(markdown);
-      const inner = encoded.data.replace(/^<div data-type="document">/, "").replace(/<\/div>$/, "");
-      const ulOpens = inner.match(/<ul class="simple-checklist">/g) ?? [];
+      const inner = encoded.data
+        .replace(/^<div data-type="document"(?: data-block-id="[^"]*")?>/, "")
+        .replace(/<\/div>$/, "");
+      const ulOpens =
+        inner.match(/<ul class="simple-checklist"(?: data-block-id="[^"]*")?>/g) ?? [];
       const ulCloses = inner.match(/<\/ul>/g) ?? [];
       expect(ulOpens.length).toBe(3);
       expect(ulCloses.length).toBe(3);
       expect(inner).toContain(
-        '<li class="simple-checklist--item"><p>parent</p><ul class="simple-checklist">',
+        '<li class="simple-checklist--item"><p data-block-id="p3">parent</p><ul class="simple-checklist" data-block-id="ul4">',
       );
-      expect(inner).toContain('<li class="simple-checklist--item"><p>child A</p></li>');
       expect(inner).toContain(
-        '<li class="checked simple-checklist--item"><p>child B</p><ul class="simple-checklist">',
+        '<li class="simple-checklist--item"><p data-block-id="p5">child A</p></li>',
       );
-      expect(inner).toContain('<li class="simple-checklist--item"><p>grandchild</p></li>');
-      const parentLiOpen = inner.indexOf('<li class="simple-checklist--item"><p>parent');
+      expect(inner).toContain(
+        '<li class="checked simple-checklist--item"><p data-block-id="p6">child B</p><ul class="simple-checklist" data-block-id="ul7">',
+      );
+      expect(inner).toContain(
+        '<li class="simple-checklist--item"><p data-block-id="p8">grandchild</p></li>',
+      );
+      const parentLiOpen = inner.indexOf('<li class="simple-checklist--item">');
       const parentLiClose = inner.indexOf("</li>", parentLiOpen);
-      const parentChildUlOpen = inner.indexOf('<ul class="simple-checklist">', parentLiOpen);
+      const parentChildUlOpen = inner.indexOf('<ul class="simple-checklist"', parentLiOpen);
       expect(parentChildUlOpen).toBeGreaterThan(parentLiOpen);
       expect(parentChildUlOpen).toBeLessThan(parentLiClose);
-      const childBOpen = inner.indexOf('<li class="checked simple-checklist--item"><p>child B');
+      const childBOpen = inner.indexOf('<li class="checked simple-checklist--item">');
       const childBClose = inner.indexOf("</li>", childBOpen);
-      const grandchildUlOpen = inner.indexOf('<ul class="simple-checklist">', childBOpen);
+      const grandchildUlOpen = inner.indexOf('<ul class="simple-checklist"', childBOpen);
       expect(grandchildUlOpen).toBeGreaterThan(childBOpen);
       expect(grandchildUlOpen).toBeLessThan(childBClose);
     });
@@ -284,18 +293,23 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       const markdown =
         "- [ ] parent\n" + "    - [ ] space-child\n" + "        - [ ] space-grandchild\n";
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(markdown);
-      const inner = encoded.data.replace(/^<div data-type="document">/, "").replace(/<\/div>$/, "");
-      const ulOpens = inner.match(/<ul class="simple-checklist">/g) ?? [];
+      const inner = encoded.data
+        .replace(/^<div data-type="document"(?: data-block-id="[^"]*")?>/, "")
+        .replace(/<\/div>$/, "");
+      const ulOpens =
+        inner.match(/<ul class="simple-checklist"(?: data-block-id="[^"]*")?>/g) ?? [];
       const ulCloses = inner.match(/<\/ul>/g) ?? [];
       expect(ulOpens.length).toBe(3);
       expect(ulCloses.length).toBe(3);
       expect(inner).toContain(
-        '<li class="simple-checklist--item"><p>space-child</p><ul class="simple-checklist">',
+        '<li class="simple-checklist--item"><p data-block-id="p5">space-child</p><ul class="simple-checklist" data-block-id="ul6">',
       );
-      expect(inner).toContain('<li class="simple-checklist--item"><p>space-grandchild</p></li>');
-      const parentLiOpen = inner.indexOf('<li class="simple-checklist--item"><p>parent');
+      expect(inner).toContain(
+        '<li class="simple-checklist--item"><p data-block-id="p7">space-grandchild</p></li>',
+      );
+      const parentLiOpen = inner.indexOf('<li class="simple-checklist--item">');
       const parentLiClose = inner.indexOf("</li>", parentLiOpen);
-      const parentChildUlOpen = inner.indexOf('<ul class="simple-checklist">', parentLiOpen);
+      const parentChildUlOpen = inner.indexOf('<ul class="simple-checklist"', parentLiOpen);
       expect(parentChildUlOpen).toBeGreaterThan(parentLiOpen);
       expect(parentChildUlOpen).toBeLessThan(parentLiClose);
     });
@@ -303,37 +317,53 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
     it("renders nested task lists matching the input's two-space indentation", () => {
       const markdown = "- [ ] parent\n  - [x] space-child\n  - [ ] space-sibling\n";
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(markdown);
-      const inner = encoded.data.replace(/^<div data-type="document">/, "").replace(/<\/div>$/, "");
-      const ulOpens = inner.match(/<ul class="simple-checklist">/g) ?? [];
+      const inner = encoded.data
+        .replace(/^<div data-type="document"(?: data-block-id="[^"]*")?>/, "")
+        .replace(/<\/div>$/, "");
+      const ulOpens =
+        inner.match(/<ul class="simple-checklist"(?: data-block-id="[^"]*")?>/g) ?? [];
       const ulCloses = inner.match(/<\/ul>/g) ?? [];
       expect(ulOpens.length).toBe(2);
       expect(ulCloses.length).toBe(2);
       expect(inner).toContain(
-        '<li class="simple-checklist--item"><p>parent</p><ul class="simple-checklist">',
+        '<li class="simple-checklist--item"><p data-block-id="p3">parent</p><ul class="simple-checklist" data-block-id="ul4">',
       );
-      expect(inner).toContain('<li class="checked simple-checklist--item"><p>space-child</p></li>');
-      expect(inner).toContain('<li class="simple-checklist--item"><p>space-sibling</p></li>');
+      expect(inner).toContain(
+        '<li class="checked simple-checklist--item"><p data-block-id="p5">space-child</p></li>',
+      );
+      expect(inner).toContain(
+        '<li class="simple-checklist--item"><p data-block-id="p6">space-sibling</p></li>',
+      );
 
       const nativeTaskList = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(markdown, "task-list");
       expect(nativeTaskList.data).toContain(
-        '<li class="checklist--item"><p>parent</p><ul class="checklist">',
+        '<li class="checklist--item"><p data-block-id="p3">parent</p><ul class="checklist" data-block-id="ul4">',
       );
       expect(nativeTaskList.data).toContain(
-        '<li class="checked checklist--item"><p>space-child</p></li>',
+        '<li class="checked checklist--item"><p data-block-id="p5">space-child</p></li>',
       );
     });
 
     it("treats partial space indentation (fewer than four spaces) as a top-level sibling", () => {
       const markdown = "- [ ] parent\n   - [ ] ambiguous\n";
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(markdown);
-      const inner = encoded.data.replace(/^<div data-type="document">/, "").replace(/<\/div>$/, "");
-      const ulOpens = inner.match(/<ul class="simple-checklist">/g) ?? [];
+      const inner = encoded.data
+        .replace(/^<div data-type="document"(?: data-block-id="[^"]*")?>/, "")
+        .replace(/<\/div>$/, "");
+      const ulOpens =
+        inner.match(/<ul class="simple-checklist"(?: data-block-id="[^"]*")?>/g) ?? [];
       expect(ulOpens.length).toBe(1);
-      expect(inner).toContain('<li class="simple-checklist--item"><p>parent</p></li>');
-      expect(inner).toContain('<li class="simple-checklist--item"><p>ambiguous</p></li>');
-      const parentLiOpen = inner.indexOf('<li class="simple-checklist--item"><p>parent');
+      expect(inner).toContain(
+        '<li class="simple-checklist--item"><p data-block-id="p3">parent</p></li>',
+      );
+      expect(inner).toContain(
+        '<li class="simple-checklist--item"><p data-block-id="p4">ambiguous</p></li>',
+      );
+      const parentLiOpen = inner.indexOf('<li class="simple-checklist--item">');
       const parentLiClose = inner.indexOf("</li>", parentLiOpen);
-      const siblingLiOpen = inner.indexOf('<li class="simple-checklist--item"><p>ambiguous');
+      const siblingLiOpen = inner.indexOf(
+        '<li class="simple-checklist--item"><p data-block-id="p4">ambiguous',
+      );
       expect(siblingLiOpen).toBeGreaterThan(parentLiClose);
     });
 
@@ -350,7 +380,7 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
   describe("Wave 1 detect/render parity regressions (found by independent review)", () => {
     const rendersTo = (markdown: string, expected: string) => {
       expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(markdown).data).toBe(
-        `<div data-type="document">${expected}</div>`,
+        `<div data-type="document" data-block-id="div1">${expected}</div>`,
       );
     };
 
@@ -358,7 +388,7 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       const observed = detectMarkdownConstructs("a | b", MAX_BYTES);
       expect(observed).not.toContain("markdown-table");
       expect(observed).toContain("paragraph");
-      rendersTo("a | b", "<p>a | b</p>");
+      rendersTo("a | b", '<p data-block-id="p2">a | b</p>');
     });
 
     it("refuses (does not silently downgrade) a header whose separator column count differs", () => {
@@ -371,12 +401,15 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
     it("splits two adjacent fenced code blocks with no blank line between them", () => {
       rendersTo(
         "```js\ncode1\n```\n```py\ncode2\n```",
-        '<pre><code class="language-js">code1</code></pre><pre><code class="language-py">code2</code></pre>',
+        '<pre data-block-id="pre2"><code class="language-js">code1</code></pre><pre data-block-id="pre3"><code class="language-py">code2</code></pre>',
       );
     });
 
     it("isolates a fenced code block immediately followed by text with no blank line", () => {
-      rendersTo("```\ncode\n```\nafter", "<pre><code>code</code></pre><p>after</p>");
+      rendersTo(
+        "```\ncode\n```\nafter",
+        '<pre data-block-id="pre2"><code>code</code></pre><p data-block-id="p3">after</p>',
+      );
     });
 
     it("refuses a fence-shaped opener with trailing text rather than guessing what it meant", () => {
@@ -397,20 +430,20 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       ).not.toThrow();
       rendersTo(
         "```html\n<b>not bold</b>\n```",
-        '<pre><code class="language-html">&lt;b&gt;not bold&lt;/b&gt;</code></pre>',
+        '<pre data-block-id="pre2"><code class="language-html">&lt;b&gt;not bold&lt;/b&gt;</code></pre>',
       );
     });
 
     it("does not treat a horizontal rule with surrounding whitespace as one", () => {
       const observed = detectMarkdownConstructs("  ---  ", MAX_BYTES);
       expect(observed).not.toContain("horizontal-rule");
-      rendersTo("  ---  ", "<p>  ---  </p>");
+      rendersTo("  ---  ", '<p data-block-id="p2">  ---  </p>');
     });
 
     it("isolates a horizontal rule with no blank lines around it", () => {
       rendersTo(
         "above\n---\nbelow",
-        '<p>above</p><hr style="display:block;border:0;border-top:1px solid currentColor;height:0;margin:1em 0" /><p>below</p>',
+        '<p data-block-id="p2">above</p><hr style="display:block;border:0;border-top:1px solid currentColor;height:0;margin:1em 0"/><p data-block-id="p3">below</p>',
       );
     });
 
@@ -418,14 +451,17 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       const observed = detectMarkdownConstructs("plain\n> quote", MAX_BYTES);
       expect(observed).toContain("paragraph");
       expect(observed).toContain("blockquote");
-      rendersTo("plain\n> quote", "<p>plain</p><blockquote><p>quote</p></blockquote>");
+      rendersTo(
+        "plain\n> quote",
+        '<p data-block-id="p2">plain</p><blockquote data-block-id="blockquote3"><p data-block-id="p4">quote</p></blockquote>',
+      );
     });
 
     it("keeps ordinary prose containing a pipe as one paragraph (round 2 finding)", () => {
       const observed = detectMarkdownConstructs("left\nx | y\nright", MAX_BYTES);
       expect(observed).not.toContain("markdown-table");
       expect(observed).toContain("paragraph");
-      rendersTo("left\nx | y\nright", "<p>left<br />x | y<br />right</p>");
+      rendersTo("left\nx | y\nright", '<p data-block-id="p2">left<br/>x | y<br/>right</p>');
     });
 
     it("treats an escaped pipe in a table cell as literal content, not a delimiter (round 2 finding)", () => {
@@ -459,14 +495,14 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
     });
 
     it("preserves a literal tab inside a fenced code block body (round 3 finding)", () => {
-      rendersTo("```\na\tb\n```", "<pre><code>a\tb</code></pre>");
+      rendersTo("```\na\tb\n```", '<pre data-block-id="pre2"><code>a\tb</code></pre>');
     });
 
     it("ends the table when a following line has no pipe at all, instead of swallowing it (round 4 finding)", () => {
       rendersTo(
         "a | b\n--- | ---\n- [ ] outside",
         "<table><thead><tr><th>a</th><th>b</th></tr></thead><tbody></tbody></table>" +
-          '<ul class="simple-checklist"><li class="simple-checklist--item"><p>outside</p></li></ul>',
+          '<ul class="simple-checklist" data-block-id="ul2"><li class="simple-checklist--item"><p data-block-id="p3">outside</p></li></ul>',
       );
     });
 
@@ -508,7 +544,7 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       const markdown = "| A | B |\n| :- | -: |\n| 1 | 2 |";
       const observed = detectMarkdownConstructs(markdown, MAX_BYTES);
       expect(observed).not.toContain("markdown-table");
-      rendersTo(markdown, "<p>| A | B |<br />| :- | -: |<br />| 1 | 2 |</p>");
+      rendersTo(markdown, '<p data-block-id="p2">| A | B |<br/>| :- | -: |<br/>| 1 | 2 |</p>');
     });
 
     it("refuses input containing a lone (unpaired) UTF-16 surrogate (round 6 finding)", () => {
@@ -556,13 +592,13 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
   });
 
   describe("Wave 1 native block rendering (horizontal rule, code block, blockquote, table)", () => {
-    const wrap = (inner: string) => `<div data-type="document">${inner}</div>`;
+    const wrap = (inner: string) => `<div data-type="document" data-block-id="div1">${inner}</div>`;
 
     it("renders a horizontal rule with an explicit visible rule style", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("above\n\n---\n\nbelow");
       expect(encoded.data).toBe(
         wrap(
-          '<p>above</p><hr style="display:block;border:0;border-top:1px solid currentColor;height:0;margin:1em 0" /><p>below</p>',
+          '<p data-block-id="p2">above</p><hr style="display:block;border:0;border-top:1px solid currentColor;height:0;margin:1em 0"/><p data-block-id="p3">below</p>',
         ),
       );
     });
@@ -573,26 +609,32 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       );
       expect(encoded.data).toBe(
         wrap(
-          '<pre><code class="language-js">const x = &quot;&lt;b&gt;*not bold*&lt;/b&gt;&quot;;</code></pre>',
+          '<pre data-block-id="pre2"><code class="language-js">const x = &quot;&lt;b&gt;*not bold*&lt;/b&gt;&quot;;</code></pre>',
         ),
       );
     });
 
     it("renders a fenced code block without a language tag", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("```\nplain\n```");
-      expect(encoded.data).toBe(wrap("<pre><code>plain</code></pre>"));
+      expect(encoded.data).toBe(wrap('<pre data-block-id="pre2"><code>plain</code></pre>'));
     });
 
     it("renders a blockquote with inline marks applied", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("> a **bold** quote");
       expect(encoded.data).toBe(
-        wrap("<blockquote><p>a <strong>bold</strong> quote</p></blockquote>"),
+        wrap(
+          '<blockquote data-block-id="blockquote2"><p data-block-id="p3">a <strong>bold</strong> quote</p></blockquote>',
+        ),
       );
     });
 
     it("renders a multi-line blockquote as one blockquote with <br /> between lines", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("> line one\n> line two");
-      expect(encoded.data).toBe(wrap("<blockquote><p>line one<br />line two</p></blockquote>"));
+      expect(encoded.data).toBe(
+        wrap(
+          '<blockquote data-block-id="blockquote2"><p data-block-id="p3">line one<br/>line two</p></blockquote>',
+        ),
+      );
     });
 
     it("renders a Markdown table as a native table", () => {
@@ -634,7 +676,11 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
         storedData: base.data,
         markdownFragment: "> a quote",
       });
-      expect(appended.data).toBe(wrap("<h1>Title</h1><blockquote><p>a quote</p></blockquote>"));
+      expect(appended.data).toBe(
+        wrap(
+          '<h1 data-block-id="h12">Title</h1><blockquote data-block-id="blockquote3"><p data-block-id="p4">a quote</p></blockquote>',
+        ),
+      );
     });
 
     it.each(["simple-checklist", "task-list"] as const)(
@@ -648,8 +694,8 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
           listKind,
         });
         expect(appended.data.match(/<ul /g)).toHaveLength(1);
-        expect(appended.data).toContain("<p>first</p></li><li");
-        expect(appended.data).toContain("<p>second</p>");
+        expect(appended.data).toContain('<p data-block-id="p3">first</p></li><li');
+        expect(appended.data).toContain('<p data-block-id="p4">second</p>');
       },
     );
 
@@ -662,8 +708,12 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
         markdownFragment: "- [ ] new",
         listKind: "simple-checklist",
       });
-      expect(appended.data.startsWith(storedData.slice(0, -"</div>".length))).toBe(true);
-      expect(appended.data.endsWith("<p>new</p></li></ul></div>")).toBe(true);
+      expect(
+        appended.data.startsWith(
+          '<div data-type="document" data-block-id="div1"><ul class="simple-checklist" data-block-id="ul2"><li class="simple-checklist--item"><p data-block-id="p3">outer</p><ul class="simple-checklist" data-block-id="ul4"><li class="simple-checklist--item"><p data-block-id="p5">inner</p></li></ul></li></ul>',
+        ),
+      ).toBe(true);
+      expect(appended.data.endsWith('<p data-block-id="p7">new</p></li></ul></div>')).toBe(true);
       expect(appended.data.match(/<ul /g)).toHaveLength(3);
     });
 
@@ -683,8 +733,8 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       expect(appended.data.match(/<ul /g)).toHaveLength(1);
       expect(appended.data).toContain('<ul class="' + ul + '" data-block-id="ul2">');
       expect(appended.data).toContain('<p data-block-id="p4">b</p></li><li');
-      expect(appended.data).toContain("<p>c</p>");
-      expect(appended.data).toContain("<p>d</p>");
+      expect(appended.data).toContain('<p data-block-id="p5">c</p>');
+      expect(appended.data).toContain('<p data-block-id="p6">d</p>');
       expect(appended.data.endsWith("</ul></div>")).toBe(true);
     });
 
@@ -734,8 +784,8 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
         listKind: "simple-checklist",
       });
       expect(appended.data.match(/<ul /g)).toHaveLength(2);
-      expect(appended.data.indexOf("<p>after</p>")).toBeLessThan(
-        appended.data.indexOf("<p>new</p>"),
+      expect(appended.data.indexOf('<p data-block-id="p4">after</p>')).toBeLessThan(
+        appended.data.indexOf('<p data-block-id="p6">new</p>'),
       );
     });
 
@@ -748,7 +798,11 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
         markdownFragment: "- [ ] new",
         listKind: "simple-checklist",
       });
-      expect(appended.data.startsWith(storedData)).toBe(true);
+      expect(
+        appended.data.startsWith(
+          '<ul class="simple-checklist" data-block-id="ul1"><li class="simple-checklist--item"><p data-block-id="p2">a</p></li></ul>',
+        ),
+      ).toBe(true);
       expect(appended.data.match(/<ul /g)).toHaveLength(2);
     });
 
@@ -760,19 +814,23 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
         storedData,
         markdownFragment: "- [ ] new",
       });
-      expect(appended.data.startsWith(storedData.slice(0, storedData.indexOf("<ul")))).toBe(true);
+      expect(
+        appended.data.startsWith(
+          '<div data-type="document" data-block-id="div1"><h1 data-x="keep" data-block-id="h12">title</h1>',
+        ),
+      ).toBe(true);
       expect(appended.data.match(/<ul /g)).toHaveLength(2);
     });
   });
 
   describe("listKind intent — explicit simple-checklist vs task-list", () => {
-    const wrap = (inner: string) => `<div data-type="document">${inner}</div>`;
+    const wrap = (inner: string) => `<div data-type="document" data-block-id="div1">${inner}</div>`;
 
     it("defaults to simple-checklist HTML when listKind is omitted", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- [x] done");
       expect(encoded.data).toBe(
         wrap(
-          '<ul class="simple-checklist"><li class="checked simple-checklist--item"><p>done</p></li></ul>',
+          '<ul class="simple-checklist" data-block-id="ul2"><li class="checked simple-checklist--item"><p data-block-id="p3">done</p></li></ul>',
         ),
       );
       // The simple-checklist output must not contain the rich
@@ -787,7 +845,7 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- [x] done", "simple-checklist");
       expect(encoded.data).toBe(
         wrap(
-          '<ul class="simple-checklist"><li class="checked simple-checklist--item"><p>done</p></li></ul>',
+          '<ul class="simple-checklist" data-block-id="ul2"><li class="checked simple-checklist--item"><p data-block-id="p3">done</p></li></ul>',
         ),
       );
     });
@@ -795,7 +853,9 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
     it("emits rich Notesnook checklist HTML when listKind is 'task-list'", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- [x] done", "task-list");
       expect(encoded.data).toBe(
-        wrap('<ul class="checklist"><li class="checked checklist--item"><p>done</p></li></ul>'),
+        wrap(
+          '<ul class="checklist" data-block-id="ul2"><li class="checked checklist--item"><p data-block-id="p3">done</p></li></ul>',
+        ),
       );
       expect(encoded.data).not.toContain("simple-checklist");
       expect(encoded.data).not.toContain("simple-checklist--item");
@@ -806,11 +866,13 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       const task = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- [ ] todo", "task-list");
       expect(simple.data).toBe(
         wrap(
-          '<ul class="simple-checklist"><li class="simple-checklist--item"><p>todo</p></li></ul>',
+          '<ul class="simple-checklist" data-block-id="ul2"><li class="simple-checklist--item"><p data-block-id="p3">todo</p></li></ul>',
         ),
       );
       expect(task.data).toBe(
-        wrap('<ul class="checklist"><li class="checklist--item"><p>todo</p></li></ul>'),
+        wrap(
+          '<ul class="checklist" data-block-id="ul2"><li class="checklist--item"><p data-block-id="p3">todo</p></li></ul>',
+        ),
       );
     });
 
@@ -820,19 +882,23 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       const task = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(markdown, "task-list");
       // Every <ul> in the simple variant uses simple-checklist; every <ul>
       // in the task-list variant uses checklist. Nested children inherit.
-      const simpleUl = (simple.data.match(/<ul class="[^"]+">/g) ?? []).map((s) => s.trim());
-      const taskUl = (task.data.match(/<ul class="[^"]+">/g) ?? []).map((s) => s.trim());
+      const simpleUl = (simple.data.match(/<ul class="[^"]+"[^>]*>/g) ?? []).map((s) => s.trim());
+      const taskUl = (task.data.match(/<ul class="[^"]+"[^>]*>/g) ?? []).map((s) => s.trim());
       expect(simpleUl.length).toBeGreaterThan(0);
-      expect(simpleUl.every((tag) => tag === '<ul class="simple-checklist">')).toBe(true);
+      expect(simpleUl.every((tag) => tag.startsWith('<ul class="simple-checklist"'))).toBe(true);
       expect(taskUl.length).toBeGreaterThan(0);
-      expect(taskUl.every((tag) => tag === '<ul class="checklist">')).toBe(true);
+      expect(taskUl.every((tag) => tag.startsWith('<ul class="checklist"'))).toBe(true);
       expect(simple.data).toContain('<li class="simple-checklist--item">');
       expect(task.data).toContain('<li class="checklist--item">');
-      expect(simple.data).toContain('<li class="checked simple-checklist--item"><p>child</p>');
-      expect(task.data).toContain('<li class="checked checklist--item"><p>child</p>');
+      expect(simple.data).toContain(
+        '<li class="checked simple-checklist--item"><p data-block-id="p5">child</p>',
+      );
+      expect(task.data).toContain(
+        '<li class="checked checklist--item"><p data-block-id="p5">child</p>',
+      );
     });
 
-    it("appends a listKind-aware block without altering the stored bytes ahead of it", () => {
+    it("appends a listKind-aware block without altering the stored content ahead of it (apart from block ids)", () => {
       const storedType = "tiptap" as const;
       const storedData = '<div data-type="document"><h1>title</h1></div>';
       const nextSimple = DETERMINISTIC_MARKDOWN_CODEC.appendMarkdownToStoredContent({
@@ -847,14 +913,14 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
         listKind: "task-list",
       });
       expect(nextSimple.data).toContain(
-        '<ul class="simple-checklist"><li class="checked simple-checklist--item"><p>done</p></li></ul>',
+        '<ul class="simple-checklist" data-block-id="ul3"><li class="checked simple-checklist--item"><p data-block-id="p4">done</p></li></ul>',
       );
       expect(nextTask.data).toContain(
-        '<ul class="checklist"><li class="checked checklist--item"><p>done</p></li></ul>',
+        '<ul class="checklist" data-block-id="ul3"><li class="checked checklist--item"><p data-block-id="p4">done</p></li></ul>',
       );
-      // The pre-existing title must be preserved byte-for-byte.
-      expect(nextSimple.data).toContain("<h1>title</h1>");
-      expect(nextTask.data).toContain("<h1>title</h1>");
+      // The pre-existing title must be preserved apart from its block id.
+      expect(nextSimple.data).toContain('<h1 data-block-id="h12">title</h1>');
+      expect(nextTask.data).toContain('<h1 data-block-id="h12">title</h1>');
     });
 
     it.each([
@@ -871,7 +937,7 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
         const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(body);
         expect(encoded.data).toBe(
           wrap(
-            `<ul class="${ul}"><li class="${item}"><p>one</p></li><li class="${item}"><p>two</p></li></ul><p>Status.</p>`,
+            `<ul class="${ul}" data-block-id="ul2"><li class="${item}"><p data-block-id="p3">one</p></li><li class="${item}"><p data-block-id="p4">two</p></li></ul><p data-block-id="p5">Status.</p>`,
           ),
         );
         expect(encoded.data).not.toContain(":::");
@@ -884,7 +950,9 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
       const body = ":::nookbridge list task-list\n- [ ] one\n\n:::";
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(body);
       expect(encoded.data).toBe(
-        wrap('<ul class="checklist"><li class="checklist--item"><p>one</p></li></ul>'),
+        wrap(
+          '<ul class="checklist" data-block-id="ul2"><li class="checklist--item"><p data-block-id="p3">one</p></li></ul>',
+        ),
       );
       expect(encoded.data).not.toContain(":::");
       expect(encoded.data).not.toContain("\\");
@@ -915,7 +983,7 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
   });
 
   describe("inline mark rendering (P1-7 follow-up)", () => {
-    const wrap = (inner: string) => `<div data-type="document">${inner}</div>`;
+    const wrap = (inner: string) => `<div data-type="document" data-block-id="div1">${inner}</div>`;
 
     // The gate treats `**bold**`, `*italic*` and `` `code` `` as supported
     // constructs, so the renderer has to emit the tags the projection maps
@@ -924,32 +992,34 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
     // a lie: the note would be created carrying literal asterisks.
     it("renders bold as the tag the projection reads back", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("a **bold** word");
-      expect(encoded.data).toBe(wrap("<p>a <strong>bold</strong> word</p>"));
+      expect(encoded.data).toBe(wrap('<p data-block-id="p2">a <strong>bold</strong> word</p>'));
     });
 
     it("renders italic as the tag the projection reads back", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("a *slanted* word");
-      expect(encoded.data).toBe(wrap("<p>a <em>slanted</em> word</p>"));
+      expect(encoded.data).toBe(wrap('<p data-block-id="p2">a <em>slanted</em> word</p>'));
     });
 
     it("renders code as the tag the projection reads back", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("call `now()` here");
-      expect(encoded.data).toBe(wrap("<p>call <code>now()</code> here</p>"));
+      expect(encoded.data).toBe(wrap('<p data-block-id="p2">call <code>now()</code> here</p>'));
     });
 
     it("leaves emphasis markers inside a code span literal", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("`a *b* c`");
-      expect(encoded.data).toBe(wrap("<p><code>a *b* c</code></p>"));
+      expect(encoded.data).toBe(wrap('<p data-block-id="p2"><code>a *b* c</code></p>'));
     });
 
     it("still escapes text that is not an inline mark", () => {
       const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("a & b");
-      expect(encoded.data).toBe(wrap("<p>a &amp; b</p>"));
+      expect(encoded.data).toBe(wrap('<p data-block-id="p2">a &amp; b</p>'));
     });
 
     it("renders marks inside list items and checklist items", () => {
       const list = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- **bold** item");
-      expect(list.data).toBe(wrap("<ul><li><strong>bold</strong> item</li></ul>"));
+      expect(list.data).toBe(
+        wrap('<ul data-block-id="ul2"><li><strong>bold</strong> item</li></ul>'),
+      );
 
       const checklist = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- [x] **bold** done");
       expect(checklist.data).toContain("<strong>bold</strong> done");
@@ -961,10 +1031,10 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
     // renderer would leave literal.
     it("leaves space-flanked asterisks literal", () => {
       expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("2 * 3 * 4").data).toBe(
-        wrap("<p>2 * 3 * 4</p>"),
+        wrap('<p data-block-id="p2">2 * 3 * 4</p>'),
       );
       expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("a ** b ** c").data).toBe(
-        wrap("<p>a ** b ** c</p>"),
+        wrap('<p data-block-id="p2">a ** b ** c</p>'),
       );
       expect(detectMarkdownConstructs("2 * 3 * 4", MAX_BYTES)).not.toContain("inline-italic");
       expect(detectMarkdownConstructs("a ** b ** c", MAX_BYTES)).not.toContain("inline-bold");
@@ -973,10 +1043,10 @@ describe("notesnook-write-codec — fidelity gate (P1-7)", () => {
 
     it("lets emphasis wrap a code span", () => {
       expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("a *`code`* b").data).toBe(
-        wrap("<p>a <em><code>code</code></em> b</p>"),
+        wrap('<p data-block-id="p2">a <em><code>code</code></em> b</p>'),
       );
       expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("a **`code`** b").data).toBe(
-        wrap("<p>a <strong><code>code</code></strong> b</p>"),
+        wrap('<p data-block-id="p2">a <strong><code>code</code></strong> b</p>'),
       );
     });
   });

@@ -827,7 +827,9 @@ export class NotesnookWriteAdapter {
         // applied the editor's Markdown, and re-encoded it so untouched
         // opaque subtrees survive byte-for-byte.  Re-running the Markdown
         // codec here would destroy them, so the envelope is written
-        // verbatim and re-pinned to the note's existing slot type.
+        // verbatim and re-pinned to the note's existing slot type.  The
+        // production caller encodes through the native serializer, whose
+        // fresh runs already carry block ids (issue #366).
         // Verbatim, but not unmeasured: this envelope is supplied by the
         // caller, so it is the one content channel the codec never sees.
         preparedContent = assertAdmittedRow({
@@ -896,7 +898,11 @@ export class NotesnookWriteAdapter {
         if (isReadOnlyProjectionEcho || headerlessEcho === "exact") {
           // The caller returned bytes the reader just produced; retain the
           // stored document verbatim.  This also preserves data-block-id and
-          // list-item `<p>` wrappers the legacy codec would rewrite.
+          // list-item `<p>` wrappers the legacy codec would rewrite.  Echo is
+          // a retention path, not a producer: it writes back exactly what was
+          // stored, so an id-less row stays in the accepted residual class
+          // (core rewrites it once on first read) rather than being rewritten
+          // here under a byte-identical no-op contract.
           preparedContent = { type: stored.type, data: stored.data };
         } else if (claimsVersionedFormat || isHeaderlessVersioned) {
           // Versioned input is a distinct, fail-closed representation. Never
@@ -2011,6 +2017,9 @@ function encodeVersionedCreate(content: string, plan: CreateNotePlan): Notesnook
       readBack,
     ];
     if (!fitsResponsePreflight(charged)) throw new Error("reader limit");
+    // The serializer's emit bound already measures the id-carrying form
+    // (fresh runs carry block ids, issue #366), at the same bound value
+    // `assertAdmittedRow` enforces on the other encoded paths.
     return stored;
   } catch {
     throw adapterError(

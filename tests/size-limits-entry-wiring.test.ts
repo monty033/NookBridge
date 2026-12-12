@@ -100,15 +100,18 @@ describe("modules take the registry entry they are supposed to take", () => {
       serializeNoteDocumentNative(decoded.document, { context: decoded.context, binding }),
     ).toThrowError(expect.objectContaining({ reason: "document_too_large" }));
 
-    // Rendering this shape hands back the input bytes — the equivalence the probe
-    // above depends on. Executed here at the same shape, one paragraph under the
-    // bound so the write succeeds: if rendering ever started adding bytes, this
-    // fails before the over-sized probe can quietly start measuring the wrong
-    // quantity.
-    const fits = Array.from({ length: 8 }, (_, i) => `<p>${"x".repeat(7_000)}${i}</p>`).join("");
+    // Rendering this shape hands back the input bytes plus core block ids —
+    // the equivalence the probe above depends on. Executed here at the same
+    // shape, one paragraph under the bound so the write succeeds: if
+    // rendering ever started adding bytes beyond the ids, this fails before
+    // the over-sized probe can quietly start measuring the wrong quantity.
+    const fits = Array.from(
+      { length: 8 },
+      (_, i) => `<p data-block-id="p${i + 2}">${"x".repeat(7_000)}${i}</p>`,
+    ).join("");
     const fitsEnvelope = {
       type: "tiptap" as const,
-      data: `<div data-type="document">${fits}</div>`,
+      data: `<div data-type="document" data-block-id="div1">${fits}</div>`,
     };
     expect(
       serializeNoteDocumentNative(decodeNoteDocumentNative(fitsEnvelope, binding).document, {

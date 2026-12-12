@@ -629,7 +629,7 @@ describe("nookctl write — create/append/update dispatch", () => {
     expect([...fake.notesById.values()].map((note) => note.title)).toEqual(["Acceptance"]);
     // The stored body is the codec output, not raw Markdown.
     const stored = [...fake.contentByNoteId.values()][0];
-    expect(stored?.data).toContain("<p>");
+    expect(stored?.data).toContain('<p data-block-id="p2">');
   });
 
   it("attaches an allowlisted notebook on create and refuses an unknown one", async () => {
@@ -654,7 +654,7 @@ describe("nookctl write — create/append/update dispatch", () => {
     expect(withoutNotebook.calls).not.toContain("notes.add");
   });
 
-  it("appends exactly one fragment and preserves the existing stored bytes", async () => {
+  it("appends exactly one fragment and preserves the existing stored content (apart from block ids)", async () => {
     const fake = createFakeDatabase({
       notes: [
         {
@@ -682,8 +682,8 @@ describe("nookctl write — create/append/update dispatch", () => {
       report: { operation: "append", localCommitted: true, remoteSynced: false, pendingSync: true },
     });
     const stored = fake.contentByNoteId.get("note-1");
-    expect(stored?.data.startsWith("<p>original</p>")).toBe(true);
-    expect(stored?.data.match(/<p>/g)?.length).toBe(2);
+    expect(stored?.data.startsWith('<p data-block-id="p1">original</p>')).toBe(true);
+    expect(stored?.data.match(/<p data-block-id=/g)?.length).toBe(2);
     expect(fake.calls).toContain("content.updateByNoteId");
     expect(stored?.synced).toBe(false);
   });
@@ -1207,24 +1207,28 @@ describe("Stage 4 deterministic markdown codec", () => {
   });
 
   it("renders the tiny supported block grammar deterministically", () => {
-    const wrap = (inner: string) => `<div data-type="document">${inner}</div>`;
+    const wrap = (inner: string) => `<div data-type="document" data-block-id="div1">${inner}</div>`;
     expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("# Title").data).toBe(
-      wrap("<h1>Title</h1>"),
+      wrap('<h1 data-block-id="h12">Title</h1>'),
     );
-    expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("## Sub").data).toBe(wrap("<h2>Sub</h2>"));
+    expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("## Sub").data).toBe(
+      wrap('<h2 data-block-id="h22">Sub</h2>'),
+    );
     expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("### Deep").data).toBe(
-      wrap("<h3>Deep</h3>"),
+      wrap('<h3 data-block-id="h32">Deep</h3>'),
     );
     expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- a\n- b").data).toBe(
-      wrap("<ul><li>a</li><li>b</li></ul>"),
+      wrap('<ul data-block-id="ul2"><li>a</li><li>b</li></ul>'),
     );
     expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("one\ntwo").data).toBe(
-      wrap("<p>one<br />two</p>"),
+      wrap('<p data-block-id="p2">one<br/>two</p>'),
     );
     expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("a\n\nb").data).toBe(
-      wrap("<p>a</p><p>b</p>"),
+      wrap('<p data-block-id="p2">a</p><p data-block-id="p3">b</p>'),
     );
-    expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("").data).toBe(wrap("<p></p>"));
+    expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("").data).toBe(
+      wrap('<p data-block-id="p2"></p>'),
+    );
     // Deterministic: identical input, identical output.
     expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("# T").data).toBe(
       DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("# T").data,
@@ -1232,13 +1236,15 @@ describe("Stage 4 deterministic markdown codec", () => {
   });
 
   it("renders Notesnook interactive task-list simple-checklist nodes", () => {
-    const wrap = (inner: string) => `<div data-type="document">${inner}</div>`;
+    const wrap = (inner: string) => `<div data-type="document" data-block-id="div1">${inner}</div>`;
     expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- [ ] todo").data).toBe(
-      wrap('<ul class="simple-checklist"><li class="simple-checklist--item"><p>todo</p></li></ul>'),
+      wrap(
+        '<ul class="simple-checklist" data-block-id="ul2"><li class="simple-checklist--item"><p data-block-id="p3">todo</p></li></ul>',
+      ),
     );
     expect(DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("- [x] done").data).toBe(
       wrap(
-        '<ul class="simple-checklist"><li class="checked simple-checklist--item"><p>done</p></li></ul>',
+        '<ul class="simple-checklist" data-block-id="ul2"><li class="checked simple-checklist--item"><p data-block-id="p3">done</p></li></ul>',
       ),
     );
   });
@@ -1247,8 +1253,10 @@ describe("Stage 4 deterministic markdown codec", () => {
     const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(
       '- [x] <script>alert("x")</script> & 1 < 2',
     );
-    expect(encoded.data).toContain('<ul class="simple-checklist">');
-    expect(encoded.data).toContain('<li class="checked simple-checklist--item"><p>');
+    expect(encoded.data).toContain('<ul class="simple-checklist" data-block-id="ul2">');
+    expect(encoded.data).toContain(
+      '<li class="checked simple-checklist--item"><p data-block-id="p3">',
+    );
     expect(encoded.data).not.toContain("&lt;ul");
     expect(encoded.data).not.toContain("&lt;li");
     expect(encoded.data).not.toContain("<script>");
@@ -1261,27 +1269,34 @@ describe("Stage 4 deterministic markdown codec", () => {
     const markdown =
       "- [ ] parent\n" + "\t- [ ] child A\n" + "\t- [x] child B\n" + "\t\t- [ ] grandchild\n";
     const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(markdown);
-    const inner = encoded.data.replace(/^<div data-type="document">/, "").replace(/<\/div>$/, "");
-    const ulOpens = (inner.match(/<ul class="simple-checklist">/g) ?? []).length;
+    const inner = encoded.data
+      .replace(/^<div data-type="document"(?: data-block-id="[^"]*")?>/, "")
+      .replace(/<\/div>$/, "");
+    const ulOpens = (inner.match(/<ul class="simple-checklist"(?: data-block-id="[^"]*")?>/g) ?? [])
+      .length;
     const ulCloses = (inner.match(/<\/ul>/g) ?? []).length;
     expect(ulOpens).toBe(3);
     expect(ulCloses).toBe(3);
     expect(inner).toContain(
-      '<li class="simple-checklist--item"><p>parent</p><ul class="simple-checklist">',
+      '<li class="simple-checklist--item"><p data-block-id="p3">parent</p><ul class="simple-checklist" data-block-id="ul4">',
     );
-    expect(inner).toContain('<li class="simple-checklist--item"><p>child A</p></li>');
     expect(inner).toContain(
-      '<li class="checked simple-checklist--item"><p>child B</p><ul class="simple-checklist">',
+      '<li class="simple-checklist--item"><p data-block-id="p5">child A</p></li>',
     );
-    expect(inner).toContain('<li class="simple-checklist--item"><p>grandchild</p></li>');
-    const parentLiOpen = inner.indexOf('<li class="simple-checklist--item"><p>parent');
+    expect(inner).toContain(
+      '<li class="checked simple-checklist--item"><p data-block-id="p6">child B</p><ul class="simple-checklist" data-block-id="ul7">',
+    );
+    expect(inner).toContain(
+      '<li class="simple-checklist--item"><p data-block-id="p8">grandchild</p></li>',
+    );
+    const parentLiOpen = inner.indexOf('<li class="simple-checklist--item">');
     const parentLiClose = inner.indexOf("</li>", parentLiOpen);
-    const parentChildUlOpen = inner.indexOf('<ul class="simple-checklist">', parentLiOpen);
+    const parentChildUlOpen = inner.indexOf('<ul class="simple-checklist"', parentLiOpen);
     expect(parentChildUlOpen).toBeGreaterThan(parentLiOpen);
     expect(parentChildUlOpen).toBeLessThan(parentLiClose);
-    const childBOpen = inner.indexOf('<li class="checked simple-checklist--item"><p>child B');
+    const childBOpen = inner.indexOf('<li class="checked simple-checklist--item">');
     const childBClose = inner.indexOf("</li>", childBOpen);
-    const grandchildUlOpen = inner.indexOf('<ul class="simple-checklist">', childBOpen);
+    const grandchildUlOpen = inner.indexOf('<ul class="simple-checklist"', childBOpen);
     expect(grandchildUlOpen).toBeGreaterThan(childBOpen);
     expect(grandchildUlOpen).toBeLessThan(childBClose);
   });
@@ -1290,36 +1305,43 @@ describe("Stage 4 deterministic markdown codec", () => {
     const markdown =
       "- [ ] parent\n" + "    - [ ] space-child\n" + "        - [ ] space-grandchild\n";
     const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(markdown);
-    const inner = encoded.data.replace(/^<div data-type="document">/, "").replace(/<\/div>$/, "");
-    const ulOpens = (inner.match(/<ul class="simple-checklist">/g) ?? []).length;
+    const inner = encoded.data
+      .replace(/^<div data-type="document"(?: data-block-id="[^"]*")?>/, "")
+      .replace(/<\/div>$/, "");
+    const ulOpens = (inner.match(/<ul class="simple-checklist"(?: data-block-id="[^"]*")?>/g) ?? [])
+      .length;
     const ulCloses = (inner.match(/<\/ul>/g) ?? []).length;
     expect(ulOpens).toBe(3);
     expect(ulCloses).toBe(3);
     expect(inner).toContain(
-      '<li class="simple-checklist--item"><p>space-child</p><ul class="simple-checklist">',
+      '<li class="simple-checklist--item"><p data-block-id="p5">space-child</p><ul class="simple-checklist" data-block-id="ul6">',
     );
-    expect(inner).toContain('<li class="simple-checklist--item"><p>space-grandchild</p></li>');
-    const parentLiOpen = inner.indexOf('<li class="simple-checklist--item"><p>parent');
+    expect(inner).toContain(
+      '<li class="simple-checklist--item"><p data-block-id="p7">space-grandchild</p></li>',
+    );
+    const parentLiOpen = inner.indexOf('<li class="simple-checklist--item">');
     const parentLiClose = inner.indexOf("</li>", parentLiOpen);
-    const parentChildUlOpen = inner.indexOf('<ul class="simple-checklist">', parentLiOpen);
+    const parentChildUlOpen = inner.indexOf('<ul class="simple-checklist"', parentLiOpen);
     expect(parentChildUlOpen).toBeGreaterThan(parentLiOpen);
     expect(parentChildUlOpen).toBeLessThan(parentLiClose);
   });
 
-  it("preserves stored bytes verbatim and appends exactly one block", () => {
+  it("preserves stored content and appends exactly one block (block ids assigned)", () => {
     const appended = DETERMINISTIC_MARKDOWN_CODEC.appendMarkdownToStoredContent({
       storedType: "html",
       storedData: "<p>kept &amp; intact</p>",
       markdownFragment: "added",
     });
     expect(appended.type).toBe("html");
-    expect(appended.data).toBe("<p>kept &amp; intact</p><p>added</p>");
+    expect(appended.data).toBe(
+      '<p data-block-id="p1">kept &amp; intact</p><p data-block-id="p2">added</p>',
+    );
   });
 
   it("emits fresh Tiptap content inside a self-contained document root", () => {
     const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("# Title\n\nbody");
     expect(encoded.type).toBe("tiptap");
-    expect(encoded.data.startsWith('<div data-type="document">')).toBe(true);
+    expect(encoded.data.startsWith('<div data-type="document" data-block-id="div1">')).toBe(true);
     expect(encoded.data.endsWith("</div>")).toBe(true);
   });
 
@@ -1331,8 +1353,10 @@ describe("Stage 4 deterministic markdown codec", () => {
       markdownFragment: "added body",
     });
     expect(appended.type).toBe("tiptap");
-    expect(appended.data).toBe('<div data-type="document"><h1>Title</h1><p>added body</p></div>');
-    const openCount = (appended.data.match(/<div data-type="document">/g) ?? []).length;
+    expect(appended.data).toBe(
+      '<div data-type="document" data-block-id="div1"><h1 data-block-id="h12">Title</h1><p data-block-id="p3">added body</p></div>',
+    );
+    const openCount = (appended.data.match(/<div data-type="document"[^>]*>/g) ?? []).length;
     const closeCount = (appended.data.match(/<\/div>/g) ?? []).length;
     expect(openCount).toBe(1);
     expect(closeCount).toBe(1);
@@ -1405,6 +1429,9 @@ describe("Stage 4 operator write source boundaries", () => {
     // the codec both re-exports the helper and uses it directly.
     expect(imports).toEqual(
       [
+        // Block-id assignment: a leaf pure-string module with no imports of
+        // its own, so it adds no capability to the codec's boundary.
+        "./block-ids.js",
         "./notesnook-write-adapter.js",
         "./notesnook-write-contract.js",
         "./notesnook-write-list-intent.js",

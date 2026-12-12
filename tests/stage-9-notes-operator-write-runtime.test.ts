@@ -473,7 +473,7 @@ describe("daemon operator write runtime", () => {
     expect(Buffer.from(f.state.content.data, "utf8")).toEqual(
       Buffer.from(
         wrap(
-          `<blockquote><p>after</p>${image}</blockquote><div data-type="callout" data-variant="warning"><p>callout</p>${embed}</div>`,
+          `<blockquote><p data-block-id="p1">after</p>${image}</blockquote><div data-type="callout" data-variant="warning"><p>callout</p>${embed}</div>`,
         ).data,
         "utf8",
       ),
@@ -508,7 +508,10 @@ describe("daemon operator write runtime", () => {
 
     expect(result.kind).toBe("edit");
     expect(Buffer.from(f.state.content.data, "utf8")).toEqual(
-      Buffer.from(wrap(`<p>after</p>${image}${attachment}${embed}`).data, "utf8"),
+      Buffer.from(
+        wrap(`<p data-block-id="p1">after</p>${image}${attachment}${embed}`).data,
+        "utf8",
+      ),
     );
   });
 
@@ -817,7 +820,10 @@ describe("daemon operator write runtime", () => {
     expect(further.kind).toBe("edit");
     expect(f.state.writes).toBe(3);
     expect(Buffer.from(f.state.content.data, "utf8")).toEqual(
-      Buffer.from(wrap(`<p>final</p>${image}${attachment}${embed}`).data, "utf8"),
+      Buffer.from(
+        wrap(`<p data-block-id="p1">final</p>${image}${attachment}${embed}`).data,
+        "utf8",
+      ),
     );
   });
 

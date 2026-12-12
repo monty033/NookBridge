@@ -141,6 +141,18 @@ release entries describe the supported boundary at the time of the release.
 
 ### Fixed
 
+- Bridge-written notes now carry Notesnook block ids (`data-block-id`) in core's
+  sequential scheme on every forward write path (create, update, append, and
+  the native/versioned emit behind operator edits), so reading a
+  bridge-written note no longer makes core's `preProcess` rewrite and persist
+  the row on the main thread (issue #366). Write admission now measures the
+  id-carrying stored form — the form that is actually pushed — so the
+  effective capacity of the unchanged 262,144-byte bound shrinks by the id
+  overhead (about 19% on flat prose, and more on documents made of many tiny
+  blocks). Rows already stored without ids (legacy bridge rows and other
+  clients' id-less rows) are still rewritten once by core on first read; that
+  residual cost is unchanged. Blocks preserved verbatim from an existing note
+  keep their original bytes; only freshly rendered blocks gain ids.
 - The systemd installer created `/var/lib/nookbridge` mode 0750 while the unit it
   installs declares `StateDirectoryMode=0700`, so a fresh install's state
   directory changed mode at the first service start. The installer now writes
