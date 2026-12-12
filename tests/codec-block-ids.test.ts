@@ -19,7 +19,10 @@
  */
 
 import { Buffer } from "node:buffer";
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { SqliteDialect } from "@streetwriters/kysely";
 import Database from "better-sqlite3-multiple-ciphers";
@@ -365,6 +368,56 @@ describe("block-id parity — legacy codec vs core insertBlockIds", () => {
     expect(out).toContain("<!-- kept -->");
     expect(out).toContain('<p title="a>b" data-block-id="p1">x</p>');
   });
+
+  it("never numbers tag-shaped text inside script (review case), exactly as core", () => {
+    const html = '<script>var s="<p>x</p>";</script><p>after</p>';
+    expect(withBlockIds(html)).toBe(
+      '<script>var s="<p>x</p>";</script><p data-block-id="p1">after</p>',
+    );
+    expect(withBlockIds(html)).toBe(coreInsertBlockIds(html));
+  });
+
+  it("never numbers tag-shaped text inside style, exactly as core", () => {
+    const html = '<style>.a{content:"<p>x</p>"}</style><p>after</p>';
+    expect(withBlockIds(html)).toBe(
+      '<style>.a{content:"<p>x</p>"}</style><p data-block-id="p1">after</p>',
+    );
+    expect(withBlockIds(html)).toBe(coreInsertBlockIds(html));
+  });
+
+  it("treats title as raw text and script/style case-insensitively, as core does", () => {
+    for (const html of [
+      "<title><p>x</p></title><p>after</p>",
+      '<SCRIPT>var s="<p>x</p>";</SCRIPT><p>after</p>',
+      '<Script type="text/javascript">var s="<p>x</p>";</Script><p>after</p>',
+    ]) {
+      expect(withBlockIds(html)).toBe(coreInsertBlockIds(html));
+      expect(withBlockIds(html)).toContain('<p data-block-id="p1">after</p>');
+    }
+  });
+
+  it("does not advance the counter for tags inside raw text", () => {
+    const html = "<p>before</p><script><p>in</p></script><p>after</p>";
+    expect(withBlockIds(html)).toBe(
+      '<p data-block-id="p1">before</p><script><p>in</p></script><p data-block-id="p2">after</p>',
+    );
+    expect(withBlockIds(html)).toBe(coreInsertBlockIds(html));
+  });
+
+  it("a self-closing script starts no raw run, as in core", () => {
+    const html = "<script/>after<script><p>x</p></script><p>real</p>";
+    expect(withBlockIds(html)).toBe(coreInsertBlockIds(html));
+    expect(withBlockIds(html)).toContain('<p data-block-id="p1">real</p>');
+  });
+
+  it("textarea is not raw text in core's parser: tags inside are numbered, as core numbers them", () => {
+    // The raw-text set was checked against vendored core (htmlparser2):
+    // script/style/title are raw; textarea content is parsed as markup.
+    const html = "<textarea><p>x</p></textarea><p>after</p>";
+    expect(withBlockIds(html)).toBe(coreInsertBlockIds(html));
+    expect(withBlockIds(html)).toContain('<p data-block-id="p1">x</p>');
+    expect(withBlockIds(html)).toContain('<p data-block-id="p2">after</p>');
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -458,6 +511,36 @@ describe("block-id parity — native serializer fresh emission vs core", () => {
     }).data;
     expect(out).toContain(preserved);
     expect(out).toContain('<p data-block-id="p1">after</p>');
+  });
+
+  it("direct-API corner (Finding 2): id-less preserved segments + only a fresh hr compose no substring", () => {
+    // Pins the documented precondition boundary: decoded from hand-built
+    // id-less bytes (not a findByNoteId snapshot), preserved segments carry
+    // no ids and the only fresh content is a horizontal rule (not a tagged
+    // element), so the composed row contains no "data-block-id" substring
+    // and core would rewrite it on first read. Production contexts cannot
+    // reach this shape (see the precondition test below); this pins the
+    // corner so the claim's boundary is executed, not just documented.
+    const idLess =
+      '<div data-type="document"><p><span style="color:red">Keep</span></p><p>before</p></div>';
+    const decoded = decodeNoteDocumentNative({ type: "tiptap", data: idLess }, binding);
+    const edited: NoteDocumentV1 = {
+      version: 1,
+      blocks: [decoded.document.blocks[0]!, { type: "horizontal-rule" }],
+    };
+    const out = serializeNoteDocumentNative(edited, {
+      context: decoded.context,
+      binding,
+    }).data;
+    expect(out).not.toContain("data-block-id");
+    expect(out).toContain('<p><span style="color:red">Keep</span></p>');
+    // The fingerprint-unchanged fast path is the same corner: original
+    // id-less bytes come back verbatim.
+    const unchanged = serializeNoteDocumentNative(decoded.document, {
+      context: decoded.context,
+      binding,
+    });
+    expect(unchanged.data).toBe(idLess);
   });
 });
 
@@ -612,6 +695,61 @@ describe("block-id round trip — real core Database", () => {
     const noteId = await writeRowToCore(core.db, "Append legacy", written);
     await expectNoRewrite(core, noteId, written.data);
   });
+
+  it("production precondition (Finding 2): versioned update decoded from a findByNoteId snapshot composes a no-op row", async () => {
+    // The seam's stored-content read delegates to the real core
+    // findByNoteId, exactly as production wiring does
+    // (notesnook-write-wiring.ts contentFindByNoteId). Core rewrites the
+    // id-less stored row at that pre-read, so the context the adapter
+    // decodes from already carries ids in its preserved segments.
+    const seam = makeRecordingSeam();
+    const idLess = '<div data-type="document"><p>one</p><p>before</p></div>';
+    const realId = await writeRowToCore(core.db, "Precondition", {
+      type: "tiptap",
+      data: idLess,
+    });
+    const base = seam.database();
+    const productionSeam = {
+      ...base,
+      contentFindByNoteId: async () => {
+        const found = await core.db.content.findByNoteId(realId);
+        if (found === undefined) throw new Error("precondition row missing");
+        return {
+          id: CONTENT_ID,
+          noteId: NOTE_ID,
+          type: found.type,
+          data: found.data,
+          locked: false,
+        };
+      },
+    } as unknown as NotesnookWriteDatabase;
+    const adapter = createNotesnookWriteAdapter({
+      source: productionSeam,
+      codec: DETERMINISTIC_MARKDOWN_CODEC,
+    });
+    await adapter.updateNote({
+      id: NOTE_ID,
+      expectedRevision: seam.revision(),
+      patch: { content: `${NOTE_DOCUMENT_MARKDOWN_HEADER}\none\n\nafter\n` },
+    });
+    // Precondition evidence: the adapter's pre-read itself rewrote the
+    // stored row in core before any decode saw it.
+    const rawAfterRead = await rawRow(core.db, realId);
+    expect(rawAfterRead.data).toContain("data-block-id");
+    const written = seam.written.at(-1);
+    if (written === undefined) throw new Error("captured precondition update missing");
+    // The unchanged paragraph survives as its rewritten preserved bytes;
+    // the fresh paragraph continues numbering after the ids present in the
+    // composed row (div1, p2 — the replaced paragraph's rewritten p3 is not
+    // part of the composition and does not reserve a number).
+    expect(written.data).toContain('<p data-block-id="p2">one</p>');
+    expect(written.data).toContain('<p data-block-id="p3">after</p>');
+    await core.db.content.updateByNoteId(
+      { type: written.type, data: written.data } as never,
+      realId,
+    );
+    await expectNoRewrite(core, realId, written.data);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -746,5 +884,49 @@ describe("admission measures the id-carrying emitted form", () => {
       reason = (error as { reason?: unknown }).reason;
     }
     expect(reason).toBe("document_too_large");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Finding 2 source pin: every production native-emit context is decoded
+// from a findByNoteId snapshot. The adapter link is additionally pinned
+// behaviourally by the real-DB precondition test above; the operator chain
+// (nookd source.read -> readNoteSnapshot -> readOperatorNoteContent ->
+// contentFindByNoteIdFn bound from source.content.findByNoteId) is pinned
+// structurally here, in the style of the existing source-boundary tests.
+// ---------------------------------------------------------------------------
+
+describe("production precondition — native contexts come from findByNoteId snapshots", () => {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const readSource = (relative: string): string => readFileSync(join(here, "..", relative), "utf8");
+
+  it("adapter update reads stored content before decoding it for the versioned branch", () => {
+    const adapter = readSource("src/core/notesnook-write-adapter.ts");
+    const updateStart = adapter.indexOf("async updateNote");
+    expect(updateStart).toBeGreaterThan(-1);
+    const readAt = adapter.indexOf("this.#database.contentFindByNoteId(plan.id)", updateStart);
+    const decodeAt = adapter.indexOf("const trusted = decodeNoteDocumentNative(", updateStart);
+    expect(readAt).toBeGreaterThan(-1);
+    expect(decodeAt).toBeGreaterThan(readAt);
+  });
+
+  it("write wiring binds the seam read to core findByNoteId", () => {
+    const wiring = readSource("src/core/notesnook-write-wiring.ts");
+    expect(wiring).toContain("snapshot.content.findByNoteId(safeNoteId)");
+  });
+
+  it("operator snapshot chain reaches core findByNoteId", () => {
+    const nookd = readSource("src/nookd.ts");
+    expect(nookd).toContain("const readSnapshot = readOnly.readNoteSnapshot;");
+    const factory = readSource("src/core/notesnook-live-factory.ts");
+    const snapshotAt = factory.indexOf("const readNoteSnapshot =");
+    expect(snapshotAt).toBeGreaterThan(-1);
+    expect(factory.slice(snapshotAt, snapshotAt + 2_500)).toContain("readOperatorNoteContent(");
+    const projection = readSource("src/core/notesnook-readonly-projection.ts");
+    const operatorAt = projection.indexOf("readOperatorNoteContent: async");
+    expect(operatorAt).toBeGreaterThan(-1);
+    expect(projection.slice(operatorAt, operatorAt + 600)).toContain("contentFindByNoteIdFn");
+    expect(projection).toContain("readOptionalContentFindByNoteId");
+    expect(projection).toContain('"findByNoteId",');
   });
 });

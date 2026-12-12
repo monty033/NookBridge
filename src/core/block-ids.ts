@@ -40,12 +40,31 @@
  * Valueless attributes and single-quoted foreign attributes are left as
  * written rather than re-emitted.
  *
+ * The contents of `script`, `style` and `title` elements are raw text in
+ * core's parser (htmlparser2): tag-shaped text inside them is never scanned,
+ * numbered, or rewritten here either. (`textarea` is not raw text in
+ * htmlparser2 — tags inside it are parsed and numbered, as core numbers
+ * them; differentially verified.) A self-closing raw-text element starts no
+ * raw run, exactly as in core.
+ *
  * The native serializer composes its output from freshly rendered runs and
  * preserved runs decoded from the stored row (aligned unchanged blocks keep
  * their bytes by contract). {@link joinSegmentsWithBlockIds} assigns ids
  * over the fresh runs only, continuing numbering from ids the preserved runs
- * already carry, so preservation contracts survive while every freshly
- * rendered tag carries an id and the composed row is a `preProcess` no-op.
+ * already carry, so preservation contracts survive. **Precondition for the
+ * composed row to be a `preProcess` no-op:** in production every serializer
+ * context is decoded from a `Content.findByNoteId` snapshot, so by the time
+ * preserved runs exist core has already either rewritten an id-less row
+ * (preserved bytes then carry ids) or left a row whose `data-block-id`
+ * substring was already present — either way the composed row contains the
+ * substring and core stays a no-op. The claim does **not** hold for direct
+ * serializer callers with hand-built contexts: id-less preserved segments
+ * plus only non-tagged fresh content (a horizontal rule, or a table), a pure
+ * reorder of preserved blocks, and the fingerprint-unchanged fast path in
+ * `serializeNoteDocumentNative` (which returns the original bytes verbatim)
+ * can all leave a composed row with no `data-block-id` substring anywhere,
+ * so core rewrites such a row on first read. Those inputs are retained
+ * bytes, not freshly produced rows; the residual class is unchanged.
  */
 
 const BLOCK_ID_TAG_NAMES: ReadonlySet<string> = new Set([
@@ -85,6 +104,32 @@ const VOID_TAG_NAMES: ReadonlySet<string> = new Set([
 
 /** A value in core's sequential scheme: a tagged name plus its counter. */
 const SEQUENTIAL_BLOCK_ID = /^(?:p|h[1-6]|blockquote|ul|ol|pre|img|iframe|div)(\d+)$/;
+
+/**
+ * Elements whose contents core's parser (htmlparser2, via HTMLRewriter)
+ * treats as raw text: no tag inside them is a tag, so the scanner must
+ * neither number them nor let them move the counter. Verified
+ * differentially against core `insertBlockIds`: `script`, `style` and
+ * `title` are raw (in any letter case); `textarea` is not — tags inside a
+ * textarea are parsed and numbered by core, and are here too.
+ */
+const RAW_TEXT_TAG_NAMES: ReadonlySet<string> = new Set(["script", "style", "title"]);
+
+/**
+ * Index just past the close tag of a raw-text element whose content starts
+ * at `from`, or the end of the string when no close tag exists (the rest is
+ * raw text). The first case-insensitive `</name` followed by whitespace,
+ * `/`, `>`, or end-of-input ends the run — matching htmlparser2, including
+ * a close-shaped string inside the raw content ending it early.
+ */
+function skipRawText(html: string, lowerName: string, from: number): number {
+  const closePattern = new RegExp(`</${lowerName}(?=[\\s/>]|$)`, "gi");
+  closePattern.lastIndex = from;
+  const match = closePattern.exec(html);
+  if (match === null) return html.length;
+  const closeEnd = html.indexOf(">", match.index);
+  return closeEnd === -1 ? html.length : closeEnd + 1;
+}
 
 /**
  * Chain-free refusal for a failed uniqueness assertion. Callers normalise
@@ -132,8 +177,10 @@ function isAsciiLetter(character: string | undefined): boolean {
 
 /**
  * Scan `html` for open tags in document order. Comments, closing tags,
- * declarations and processing instructions are skipped verbatim; a `<` that
- * opens none of those is text. Unterminated tags are treated as text.
+ * declarations and processing instructions are skipped verbatim; the
+ * contents of raw-text elements (`script`/`style`/`title`, any case) are
+ * skipped to their close tag and never scanned; a `<` that opens none of
+ * those is text. Unterminated tags are treated as text.
  */
 function scanOpenTags(html: string): OpenTag[] {
   const tags: OpenTag[] = [];
@@ -234,6 +281,9 @@ function scanOpenTags(html: string): OpenTag[] {
     }
     tags.push({ start, end, name, selfClosing, stemEnd, blockIds });
     index = end;
+    if (!selfClosing && RAW_TEXT_TAG_NAMES.has(name.toLowerCase())) {
+      index = skipRawText(html, name.toLowerCase(), end);
+    }
   }
   return tags;
 }
@@ -331,6 +381,12 @@ export interface BlockIdSegment {
  * maximum sequential index, exactly as {@link withBlockIds}; the uniqueness
  * assertion covers the whole composition. Throws
  * {@link BlockIdAssignmentError} on a collision.
+ *
+ * The composed document is a core `preProcess` no-op only under the
+ * module-header precondition (production preserved runs come from a
+ * `findByNoteId` snapshot and so already carry ids or the substring). With
+ * hand-built id-less preserved segments and no tagged fresh run, the result
+ * can contain no `data-block-id` substring at all.
  */
 export function joinSegmentsWithBlockIds(segments: readonly BlockIdSegment[]): string {
   const { existing, counter } = collectExisting(segments.map((segment) => segment.text));

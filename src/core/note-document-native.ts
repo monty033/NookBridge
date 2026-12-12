@@ -3481,12 +3481,21 @@ export function serializeNoteDocumentNative(
     if (context && fingerprint(doc) === context.baseline) {
       // Unchanged, so the document is handed back as it came in. It was measured
       // against the decode bound on the way in; this path is a write, so it is
-      // measured again against what the serializer is willing to emit.
+      // measured again against what the serializer is willing to emit. This
+      // retention path adds no block ids: with a hand-built id-less context
+      // the returned bytes can still trigger core's first-read rewrite. In
+      // production the context was decoded from a findByNoteId snapshot, so
+      // the original already carries ids or the substring (see block-ids.ts).
       return bounded(context.original, MAX_NOTE_DOCUMENT_NATIVE_EMIT_BYTES);
     }
     // Freshly rendered runs carry core block ids (issue #366); preserved runs
     // decoded from the stored row keep their bytes. The emit bound below
-    // therefore measures the id-carrying form that will be pushed.
+    // therefore measures the id-carrying form that will be pushed. The
+    // composed row is a core preProcess no-op under the production
+    // precondition in block-ids.ts (context decoded from a findByNoteId
+    // snapshot); direct-API inputs with id-less preserved segments and only
+    // non-tagged fresh content (e.g. a horizontal rule or a table) can still
+    // compose a row core rewrites once on first read.
     const segments: BlockIdSegment[] = [
       {
         text: context?.container ?? '<div data-type="document">',
