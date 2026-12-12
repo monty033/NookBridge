@@ -410,6 +410,49 @@ describe("block-id parity — legacy codec vs core insertBlockIds", () => {
     expect(withBlockIds(html)).toContain('<p data-block-id="p1">real</p>');
   });
 
+  it("raw-text terminators match htmlparser2 exactly on all 12 malformed probes (r2-N1)", () => {
+    // Reviewer probes (raw-extra): a raw run ends only at `</name` followed
+    // by `>` or htmlparser2 whitespace [ \t\n\f\r] — vendored Tokenizer.js
+    // stateInSpecialTag/isWhitespace. `/` resets the match (raw continues);
+    // \v and NBSP are not htmlparser2 whitespace; `<script / >` and friends
+    // are self-closing opens (InSelfClosingTag ignores the whitespace), so
+    // no raw run starts. Numbering (the assigned id sequence) must match
+    // core on every case; byte equality holds except where core's
+    // HTMLRewriter re-render drops close-tag whitespace or appends its EOF
+    // `/>` flush artifact (cases 1-4, 12 — numbering identical there).
+    const cases: ReadonlyArray<readonly [string, boolean]> = [
+      // [html, byteEqualToCore]
+      ["<script>a</script\v><p>after</p>", false],
+      ["<script>a</script\f><p>after</p>", false],
+      ["<script>a</script\u00a0><p>after</p>", false],
+      ["<script>a</script\r><p>after</p>", false],
+      ["<script>a</script/><p>after</p><p>second</p></script><p>real</p>", true],
+      ["<title>a</title/><p>after</p></title><p>real</p>", true],
+      ["<script / ><p>after</p>", true],
+      ["<script/ ><p>after</p>", true],
+      ['<script src="x" / ><p>after</p>', true],
+      ["<style / ><p>after</p>", true],
+      ["<title / ><p>after</p>", true],
+      ["<script>a</script\t/>x<p>after</p>", false],
+    ];
+    const idsOf = (html: string): string =>
+      [...html.matchAll(/data-block-id="([^"]*)"/g)].map((m) => m[1]).join(",");
+    for (const [html, byteEqual] of cases) {
+      const mine = withBlockIds(html);
+      const core = coreInsertBlockIds(html);
+      expect(idsOf(mine), html).toBe(idsOf(core));
+      if (byteEqual) expect(mine, html).toBe(core);
+    }
+    // Exact pins for the load-bearing spellings.
+    expect(withBlockIds("<script>a</script\v><p>after</p>")).not.toContain("data-block-id");
+    expect(withBlockIds("<script>a</script/><p>after</p><p>second</p></script><p>real</p>")).toBe(
+      '<script>a</script/><p>after</p><p>second</p></script><p data-block-id="p1">real</p>',
+    );
+    expect(withBlockIds("<script / ><p>after</p>")).toBe(
+      '<script/><p data-block-id="p1">after</p>',
+    );
+  });
+
   it("textarea is not raw text in core's parser: tags inside are numbered, as core numbers them", () => {
     // The raw-text set was checked against vendored core (htmlparser2):
     // script/style/title are raw; textarea content is parsed as markup.

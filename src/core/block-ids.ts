@@ -118,12 +118,17 @@ const RAW_TEXT_TAG_NAMES: ReadonlySet<string> = new Set(["script", "style", "tit
 /**
  * Index just past the close tag of a raw-text element whose content starts
  * at `from`, or the end of the string when no close tag exists (the rest is
- * raw text). The first case-insensitive `</name` followed by whitespace,
- * `/`, `>`, or end-of-input ends the run — matching htmlparser2, including
- * a close-shaped string inside the raw content ending it early.
+ * raw text). A run ends only at a case-insensitive `</name` followed by `>`
+ * or htmlparser2 whitespace — space, tab, LF, FF, CR — exactly
+ * `stateInSpecialTag` in vendored htmlparser2 8.0.2 (`Tokenizer.js`):
+ * `isWhitespace` is `[ \t\n\f\r]`, so a `/` after the name resets the match
+ * and raw text continues, and `\v` / NBSP do not end the run either (JS
+ * `\s` would wrongly include both). A close-shaped string inside the raw
+ * content therefore ends it early, exactly as in core. At end-of-input the
+ * sequence is incomplete and the rest of the string is raw text either way.
  */
 function skipRawText(html: string, lowerName: string, from: number): number {
-  const closePattern = new RegExp(`</${lowerName}(?=[\\s/>]|$)`, "gi");
+  const closePattern = new RegExp(`</${lowerName}(?=[ \\t\\n\\f\\r>]|$)`, "gi");
   closePattern.lastIndex = from;
   const match = closePattern.exec(html);
   if (match === null) return html.length;
@@ -236,6 +241,21 @@ function scanOpenTags(html: string): OpenTag[] {
         while (stemEnd > start && isWhitespace(html[stemEnd - 1])) stemEnd -= 1;
         end = cursor + 2;
         break;
+      }
+      if (html[cursor] === "/") {
+        // htmlparser2's InSelfClosingTag state ignores whitespace between
+        // the slash and `>`: `<script / >` is a self-closing tag there (and
+        // starts no raw-text run), so mirror that instead of reading the
+        // slash as an attribute name.
+        let probe = cursor + 1;
+        while (probe < length && isWhitespace(html[probe])) probe += 1;
+        if (html[probe] === ">") {
+          selfClosing = true;
+          stemEnd = cursor;
+          while (stemEnd > start && isWhitespace(html[stemEnd - 1])) stemEnd -= 1;
+          end = probe + 1;
+          break;
+        }
       }
       // One attribute: a name, then an optional `=` and value. Quoted values
       // may contain `>` or `/` without ending the tag.
