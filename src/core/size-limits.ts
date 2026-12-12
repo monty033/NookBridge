@@ -259,6 +259,28 @@ export const STORED_CONTENT_READ_BYTES = 1_048_576;
 export const ADMISSION_ROW_BYTES = 262_144;
 
 /**
+ * Largest serialized Notesnook content row the current server accepts, in
+ * UTF-8 bytes of the sync collector's `JSON.stringify(row)` form (P).
+ *
+ * Derivation: the collector deletes `synced`, tombstones a `localOnly` row,
+ * and otherwise stringifies the row, encrypts the result with one-shot
+ * xchacha20poly1305 (+16-byte tag) and base64url-encodes it without padding.
+ * The current server's `SyncItemValidator.MaxCipherBytes` (notesnook-sync-server
+ * `279adb40`) rejects a cipher longer than 16 MiB − 64 KiB = 16,711,680
+ * characters, so base64url(P + 16) ≤ 16,711,680, whose largest solution is
+ * P = 12,533,744 (P + 16 = 12,533,760 bytes encodes to exactly 16,711,680
+ * characters; one byte more needs 16,711,682). The old server's 15 MiB
+ * plaintext check and the Mongo 16 MiB document limit are both looser, so
+ * this one number is safe against either server generation.
+ *
+ * Measurement only for now (ceiling step S0): no production caller gates on
+ * this entry yet, so adding it changes no behaviour. Later steps judge a
+ * row by this exact ceiling on reads and by this ceiling minus a guard on
+ * admission; the guard is a later step's constant, not this entry.
+ */
+export const NOTESNOOK_ROW_BYTES = 12_533_744;
+
+/**
  * Largest `contentBytes` the write composition will relay back to a caller.
  *
  * A result's byte count is not one quantity. For a Markdown create or update it
@@ -652,6 +674,7 @@ export const SIZE_LIMITS = Object.freeze({
   STORED_CONTENT_BYTES,
   STORED_CONTENT_READ_BYTES,
   ADMISSION_ROW_BYTES,
+  NOTESNOOK_ROW_BYTES,
   COMPOSITION_RELAY_BYTES,
   LARGE_BODY_SLOT_BYTES,
   MAIN_THREAD_ROW_CHARS,

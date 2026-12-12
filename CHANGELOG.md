@@ -7,6 +7,10 @@ release entries describe the supported boundary at the time of the release.
 
 ### Added
 
+- The P measure foundation for the Notesnook size ceiling (step S0, measurement
+  only): a registry constant for the largest serialized content row the current
+  server accepts, and a pure helper that measures a row exactly as core's sync
+  collector serializes it. No caller gates on either yet, so nothing changes.
 - At most one large row is held under the main-thread slot at a time. A read whose
   stored row is over the main-thread budget takes a process-wide slot and holds it
   until its answer is built: from just before its projection if it got the slot
