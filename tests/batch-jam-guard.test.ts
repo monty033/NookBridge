@@ -26,6 +26,7 @@
  */
 
 import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -476,6 +477,7 @@ describe("batch-jam guard — persistent marker store", () => {
       ],
     });
     expect(JSON.parse(values.get(SYNC_COORDINATOR_STATE_ROW_BYTES_KEY) as string)).toEqual({
+      mainSha256: createHash("sha256").update(mainJson, "utf8").digest("hex"),
       entries: { "1:note-a": 42_000, "2:note-b": 7_500 },
     });
     // And the merged load still round-trips the full state.
@@ -513,6 +515,7 @@ describe("batch-jam guard — persistent marker store", () => {
         { operation: "update", noteId: "legacy-b", sequence: 2, origin: "operator" },
       ],
     });
+    const mainSha256 = createHash("sha256").update(mainJson, "utf8").digest("hex");
     const cases: ReadonlyArray<readonly [string, string | undefined, number]> = [
       ["no sidecar record", undefined, 2 * LEGACY_SYNC_ROW_CHARGE_BYTES],
       ["unparseable sidecar", "{{{not json", 2 * LEGACY_SYNC_ROW_CHARGE_BYTES],
@@ -523,13 +526,19 @@ describe("batch-jam guard — persistent marker store", () => {
       ],
       [
         "orphaned entries only",
-        JSON.stringify({ entries: { "9:note-x": 123_456 } }),
+        JSON.stringify({ mainSha256, entries: { "9:note-x": 123_456 } }),
+        2 * LEGACY_SYNC_ROW_CHARGE_BYTES,
+      ],
+      [
+        "sidecar bound to a different main record (hash mismatch) is ignored wholesale",
+        JSON.stringify({ mainSha256: "0".repeat(64), entries: { "2:legacy-b": 5_000 } }),
         2 * LEGACY_SYNC_ROW_CHARGE_BYTES,
       ],
       [
         "unknown root fields tolerated, invalid entries skipped, valid entries applied",
         JSON.stringify({
           futureField: { anything: true },
+          mainSha256,
           entries: { "1:legacy-a": "bad", "2:legacy-b": 5_000, "9:orphan": 1 },
         }),
         LEGACY_SYNC_ROW_CHARGE_BYTES + 5_000,
@@ -556,15 +565,131 @@ describe("batch-jam guard — persistent marker store", () => {
       now: () => 1000,
     });
     coordinator.recordLocalCommit(commit("create", "note-a", 42_000));
+    const mainAfterRecord = values.get(SYNC_COORDINATOR_STATE_KEY) as string;
     expect(JSON.parse(values.get(SYNC_COORDINATOR_STATE_ROW_BYTES_KEY) as string)).toEqual({
+      mainSha256: createHash("sha256").update(mainAfterRecord, "utf8").digest("hex"),
       entries: { "1:note-a": 42_000 },
     });
     await coordinator.requestSync();
     expect(coordinator.snapshot().pending).toEqual([]);
-    expect(JSON.parse(values.get(SYNC_COORDINATOR_STATE_ROW_BYTES_KEY) as string)).toEqual({
-      entries: {},
-    });
+    const sidecarAfterDrain = JSON.parse(
+      values.get(SYNC_COORDINATOR_STATE_ROW_BYTES_KEY) as string,
+    ) as { entries: Record<string, number> };
+    expect(sidecarAfterDrain.entries).toEqual({});
     expect(JSON.parse(values.get(SYNC_COORDINATOR_STATE_KEY) as string)).toEqual({ pending: [] });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Crash windows: sidecar-first writes + hash-bound generation identity.
+// ---------------------------------------------------------------------------
+
+/** KV storage whose writes can be made to fail at a chosen key (a crash). */
+function crashableStorage() {
+  const values = new Map<string, unknown>();
+  let failKey: string | undefined;
+  const storage = {
+    readSync: <T>(key: string) => values.get(key) as T | undefined,
+    writeSync: <T>(key: string, value: T) => {
+      if (key === failKey) throw new Error("simulated crash");
+      values.set(key, value);
+    },
+  };
+  const newCoordinator = (): SyncCoordinator =>
+    new SyncCoordinator({
+      executor: () => ({ status: "confirmed" as const }),
+      stateStore: new PersistentSyncMetadataStateStore(storage),
+      now: () => 1000,
+    });
+  return {
+    values,
+    newCoordinator,
+    failOn: (key?: string) => {
+      failKey = key;
+    },
+  };
+}
+
+describe("batch-jam guard — crash windows between sidecar and main writes", () => {
+  it("drain -> sequence reset -> recreate: no crash point charges a stale P", async () => {
+    for (const crashPoint of ["before-sidecar", "between-writes", "after-both"] as const) {
+      const harness = crashableStorage();
+      // Generation 1: pend note-a at 42,000, then drain completely. The
+      // drain save persists the empty queue; a restart resets sequences.
+      const gen1 = harness.newCoordinator();
+      gen1.recordLocalCommit(commit("create", "note-a", 42_000));
+      await gen1.requestSync();
+      // Generation 2: recreate the same noteId (sequence resets to 1)
+      // with a true P of 5,000,000, crashing at the chosen write point.
+      harness.failOn(
+        crashPoint === "before-sidecar"
+          ? SYNC_COORDINATOR_STATE_ROW_BYTES_KEY
+          : crashPoint === "between-writes"
+            ? SYNC_COORDINATOR_STATE_KEY
+            : undefined,
+      );
+      const gen2 = harness.newCoordinator();
+      let threw = false;
+      try {
+        gen2.recordLocalCommit(commit("create", "note-a", 5_000_000));
+      } catch {
+        threw = true;
+      }
+      harness.failOn(undefined);
+      // Restart: whatever pair of records survived is what loads.
+      const restarted = harness.newCoordinator();
+      const pending = restarted.snapshot().pending;
+      if (crashPoint === "after-both") {
+        expect(threw, crashPoint).toBe(false);
+        expect(pending).toHaveLength(1);
+        expect(pending[0]).toMatchObject({
+          noteId: "note-a",
+          sequence: 1,
+          syncRowBytes: 5_000_000,
+        });
+        expect(restarted.pendingSyncRowBytes(), crashPoint).toBe(5_000_000);
+      } else {
+        expect(threw, crashPoint).toBe(true);
+        // The recreated marker never reached the main record, so the
+        // loaded queue is the drained one: empty, charged 0 — never the
+        // stale 42,000 entry matched against a 5,000,000 row.
+        expect(pending, crashPoint).toEqual([]);
+        expect(restarted.pendingSyncRowBytes(), crashPoint).toBe(0);
+        if (crashPoint === "between-writes") {
+          // The new sidecar WAS written first (its entry is present in
+          // storage) but is orphaned by the hash binding to the new main
+          // payload, which the stored old main record does not match.
+          const sidecar = JSON.parse(
+            harness.values.get(SYNC_COORDINATOR_STATE_ROW_BYTES_KEY) as string,
+          ) as { entries: Record<string, number> };
+          expect(sidecar.entries).toEqual({ "1:note-a": 5_000_000 });
+        }
+      }
+    }
+  });
+
+  it("crash between writes with monotonic sequences charges legacy for the loaded marker, never a stale value", async () => {
+    const harness = crashableStorage();
+    harness.newCoordinator().recordLocalCommit(commit("create", "note-a", 42_000));
+    // Restart (sequence continues at 2), then crash at the main write of
+    // the append's save: sidecar (new) is written, main (old) survives.
+    const crashed = harness.newCoordinator();
+    harness.failOn(SYNC_COORDINATOR_STATE_KEY);
+    expect(codeOf(() => crashed.recordLocalCommit(commit("append", "note-a", 5_000_000)))).toBe(
+      "sync_failed",
+    );
+    harness.failOn(undefined);
+    const restarted = harness.newCoordinator();
+    const pending = restarted.snapshot().pending;
+    // Loaded queue is the pre-append one; its entry in the new sidecar is
+    // hash-mismatched and ignored, so it charges the legacy bound —
+    // above its recorded 42,000, never a stale/wrong recorded value.
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).not.toHaveProperty("syncRowBytes");
+    expect(restarted.pendingSyncRowBytes()).toBe(LEGACY_SYNC_ROW_CHARGE_BYTES);
+    // Completing the append after restart records the exact P.
+    restarted.recordLocalCommit(commit("append", "note-a", 5_000_000));
+    expect(restarted.pendingSyncRowBytes()).toBe(5_000_000);
   });
 });
 
