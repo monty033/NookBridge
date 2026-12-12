@@ -13,17 +13,23 @@
  * P (`syncRowBytes`) are the complete durable shape.
  *
  * Pending-byte accounting (batch-jam guard layer 2): a note's charge is
- * the P of its latest marker carrying one, or the current admission bound
- * (`ADMISSION_ROW_BYTES`) when none does — legacy markers loaded from
+ * the P of its latest marker carrying one, or the fixed legacy charge
+ * (`LEGACY_SYNC_ROW_CHARGE_BYTES`, deliberately decoupled from the
+ * rising admission bound) when none does — legacy markers loaded from
  * pre-budget state therefore charge conservatively, never zero, and are
  * replaced by their true P on the note's next content write or released
  * on sync confirmation. `checkSyncRowCapacity` refuses a candidate row
  * that would push the deduped total over
  * `SYNC_ROW_PENDING_BUDGET_BYTES`; a confirmed drain removes the executed
- * batch's markers and frees their charges. Persisted markers carrying
- * `syncRowBytes` are rejected by a pre-budget persistent store (its
- * exact-key validator predates the field), so the queue must drain
- * before rolling this code back.
+ * batch's markers and frees their charges (and their persisted P
+ * entries, rewritten from the surviving markers on the same save).
+ *
+ * Rollback: P persists only in the sync-state store's sidecar record,
+ * never in the main queue record, whose shape and exact-key validation
+ * are unchanged from before the budget existed. A pre-budget build
+ * therefore loads the queue intact on rollback (it never reads the
+ * sidecar); re-upgrading re-derives charges from any surviving sidecar
+ * entries and the legacy charge for the rest.
  */
 
 import {
@@ -31,7 +37,7 @@ import {
   isNotesnookWriteContractError,
   type NotesnookWriteErrorCode,
 } from "./notesnook-write-contract.js";
-import { ADMISSION_ROW_BYTES, SYNC_ROW_PENDING_BUDGET_BYTES } from "./size-limits.js";
+import { LEGACY_SYNC_ROW_CHARGE_BYTES, SYNC_ROW_PENDING_BUDGET_BYTES } from "./size-limits.js";
 
 export { NotesnookWriteContractError };
 
@@ -70,7 +76,7 @@ export type SyncLocalCommit = Readonly<{
    * emitted row), for pending-byte accounting. Absent means the commit
    * produced no content row (or the seam predates the budget): the
    * coordinator then preserves a replaced marker's recorded P for the
-   * same note, or charges the current admission bound when there is none.
+   * same note, or charges the fixed legacy charge when there is none.
    * Bytes are metadata, never a body.
    */
   readonly syncRowBytes?: number;
@@ -102,7 +108,7 @@ export type SyncPendingMarker = Readonly<{
    * {@link SyncLocalCommit.syncRowBytes}). Absent on markers written
    * before the pending-row budget existed and on write-ahead intents or
    * placeholders whose row has not been produced yet; the coordinator
-   * charges those at the current admission bound, never silently zero.
+   * charges those at the fixed legacy charge, never silently zero.
    * A marker recorded without P against a note whose replaced marker
    * carried P inherits that P, so a metadata-only write never lowers a
    * pending content charge.
@@ -583,7 +589,7 @@ export class SyncCoordinator {
 
   /**
    * Deduped pending P total: the sum over notes of each note's latest
-   * recorded `syncRowBytes`, charging `ADMISSION_ROW_BYTES` for a note
+   * recorded `syncRowBytes`, charging the fixed legacy charge for a note
    * whose markers carry none (legacy markers, intents, placeholders). A
    * confirmed drain removes the executed batch and frees its charges; a
    * marker recorded during a flight stays charged.
@@ -601,7 +607,12 @@ export class SyncCoordinator {
    * `SYNC_ROW_PENDING_BUDGET_BYTES`. Pure metadata; consults no remote
    * service. The write path calls this before any mutator runs, so a
    * `full` answer refuses the write with `sync_required` having mutated
-   * nothing.
+   * nothing. Known residual: an outstanding write-ahead create
+   * placeholder is charged while the create candidate (no noteId yet)
+   * does not subtract it, transiently double-counting one fixed legacy
+   * charge — bounded and safe-direction (draining the queue always
+   * leaves room for placeholder + candidate); revisited with the
+   * ceiling-scale steps.
    */
   checkSyncRowCapacity(candidate: SyncRowBudgetCandidate): SyncRowCapacityResult {
     const record = requireRecord(candidate, "sync row budget candidate");
@@ -646,7 +657,7 @@ export class SyncCoordinator {
     }
     const charges = new Map<string, number>();
     for (const noteId of seen) {
-      charges.set(noteId, latest.get(noteId)?.value ?? ADMISSION_ROW_BYTES);
+      charges.set(noteId, latest.get(noteId)?.value ?? LEGACY_SYNC_ROW_CHARGE_BYTES);
     }
     return charges;
   }
@@ -987,7 +998,7 @@ function validateState(value: unknown): SyncCoordinatorState {
     if (approved !== undefined && typeof approved !== "boolean") fail("invalid_input");
     // Markers persisted before the pending-row budget have no
     // `syncRowBytes`; they stay absent here and are charged at the
-    // current admission bound by the accounting above, never zero.
+    // fixed legacy charge by the accounting above, never zero.
     const syncRowBytes = parseSyncRowBytes(markerRecord);
     if (
       !isOperation(operation) ||

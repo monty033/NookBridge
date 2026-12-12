@@ -37,6 +37,7 @@ import {
 import {
   PersistentSyncMetadataStateStore,
   SYNC_COORDINATOR_STATE_KEY,
+  SYNC_COORDINATOR_STATE_ROW_BYTES_KEY,
 } from "../src/core/notesnook-sync-state-store.js";
 import {
   buildAdmissionSyncRow,
@@ -55,7 +56,7 @@ import {
   type NotesnookRevisionToken,
 } from "../src/core/notesnook-write-contract.js";
 import {
-  ADMISSION_ROW_BYTES,
+  LEGACY_SYNC_ROW_CHARGE_BYTES,
   NOTESNOOK_ROW_ADMISSION_BYTES,
   SYNC_ROW_PENDING_BUDGET_BYTES,
 } from "../src/core/size-limits.js";
@@ -179,7 +180,7 @@ describe("batch-jam guard — coordinator pending-byte accounting", () => {
   it("a delete with no recorded P charges the admission bound only when it is the note's sole charge", () => {
     const coordinator = coordinatorWith();
     coordinator.recordLocalCommit(commit("delete", "note-a"));
-    expect(coordinator.pendingSyncRowBytes()).toBe(ADMISSION_ROW_BYTES);
+    expect(coordinator.pendingSyncRowBytes()).toBe(LEGACY_SYNC_ROW_CHARGE_BYTES);
     // A delete after a pending content write does not erase the content charge.
     const second = coordinatorWith();
     second.recordLocalCommit(commit("update", "note-b", 9_000_000));
@@ -316,7 +317,7 @@ describe("batch-jam guard — legacy markers, restart, reset", () => {
     const mem = memoryStore(legacy);
     const coordinator = coordinatorWith("confirmed", mem.store);
     // Per-note dedupe: legacy-b's two markers charge once.
-    expect(coordinator.pendingSyncRowBytes()).toBe(2 * ADMISSION_ROW_BYTES);
+    expect(coordinator.pendingSyncRowBytes()).toBe(2 * LEGACY_SYNC_ROW_CHARGE_BYTES);
     expect(coordinator.pendingSyncRowBytes()).toBeGreaterThan(0);
   });
 
@@ -326,7 +327,7 @@ describe("batch-jam guard — legacy markers, restart, reset", () => {
     };
     const mem = memoryStore(legacy);
     const coordinator = coordinatorWith("confirmed", mem.store);
-    expect(coordinator.pendingSyncRowBytes()).toBe(ADMISSION_ROW_BYTES);
+    expect(coordinator.pendingSyncRowBytes()).toBe(LEGACY_SYNC_ROW_CHARGE_BYTES);
     coordinator.recordLocalCommit(commit("create", "legacy-a", 1_000));
     expect(coordinator.pendingSyncRowBytes()).toBe(1_000);
     const synced = await coordinator.requestSync();
@@ -431,10 +432,10 @@ describe("batch-jam guard — persistent marker store", () => {
       stateStore: store,
       now: () => 1000,
     });
-    expect(coordinator.pendingSyncRowBytes()).toBe(2 * ADMISSION_ROW_BYTES);
+    expect(coordinator.pendingSyncRowBytes()).toBe(2 * LEGACY_SYNC_ROW_CHARGE_BYTES);
   });
 
-  it("rejects persisted payloads with an invalid syncRowBytes", () => {
+  it("rejects main-record payloads carrying syncRowBytes (pre-S1j validator unchanged)", () => {
     for (const bad of [0, -3, 1.5, "42"]) {
       const json = JSON.stringify({
         pending: [
@@ -444,6 +445,126 @@ describe("batch-jam guard — persistent marker store", () => {
       const { store } = rawPersistentStore(json);
       expect(() => store.load()).toThrow();
     }
+  });
+
+  it("shape pin: the persisted main record keeps exactly its pre-S1j key set; P lives only in the sidecar", () => {
+    const { store, values } = rawPersistentStore();
+    const state: SyncCoordinatorState = {
+      pending: [
+        { operation: "create", noteId: "note-a", sequence: 1, origin: "mcp", syncRowBytes: 42_000 },
+        {
+          operation: "delete",
+          noteId: "note-b",
+          sequence: 2,
+          origin: "unknown",
+          syncRowBytes: 7_500,
+        },
+      ],
+    };
+    store.save(state);
+    const mainJson = values.get(SYNC_COORDINATOR_STATE_KEY) as string;
+    expect(mainJson).not.toContain("syncRowBytes");
+    const main = JSON.parse(mainJson) as { pending: Record<string, unknown>[] };
+    expect(Object.keys(main)).toEqual(["pending"]);
+    for (const marker of main.pending) {
+      expect(Object.keys(marker).sort()).toEqual(["noteId", "operation", "origin", "sequence"]);
+    }
+    expect(main).toEqual({
+      pending: [
+        { operation: "create", noteId: "note-a", sequence: 1, origin: "mcp" },
+        { operation: "delete", noteId: "note-b", sequence: 2, origin: "unknown" },
+      ],
+    });
+    expect(JSON.parse(values.get(SYNC_COORDINATOR_STATE_ROW_BYTES_KEY) as string)).toEqual({
+      entries: { "1:note-a": 42_000, "2:note-b": 7_500 },
+    });
+    // And the merged load still round-trips the full state.
+    expect(store.load()).toEqual(state);
+  });
+
+  it("validator unchanged: unknown or approved keys in the main record are rejected as before", () => {
+    for (const extra of [{ syncRowBytes: 5 }, { approved: true }, { bogus: 1 }]) {
+      const json = JSON.stringify({
+        pending: [{ operation: "create", noteId: "note-a", sequence: 1, origin: "mcp", ...extra }],
+      });
+      const { store } = rawPersistentStore(json);
+      expect(() => store.load()).toThrow("invalid persisted sync metadata");
+    }
+    const { store } = rawPersistentStore();
+    expect(() =>
+      store.save({
+        pending: [
+          {
+            operation: "create",
+            noteId: "note-a",
+            sequence: 1,
+            origin: "operator",
+            approved: true,
+          },
+        ],
+      }),
+    ).toThrow("failed to persist sync metadata");
+  });
+
+  it("missing/corrupt/orphaned sidecar data never fails load; charges fall back to the legacy bound", () => {
+    const mainJson = JSON.stringify({
+      pending: [
+        { operation: "create", noteId: "legacy-a", sequence: 1, origin: "mcp" },
+        { operation: "update", noteId: "legacy-b", sequence: 2, origin: "operator" },
+      ],
+    });
+    const cases: ReadonlyArray<readonly [string, string | undefined, number]> = [
+      ["no sidecar record", undefined, 2 * LEGACY_SYNC_ROW_CHARGE_BYTES],
+      ["unparseable sidecar", "{{{not json", 2 * LEGACY_SYNC_ROW_CHARGE_BYTES],
+      [
+        "sidecar wrong shape",
+        JSON.stringify({ entries: [1, 2, 3] }),
+        2 * LEGACY_SYNC_ROW_CHARGE_BYTES,
+      ],
+      [
+        "orphaned entries only",
+        JSON.stringify({ entries: { "9:note-x": 123_456 } }),
+        2 * LEGACY_SYNC_ROW_CHARGE_BYTES,
+      ],
+      [
+        "unknown root fields tolerated, invalid entries skipped, valid entries applied",
+        JSON.stringify({
+          futureField: { anything: true },
+          entries: { "1:legacy-a": "bad", "2:legacy-b": 5_000, "9:orphan": 1 },
+        }),
+        LEGACY_SYNC_ROW_CHARGE_BYTES + 5_000,
+      ],
+    ];
+    for (const [label, sidecar, expectedTotal] of cases) {
+      const { store, values } = rawPersistentStore(mainJson);
+      if (sidecar !== undefined) values.set(SYNC_COORDINATOR_STATE_ROW_BYTES_KEY, sidecar);
+      const coordinator = new SyncCoordinator({
+        executor: () => ({ status: "confirmed" as const }),
+        stateStore: store,
+        now: () => 1000,
+      });
+      expect(coordinator.snapshot().pending).toHaveLength(2);
+      expect(coordinator.pendingSyncRowBytes(), label).toBe(expectedTotal);
+    }
+  });
+
+  it("prunes sidecar entries together with their markers on a confirmed push", async () => {
+    const { store, values } = rawPersistentStore();
+    const coordinator = new SyncCoordinator({
+      executor: () => ({ status: "confirmed" as const }),
+      stateStore: store,
+      now: () => 1000,
+    });
+    coordinator.recordLocalCommit(commit("create", "note-a", 42_000));
+    expect(JSON.parse(values.get(SYNC_COORDINATOR_STATE_ROW_BYTES_KEY) as string)).toEqual({
+      entries: { "1:note-a": 42_000 },
+    });
+    await coordinator.requestSync();
+    expect(coordinator.snapshot().pending).toEqual([]);
+    expect(JSON.parse(values.get(SYNC_COORDINATOR_STATE_ROW_BYTES_KEY) as string)).toEqual({
+      entries: {},
+    });
+    expect(JSON.parse(values.get(SYNC_COORDINATOR_STATE_KEY) as string)).toEqual({ pending: [] });
   });
 });
 
@@ -879,6 +1000,41 @@ describe("batch-jam guard — adapter P admission and budget seam", () => {
     expect(result.localCommitted).toBe(true);
     expect(result.syncRowBytes).toBeDefined();
     expect(result.syncRowBytes).toBeLessThan(NOTESNOOK_ROW_ADMISSION_BYTES);
+  });
+
+  it("layer-1 P refusal is reachable through the seam replica (stored ids drive P over the bound)", async () => {
+    // `data` alone cannot cross the P bound while the 262,144 data bound
+    // stands, but the replica's id/noteId fields come from the stored-row
+    // seam — a seam row carrying over-long ids makes the measured P cross
+    // the admission bound and exercises the throw path today. (Core's
+    // real ids are 24 chars; ceiling-scale *data* reachability is S2a's
+    // gate.) Disabling the layer-1 comparison lets this write through.
+    const fake = makeFakeDatabase();
+    const noteId = fake.seed();
+    const row = fake.contentByNote.get(noteId);
+    if (row === undefined) throw new Error("seeded content missing");
+    row.id = "i".repeat(6_500_000);
+    row.noteId = "n".repeat(6_500_000);
+    const measured = measureAdmissionSyncRow(
+      { type: row.type, data: "<p>replacement body</p>" },
+      { id: row.id, noteId: row.noteId, dateEdited: DATE },
+    );
+    expect(measured).toBeGreaterThan(NOTESNOOK_ROW_ADMISSION_BYTES);
+    const adapter = createNotesnookWriteAdapter({
+      source: fake.database,
+      codec: DETERMINISTIC_MARKDOWN_CODEC,
+    });
+    expect(
+      await codeOfAsync(() =>
+        adapter.updateNote({
+          id: noteId,
+          expectedRevision: fake.revisionOf(noteId),
+          patch: { content: "replacement body\n" },
+        }),
+      ),
+    ).toBe("too_large");
+    expect(fake.calls.contentUpdate).toHaveLength(0);
+    expect(fake.calls.touch).toHaveLength(0);
   });
 });
 

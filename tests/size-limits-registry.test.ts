@@ -110,6 +110,7 @@ describe("size limit registry", () => {
       NOTESNOOK_ROW_GUARD_BYTES: 4_096,
       NOTESNOOK_ROW_ADMISSION_BYTES: 12_529_648,
       SYNC_ROW_PENDING_BUDGET_BYTES: 67_108_864,
+      LEGACY_SYNC_ROW_CHARGE_BYTES: 262_144,
       REQUEST_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
       RESPONSE_BODY_BYTES: 2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
       COMPOSITION_RELAY_BYTES: 262_144,
@@ -301,6 +302,10 @@ describe("size limit registry", () => {
     // message limit, seven do not.
     expect(5 * 16_710_219).toBeLessThan(100 * 1024 * 1024);
     expect(7 * 16_710_219).toBeGreaterThan(100 * 1024 * 1024);
+    // The legacy charge is fixed at today's admission bound and does not
+    // derive from ADMISSION_ROW_BYTES, which rises in later steps.
+    expect(SIZE_LIMITS.LEGACY_SYNC_ROW_CHARGE_BYTES).toBe(262_144);
+    expect(SIZE_LIMITS.LEGACY_SYNC_ROW_CHARGE_BYTES).toBe(SIZE_LIMITS.ADMISSION_ROW_BYTES);
     // Deliberately not asserted: that a single-frame response can carry a
     // maximum-size stored row. It cannot, which is why a large note is refused
     // `oversize` there rather than returned whole; a protocol-2 body read up to

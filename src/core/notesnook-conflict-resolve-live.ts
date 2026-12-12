@@ -224,6 +224,12 @@ export function buildOptionalLiveConflictResolveCapability(input: {
       runExclusive: <T>(label: string, fn: () => T | PromiseLike<T>) =>
         withMutex(database, label, fn),
       markPending: (noteId: string) => {
+        // Known residual (S1j review): keep-both copies an already-stored
+        // row verbatim and records no P / budget pre-check here, so the
+        // marker charges the fixed legacy bound (or inherits a replaced
+        // marker's P) regardless of the copied row's size. Bounded today
+        // by the stored-row gates on every write path; routing this
+        // through the adapter budget seam is S2a's to revisit.
         coordinator.recordLocalCommit({
           operation: "update",
           id: noteId,

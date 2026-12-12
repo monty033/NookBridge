@@ -326,6 +326,19 @@ export const NOTESNOOK_ROW_ADMISSION_BYTES = NOTESNOOK_ROW_BYTES - NOTESNOOK_ROW
 export const SYNC_ROW_PENDING_BUDGET_BYTES = 67_108_864;
 
 /**
+ * Fixed charge for a pending marker with no recorded P (legacy markers,
+ * intents, placeholders, deletes): the coordinator's conservative stand-in
+ * until the row's true P is recorded or the marker drains.
+ *
+ * Deliberately its own number, not derived from `ADMISSION_ROW_BYTES`:
+ * that bound rises in later ceiling steps, and a legacy charge rising with
+ * it would eventually refuse writes on legacy markers alone. This value
+ * equals today's admission bound, which is the bound every pre-budget
+ * marker's row was produced under, and stays fixed as that bound moves.
+ */
+export const LEGACY_SYNC_ROW_CHARGE_BYTES = 262_144;
+
+/**
  * Largest `contentBytes` the write composition will relay back to a caller.
  *
  * A result's byte count is not one quantity. For a Markdown create or update it
@@ -723,6 +736,7 @@ export const SIZE_LIMITS = Object.freeze({
   NOTESNOOK_ROW_GUARD_BYTES,
   NOTESNOOK_ROW_ADMISSION_BYTES,
   SYNC_ROW_PENDING_BUDGET_BYTES,
+  LEGACY_SYNC_ROW_CHARGE_BYTES,
   COMPOSITION_RELAY_BYTES,
   LARGE_BODY_SLOT_BYTES,
   MAIN_THREAD_ROW_CHARS,
