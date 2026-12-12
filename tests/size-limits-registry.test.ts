@@ -107,6 +107,9 @@ describe("size limit registry", () => {
       STORED_CONTENT_READ_BYTES: 1_048_576,
       ADMISSION_ROW_BYTES: 262_144,
       NOTESNOOK_ROW_BYTES: 12_533_744,
+      NOTESNOOK_ROW_GUARD_BYTES: 4_096,
+      NOTESNOOK_ROW_ADMISSION_BYTES: 12_529_648,
+      SYNC_ROW_PENDING_BUDGET_BYTES: 67_108_864,
       REQUEST_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
       RESPONSE_BODY_BYTES: 2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
       COMPOSITION_RELAY_BYTES: 262_144,
@@ -275,6 +278,29 @@ describe("size limit registry", () => {
     );
     // The daemon store retains at least one maximum-size record.
     expect(SIZE_LIMITS.UNDO_TOTAL_BYTES).toBeGreaterThan(SIZE_LIMITS.UNDO_RECORD_BYTES);
+    // Batch-jam guard (S1j): admission is the server ceiling minus exactly
+    // the 4 KiB guard, and the pending budget admits five maximum rows
+    // but not six — seven near-ceiling rows would jam one 100 MiB push
+    // message (≈117 MB of cipher), and their ciphers at five rows
+    // (≈83.6M chars at the exact base64url length for the admission
+    // bound) stay inside that limit. At 4 MiB rows exactly sixteen fit.
+    expect(SIZE_LIMITS.NOTESNOOK_ROW_ADMISSION_BYTES).toBe(
+      SIZE_LIMITS.NOTESNOOK_ROW_BYTES - SIZE_LIMITS.NOTESNOOK_ROW_GUARD_BYTES,
+    );
+    expect(SIZE_LIMITS.NOTESNOOK_ROW_GUARD_BYTES).toBe(4_096);
+    expect(5 * SIZE_LIMITS.NOTESNOOK_ROW_ADMISSION_BYTES).toBeLessThanOrEqual(
+      SIZE_LIMITS.SYNC_ROW_PENDING_BUDGET_BYTES,
+    );
+    expect(6 * SIZE_LIMITS.NOTESNOOK_ROW_ADMISSION_BYTES).toBeGreaterThan(
+      SIZE_LIMITS.SYNC_ROW_PENDING_BUDGET_BYTES,
+    );
+    expect(16 * 4_194_304).toBe(SIZE_LIMITS.SYNC_ROW_PENDING_BUDGET_BYTES);
+    expect(17 * 4_194_304).toBeGreaterThan(SIZE_LIMITS.SYNC_ROW_PENDING_BUDGET_BYTES);
+    // Cipher arithmetic behind the budget: base64url(P+16) at the
+    // admission bound is 16,710,219 chars; five rows fit the 100 MiB
+    // message limit, seven do not.
+    expect(5 * 16_710_219).toBeLessThan(100 * 1024 * 1024);
+    expect(7 * 16_710_219).toBeGreaterThan(100 * 1024 * 1024);
     // Deliberately not asserted: that a single-frame response can carry a
     // maximum-size stored row. It cannot, which is why a large note is refused
     // `oversize` there rather than returned whole; a protocol-2 body read up to

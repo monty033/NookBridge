@@ -77,7 +77,8 @@ import type { NoteBlock } from "./note-document.js";
 import { classifyMarkdownVersionClaim } from "./note-document-version-claim.js";
 import { noteHtmlReadonlyMarkdown } from "./note-html-readonly-markdown.js";
 import { fitsResponsePreflight, STAGE5_RPC_LIMITS } from "../service/rpc-protocol.js";
-import { ADMISSION_ROW_BYTES } from "./size-limits.js";
+import { ADMISSION_ROW_BYTES, NOTESNOOK_ROW_ADMISSION_BYTES } from "./size-limits.js";
+import { syncRowBytes } from "./sync-row-bytes.js";
 import {
   createNotesnookRecoveryMarker,
   type NotesnookRecoveryJournal,
@@ -137,6 +138,119 @@ function assertAdmittedRow(stored: NotesnookStoredContent): NotesnookStoredConte
     );
   }
   return stored;
+}
+
+// ---------------------------------------------------------------------------
+// P admission (batch-jam guard layers 1-2).
+//
+// `assertAdmittedRow` above measures `data` bytes. The server bound is on
+// P — the serialized row — so every produced row is additionally measured
+// here, before any mutator, against `NOTESNOOK_ROW_ADMISSION_BYTES` and
+// the coordinator's pending-byte budget. At today's data bound neither
+// check can bind (P ≤ ~6 × ADMISSION_ROW_BYTES ≪ the admission bound, and
+// at most 64 pending markers × that P ≪ the budget), so no write outcome
+// changes until the data bound rises.
+//
+// The row measured is a replica built from the fields this adapter
+// actually knows: the existing row's id/noteId/type (or, for a create,
+// core's 24-char generated-id width), the produced `data` in its stored
+// form, and the note's `dateEdited`. Fields the seam does not carry take
+// their writable-row values (`deleted`/`locked`/`localOnly` false — a
+// locked or conflicted note is refused earlier — `conflicted`/`sessionId`/
+// `dateResolved` null); timestamps are width-normalised 13-digit epoch
+// milliseconds, which is all P depends on. No field is ever `undefined`:
+// a present-undefined boolean would measure as `false` (S0 nit-2), so the
+// replica measures the stored form by construction. The 4 KiB
+// NOTESNOOK_ROW_GUARD_BYTES inside the admission bound covers the drift
+// this replica cannot see (a stored `sessionId`/`dateResolved`, a
+// `localOnly` tombstone it would overcount — the safe direction).
+// ---------------------------------------------------------------------------
+
+/** Context the admission replica needs beyond the produced content. */
+export interface AdmissionSyncRowContext {
+  readonly id: string;
+  readonly noteId: string;
+  readonly dateEdited: number;
+}
+
+/** Canonical 13-digit epoch-ms width used for replica timestamps. */
+const ADMISSION_ROW_TIMESTAMP = 1_700_000_000_000;
+
+/**
+ * Core's generated ids are 24 hex chars (`createObjectId`, 8 + 10 + 6).
+ * A create replica uses a placeholder of that width for the ids core has
+ * not minted yet; only the width affects P.
+ */
+const CREATE_ADMISSION_ID = "000000000000000000000000";
+
+/** The replica timestamp for a value: itself at 13-digit width, else canonical. */
+function admissionTimestamp(value: number): number {
+  return Number.isSafeInteger(value) && value >= 1_000_000_000_000 && value < 10_000_000_000_000
+    ? value
+    : ADMISSION_ROW_TIMESTAMP;
+}
+
+/**
+ * The stored form of a produced `data` string. Core/SQLite storage turns
+ * each lone surrogate into three U+FFFD codepoints (measured against the
+ * pinned driver), so admission substitutes that sequence instead of
+ * measuring the pre-storage JS string, whose JSON escape would
+ * undercount pushed P by 3 bytes per lone surrogate (S0 nit-3). Valid
+ * surrogate pairs are untouched.
+ */
+function storedFormSyncData(data: string): string {
+  return data.replace(
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g,
+    "\ufffd\ufffd\ufffd",
+  );
+}
+
+/**
+ * Build the plugin-shaped replica row admission measures: the full
+ * content-table field set in column order, with the produced content
+ * substituted. Exported for tests.
+ */
+export function buildAdmissionSyncRow(
+  stored: NotesnookStoredContent,
+  context: AdmissionSyncRowContext,
+): Record<string, unknown> {
+  return {
+    id: context.id,
+    type: stored.type,
+    dateModified: ADMISSION_ROW_TIMESTAMP,
+    dateCreated: ADMISSION_ROW_TIMESTAMP,
+    synced: false,
+    deleted: false,
+    noteId: context.noteId,
+    data: storedFormSyncData(stored.data),
+    locked: false,
+    localOnly: false,
+    conflicted: null,
+    sessionId: null,
+    dateEdited: admissionTimestamp(context.dateEdited),
+    dateResolved: null,
+  };
+}
+
+/** P of the admission replica for a produced row. Exported for tests. */
+export function measureAdmissionSyncRow(
+  stored: NotesnookStoredContent,
+  context: AdmissionSyncRowContext,
+): number {
+  return syncRowBytes(buildAdmissionSyncRow(stored, context));
+}
+
+/**
+ * Pending-byte budget seam handed to the adapter by production wiring
+ * (the sync coordinator). Absent on legacy constructions, where layer 2
+ * is not enforced; the composition/coordinator still record P in markers
+ * whenever the adapter returns it.
+ */
+export interface NotesnookSyncRowBudgetSeam {
+  readonly checkSyncRowCapacity: (candidate: {
+    readonly syncRowBytes: number;
+    readonly noteId?: string;
+  }) => unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -304,6 +418,14 @@ export interface NotesnookWriteAdapterOptions {
   readonly codec: NotesnookWriteMarkdownCodec;
   /** Optional encrypted metadata journal for compensation failures. */
   readonly recoveryJournal?: NotesnookRecoveryJournal;
+  /**
+   * Optional pending-byte budget seam (batch-jam guard layer 2). When
+   * present, a produced row whose P would push the deduped pending total
+   * over budget is refused `sync_required` before any mutator runs.
+   * Absent on legacy constructions; production wiring supplies the
+   * coordinator's `checkSyncRowCapacity`.
+   */
+  readonly syncRowBudget?: NotesnookSyncRowBudgetSeam;
 }
 
 // ---------------------------------------------------------------------------
@@ -323,12 +445,20 @@ export interface CreateNoteResult extends WriteOutcomeFlags {
   readonly id: string;
   readonly titleBytes: number;
   readonly contentBytes: number;
+  /**
+   * P of the produced content row, for coordinator pending-byte
+   * accounting. Internal metadata: the composition strips it before
+   * relaying a result to any caller.
+   */
+  readonly syncRowBytes?: number;
 }
 
 export interface AppendNoteResult extends WriteOutcomeFlags {
   readonly operation: "append";
   readonly id: string;
   readonly contentBytes: number;
+  /** See {@link CreateNoteResult.syncRowBytes}. */
+  readonly syncRowBytes?: number;
 }
 
 export interface UpdateNoteResult extends WriteOutcomeFlags {
@@ -336,6 +466,11 @@ export interface UpdateNoteResult extends WriteOutcomeFlags {
   readonly id: string;
   readonly appliedFields: readonly NotesnookUpdatePatchField[];
   readonly contentBytes?: number;
+  /**
+   * See {@link CreateNoteResult.syncRowBytes}. Present only when the
+   * update produced (or rewrote verbatim) a content row.
+   */
+  readonly syncRowBytes?: number;
 }
 
 export interface DeleteNoteResult extends WriteOutcomeFlags {
@@ -351,11 +486,13 @@ export class NotesnookWriteAdapter {
   readonly #database: NotesnookWriteDatabase;
   readonly #codec: NotesnookWriteMarkdownCodec;
   readonly #recoveryJournal: NotesnookRecoveryJournal | undefined;
+  readonly #syncRowBudget: NotesnookSyncRowBudgetSeam | undefined;
 
   constructor(options: NotesnookWriteAdapterOptions) {
     this.#database = resolveWriteDatabase(options.source);
     this.#codec = resolveCodec(options.codec);
     this.#recoveryJournal = resolveRecoveryJournal(options.recoveryJournal);
+    this.#syncRowBudget = resolveSyncRowBudget(options.syncRowBudget);
     Object.freeze(this);
   }
 
@@ -436,6 +573,15 @@ export class NotesnookWriteAdapter {
       encoded = this.#encodeMarkdown(snapshot.content, plan.listKind);
     }
 
+    // Layer-1 P admission and the layer-2 pending-budget check, on the
+    // emitted row before `notesAdd`. A create has no candidate note id
+    // yet, so the budget check charges it as a new note.
+    const syncRowBytesValue = this.#assertAdmittedSyncRow(encoded, {
+      id: CREATE_ADMISSION_ID,
+      noteId: CREATE_ADMISSION_ID,
+      dateEdited: Date.now(),
+    });
+
     // Step 4 — perform the local mutation.  We catch every upstream
     // throw and rewrite it to a categorical failure.  The adapter
     // claims `localCommitted: true` ONLY after `notesAdd` resolves.
@@ -487,6 +633,7 @@ export class NotesnookWriteAdapter {
       id,
       titleBytes,
       contentBytes: plan.contentBytes,
+      syncRowBytes: syncRowBytesValue,
       localCommitted: true as const,
       remoteSynced: false as const,
       pendingSync: true as const,
@@ -565,6 +712,14 @@ export class NotesnookWriteAdapter {
     // storage, and appending grows it past the admission rule long before any
     // single fragment is refused.
     next = assertAdmittedRow(next);
+    // P of the composed row (never the fragment alone), checked against
+    // the pending budget as a replacement of this note's current charge.
+    const syncRowBytesValue = this.#assertAdmittedSyncRow(next, {
+      id: stored.id,
+      noteId: stored.noteId,
+      dateEdited: observed.dateEdited,
+      budgetNoteId: plan.id,
+    });
 
     // Order matters.  The pinned `@notesnook/core@8.1.3` Content
     // collection does not bump the parent note's `dateEdited` when a
@@ -635,6 +790,7 @@ export class NotesnookWriteAdapter {
       operation: "append" as const,
       id: plan.id,
       contentBytes: plan.fragmentBytes,
+      syncRowBytes: syncRowBytesValue,
       localCommitted: true as const,
       remoteSynced: false as const,
       pendingSync: true as const,
@@ -693,6 +849,7 @@ export class NotesnookWriteAdapter {
     // Step A — metadata fields.  Every field is explicitly allowlisted.
     const metadataFields: NotesnookUpdatePatchField[] = [];
     let contentBytes: number | undefined;
+    let syncRowBytesValue: number | undefined;
 
     for (const field of plan.patchFields) {
       // `content` has its own mutator below. `listKind` is a codec intent,
@@ -724,6 +881,14 @@ export class NotesnookWriteAdapter {
           "Notesnook write adapter: stored content is not available",
         );
       }
+      // Admission-replica context for every produced-row branch below:
+      // the existing row's identity, this note as the budget candidate.
+      const admissionContext = {
+        id: stored.id,
+        noteId: stored.noteId,
+        dateEdited: observed.dateEdited,
+        budgetNoteId: plan.id,
+      };
       const binding = {
         noteId: plan.id,
         revision: createRevisionToken({ id: observed.id, dateEdited: observed.dateEdited }),
@@ -836,6 +1001,7 @@ export class NotesnookWriteAdapter {
           type: stored.type,
           data: plan.storedContent.data,
         });
+        syncRowBytesValue = this.#assertAdmittedSyncRow(preparedContent, admissionContext);
         contentBytes = Buffer.byteLength(preparedContent.data, "utf8");
       } else {
         const newContent = patch.content as string;
@@ -904,6 +1070,12 @@ export class NotesnookWriteAdapter {
           // (core rewrites it once on first read) rather than being rewritten
           // here under a byte-identical no-op contract.
           preparedContent = { type: stored.type, data: stored.data };
+          // Retention is still a write of this row (it re-queues the row
+          // for push), so its P is measured and budget-checked here too;
+          // the stored-row gate above has already refused rows this path
+          // cannot safely inspect, and at today's bounds this check
+          // cannot bind before that gate.
+          syncRowBytesValue = this.#assertAdmittedSyncRow(preparedContent, admissionContext);
         } else if (claimsVersionedFormat || isHeaderlessVersioned) {
           // Versioned input is a distinct, fail-closed representation. Never
           // reinterpret a malformed/unknown version as legacy Markdown.
@@ -979,6 +1151,7 @@ export class NotesnookWriteAdapter {
           // encoded row goes through this guard, and a versioned update must not
           // be the one path that can store a row admission would refuse.
           preparedContent = assertAdmittedRow(nativePrepared);
+          syncRowBytesValue = this.#assertAdmittedSyncRow(preparedContent, admissionContext);
         } else {
           // The legacy codec cannot preserve native list-title metadata. Refuse
           // rather than silently flattening a titled or opaque list.
@@ -1057,6 +1230,7 @@ export class NotesnookWriteAdapter {
           // would report "too large" as "unsupported" on this path only.
           const encoded = this.#encodeMarkdown(newContent, effectiveListKind);
           preparedContent = { type: stored.type, data: encoded.data };
+          syncRowBytesValue = this.#assertAdmittedSyncRow(preparedContent, admissionContext);
         }
       }
       // Only the prepared bytes are written forward; the stored shape
@@ -1291,6 +1465,7 @@ export class NotesnookWriteAdapter {
       id: string;
       appliedFields: readonly NotesnookUpdatePatchField[];
       contentBytes?: number;
+      syncRowBytes?: number;
       localCommitted: true;
       remoteSynced: false;
       pendingSync: true;
@@ -1304,6 +1479,9 @@ export class NotesnookWriteAdapter {
     };
     if (contentBytes !== undefined) {
       result.contentBytes = contentBytes;
+    }
+    if (syncRowBytesValue !== undefined) {
+      result.syncRowBytes = syncRowBytesValue;
     }
     return Object.freeze(result);
   }
@@ -1536,6 +1714,57 @@ export class NotesnookWriteAdapter {
         );
       }
     }
+  }
+
+  /**
+   * Layer-1 P admission plus the layer-2 pending-budget check for one
+   * produced row, before any mutator runs. Returns the row's P for the
+   * result/marker accounting. The budget refusal is the brief's
+   * composition-level `sync_required` refusal, raised here instead: the
+   * adapter is the first actor that knows the emitted row's P while a
+   * refusal still mutates nothing, and the composition releases its
+   * write-ahead intent for this code exactly as for a capacity refusal.
+   */
+  #assertAdmittedSyncRow(
+    stored: NotesnookStoredContent,
+    context: AdmissionSyncRowContext & { readonly budgetNoteId?: string },
+  ): number {
+    const rowBytes = measureAdmissionSyncRow(stored, context);
+    if (rowBytes > NOTESNOOK_ROW_ADMISSION_BYTES) {
+      throw adapterError(
+        "too_large",
+        "Notesnook write adapter: encoded content exceeds the Notesnook sync row bound",
+      );
+    }
+    this.#checkSyncRowBudget(rowBytes, context.budgetNoteId);
+    return rowBytes;
+  }
+
+  #checkSyncRowBudget(rowBytes: number, noteId?: string): void {
+    const seam = this.#syncRowBudget;
+    if (seam === undefined) return;
+    let kind: unknown;
+    try {
+      const raw: unknown = seam.checkSyncRowCapacity(
+        Object.freeze(
+          noteId === undefined ? { syncRowBytes: rowBytes } : { syncRowBytes: rowBytes, noteId },
+        ),
+      );
+      kind =
+        typeof raw === "object" && raw !== null
+          ? (raw as Record<string, unknown>)["kind"]
+          : undefined;
+    } catch {
+      throw adapterError("sync_failed", "Notesnook write adapter: sync row budget check failed");
+    }
+    if (kind === "accept") return;
+    if (kind === "full") {
+      throw adapterError(
+        "sync_required",
+        "Notesnook write adapter: pending sync rows exceed the push budget; sync and retry",
+      );
+    }
+    throw adapterError("sync_failed", "Notesnook write adapter: sync row budget check failed");
   }
 
   #encodeMarkdown(markdown: string, listKind?: NotesnookListKind): NotesnookStoredContent {
@@ -2286,6 +2515,26 @@ function resolveRecoveryJournal(value: unknown): NotesnookRecoveryJournal | unde
       Reflect.apply(record.snapshot as (...args: unknown[]) => unknown, value, []) as ReturnType<
         NotesnookRecoveryJournal["snapshot"]
       >,
+  });
+}
+
+function resolveSyncRowBudget(value: unknown): NotesnookSyncRowBudgetSeam | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "object" || value === null) {
+    throw adapterError("invalid_input", "Notesnook write adapter: invalid sync row budget seam");
+  }
+  const record = value as Record<string, unknown>;
+  if (typeof record.checkSyncRowCapacity !== "function") {
+    throw adapterError("invalid_input", "Notesnook write adapter: invalid sync row budget seam");
+  }
+  return Object.freeze({
+    checkSyncRowCapacity: (candidate: {
+      readonly syncRowBytes: number;
+      readonly noteId?: string;
+    }) =>
+      Reflect.apply(record.checkSyncRowCapacity as (...args: unknown[]) => unknown, value, [
+        candidate,
+      ]),
   });
 }
 

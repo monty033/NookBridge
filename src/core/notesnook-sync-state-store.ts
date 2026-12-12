@@ -54,23 +54,29 @@ function normalizeState(value: unknown): SyncCoordinatorState {
   }
 
   const pending = rawPending.map((rawMarker, index) => {
-    // Markers written before origins existed have no `origin` key.
+    // Markers written before origins existed have no `origin` key, and
+    // markers written before the pending-row budget (S1j) have no
+    // `syncRowBytes` key. Both stay optional on load; the coordinator
+    // charges a marker without `syncRowBytes` at the current admission
+    // bound.
     const hasOrigin = isRecord(rawMarker) && Reflect.ownKeys(rawMarker).includes("origin");
-    if (
-      !isRecord(rawMarker) ||
-      !hasExactlyKeys(
-        rawMarker,
-        hasOrigin
-          ? ["operation", "noteId", "sequence", "origin"]
-          : ["operation", "noteId", "sequence"],
-      )
-    ) {
+    const hasSyncRowBytes =
+      isRecord(rawMarker) && Reflect.ownKeys(rawMarker).includes("syncRowBytes");
+    const allowedKeys = [
+      "operation",
+      "noteId",
+      "sequence",
+      ...(hasOrigin ? ["origin"] : []),
+      ...(hasSyncRowBytes ? ["syncRowBytes"] : []),
+    ];
+    if (!isRecord(rawMarker) || !hasExactlyKeys(rawMarker, allowedKeys)) {
       throw new Error(`invalid sync metadata marker ${index}`);
     }
     const operation = readOwnData(rawMarker, "operation");
     const noteId = readOwnData(rawMarker, "noteId");
     const sequence = readOwnData(rawMarker, "sequence");
     const origin = hasOrigin ? readOwnData(rawMarker, "origin") : "unknown";
+    const syncRowBytes = hasSyncRowBytes ? readOwnData(rawMarker, "syncRowBytes") : undefined;
     if (
       (origin !== "mcp" && origin !== "operator" && origin !== "unknown") ||
       (operation !== "create" &&
@@ -83,11 +89,21 @@ function normalizeState(value: unknown): SyncCoordinatorState {
       !NOTE_ID_PATTERN.test(noteId) ||
       typeof sequence !== "number" ||
       !Number.isSafeInteger(sequence) ||
-      sequence < 1
+      sequence < 1 ||
+      (syncRowBytes !== undefined &&
+        (typeof syncRowBytes !== "number" ||
+          !Number.isSafeInteger(syncRowBytes) ||
+          syncRowBytes < 1))
     ) {
       throw new Error(`invalid sync metadata marker ${index}`);
     }
-    return Object.freeze({ operation, noteId, sequence, origin });
+    return Object.freeze({
+      operation,
+      noteId,
+      sequence,
+      origin,
+      ...(syncRowBytes === undefined ? {} : { syncRowBytes }),
+    });
   });
 
   return Object.freeze({ pending: Object.freeze(pending) });
