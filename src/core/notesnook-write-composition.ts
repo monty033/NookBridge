@@ -114,7 +114,7 @@ import {
   type SyncPendingMarker,
 } from "./notesnook-sync-coordinator.js";
 import { withMutex } from "./notesnook-database-mutex.js";
-import { COMPOSITION_RELAY_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
+import { COMPOSITION_RELAY_BYTES, NOTESNOOK_ROW_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
 
 // ---------------------------------------------------------------------------
 // Bounds.
@@ -874,40 +874,75 @@ function requireLocalReceipt(
   return { id: requireNoteId(raw, "id") };
 }
 
-function copyCreateResult(raw: unknown): CreateNoteResult {
+/**
+ * A copied local result plus the produced row's P, when the adapter
+ * reported one. The P is internal accounting metadata: it is forwarded
+ * to the coordinator receipt and never relayed in the result itself.
+ */
+type CopiedLocalResult<T> = Readonly<{
+  readonly result: T;
+  readonly syncRowBytes?: number | undefined;
+}>;
+
+/**
+ * Extract the optional `syncRowBytes` metadata an adapter result may
+ * carry: absent stays absent (legacy seams); present must be an own data
+ * property holding a positive safe integer within the server ceiling.
+ */
+function copySyncRowBytes(record: Record<string, unknown>): number | undefined {
+  let descriptor: PropertyDescriptor | undefined;
+  try {
+    descriptor = Reflect.getOwnPropertyDescriptor(record, "syncRowBytes");
+  } catch {
+    fail("invalid_input");
+  }
+  if (descriptor === undefined) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(descriptor, "value")) fail("invalid_input");
+  const value = requireByteCount(descriptor.value, NOTESNOOK_ROW_BYTES);
+  if (value < 1) fail("invalid_input");
+  return value;
+}
+
+function copyCreateResult(raw: unknown): CopiedLocalResult<CreateNoteResult> {
   const record = requireRecord(raw);
   const { id } = requireLocalReceipt("create", record);
-  return freezeSealed({
-    operation: "create" as const,
-    id,
-    titleBytes: requireByteCount(readOwnProperty(record, "titleBytes"), MAX_RESULT_TITLE_BYTES),
-    contentBytes: requireByteCount(
-      readOwnProperty(record, "contentBytes"),
-      MAX_RESULT_CONTENT_BYTES,
-    ),
-    localCommitted: true as const,
-    remoteSynced: false as const,
-    pendingSync: true as const,
-  }) as unknown as CreateNoteResult;
+  return {
+    result: freezeSealed({
+      operation: "create" as const,
+      id,
+      titleBytes: requireByteCount(readOwnProperty(record, "titleBytes"), MAX_RESULT_TITLE_BYTES),
+      contentBytes: requireByteCount(
+        readOwnProperty(record, "contentBytes"),
+        MAX_RESULT_CONTENT_BYTES,
+      ),
+      localCommitted: true as const,
+      remoteSynced: false as const,
+      pendingSync: true as const,
+    }) as unknown as CreateNoteResult,
+    syncRowBytes: copySyncRowBytes(record),
+  };
 }
 
-function copyAppendResult(raw: unknown): AppendNoteResult {
+function copyAppendResult(raw: unknown): CopiedLocalResult<AppendNoteResult> {
   const record = requireRecord(raw);
   const { id } = requireLocalReceipt("append", record);
-  return freezeSealed({
-    operation: "append" as const,
-    id,
-    contentBytes: requireByteCount(
-      readOwnProperty(record, "contentBytes"),
-      MAX_RESULT_CONTENT_BYTES,
-    ),
-    localCommitted: true as const,
-    remoteSynced: false as const,
-    pendingSync: true as const,
-  }) as unknown as AppendNoteResult;
+  return {
+    result: freezeSealed({
+      operation: "append" as const,
+      id,
+      contentBytes: requireByteCount(
+        readOwnProperty(record, "contentBytes"),
+        MAX_RESULT_CONTENT_BYTES,
+      ),
+      localCommitted: true as const,
+      remoteSynced: false as const,
+      pendingSync: true as const,
+    }) as unknown as AppendNoteResult,
+    syncRowBytes: copySyncRowBytes(record),
+  };
 }
 
-function copyUpdateResult(raw: unknown): UpdateNoteResult {
+function copyUpdateResult(raw: unknown): CopiedLocalResult<UpdateNoteResult> {
   const record = requireRecord(raw);
   const { id } = requireLocalReceipt("update", record);
   const appliedFields = copyAppliedFields(readOwnProperty(record, "appliedFields"));
@@ -921,6 +956,7 @@ function copyUpdateResult(raw: unknown): UpdateNoteResult {
       fail("invalid_input");
     }
   })();
+  const syncRowBytes = copySyncRowBytes(record);
   const base = freezeSealed({
     operation: "update" as const,
     id,
@@ -929,29 +965,34 @@ function copyUpdateResult(raw: unknown): UpdateNoteResult {
     remoteSynced: false as const,
     pendingSync: true as const,
   }) as unknown as UpdateNoteResult;
-  if (contentBytesDescriptor === undefined) return base;
+  if (contentBytesDescriptor === undefined) return { result: base, syncRowBytes };
   if (!Object.prototype.hasOwnProperty.call(contentBytesDescriptor, "value")) fail("invalid_input");
-  return freezeSealed({
-    operation: "update" as const,
-    id,
-    appliedFields,
-    contentBytes: requireByteCount(contentBytesDescriptor.value, MAX_RESULT_CONTENT_BYTES),
-    localCommitted: true as const,
-    remoteSynced: false as const,
-    pendingSync: true as const,
-  }) as unknown as UpdateNoteResult;
+  return {
+    result: freezeSealed({
+      operation: "update" as const,
+      id,
+      appliedFields,
+      contentBytes: requireByteCount(contentBytesDescriptor.value, MAX_RESULT_CONTENT_BYTES),
+      localCommitted: true as const,
+      remoteSynced: false as const,
+      pendingSync: true as const,
+    }) as unknown as UpdateNoteResult,
+    syncRowBytes,
+  };
 }
 
-function copyDeleteResult(raw: unknown): DeleteNoteResult {
+function copyDeleteResult(raw: unknown): CopiedLocalResult<DeleteNoteResult> {
   const record = requireRecord(raw);
   const { id } = requireLocalReceipt("delete", record);
-  return freezeSealed({
-    operation: "delete" as const,
-    id,
-    localCommitted: true as const,
-    remoteSynced: false as const,
-    pendingSync: true as const,
-  }) as unknown as DeleteNoteResult;
+  return {
+    result: freezeSealed({
+      operation: "delete" as const,
+      id,
+      localCommitted: true as const,
+      remoteSynced: false as const,
+      pendingSync: true as const,
+    }) as unknown as DeleteNoteResult,
+  };
 }
 
 function copyAppliedFields(value: unknown): readonly NotesnookUpdatePatchField[] {
@@ -993,16 +1034,19 @@ function copyAppliedFields(value: unknown): readonly NotesnookUpdatePatchField[]
 // Queue recording.
 //
 // The receipt handed to the coordinator is built from literals plus the
-// validated operation/id.  No adapter object, byte count, applied-field
-// list, body, or extra field is passed across; the coordinator therefore
-// cannot observe anything beyond the bounded metadata it is specified to
-// persist.
+// validated operation/id and, when the adapter produced a content row,
+// its P (`syncRowBytes`) for pending-byte accounting.  No adapter object,
+// applied-field list, body, or extra field is passed across; the
+// coordinator therefore cannot observe anything beyond the bounded
+// metadata it is specified to persist. The P is validated here and
+// stripped from the result relayed to callers.
 // ---------------------------------------------------------------------------
 
 function freezeReceipt(
   operation: SyncOperation,
   id: string,
   origin: NotesnookWriteOrigin | undefined,
+  syncRowBytes?: number,
 ): SyncLocalCommit {
   return freezeSealed({
     operation,
@@ -1012,6 +1056,7 @@ function freezeReceipt(
     pendingSync: true as const,
     // Absent stays absent so the coordinator's "unknown" default applies.
     ...(origin === undefined ? {} : { origin }),
+    ...(syncRowBytes === undefined ? {} : { syncRowBytes }),
   }) as unknown as SyncLocalCommit;
 }
 
@@ -1025,8 +1070,13 @@ function freezeReceipt(
  * composition never swallows the failure and never reports the write as
  * remotely synchronized.
  */
-function recordPending(state: CompositionState, operation: SyncOperation, id: string): void {
-  const receipt = freezeReceipt(operation, id, state.origin);
+function recordPending(
+  state: CompositionState,
+  operation: SyncOperation,
+  id: string,
+  syncRowBytes?: number,
+): void {
+  const receipt = freezeReceipt(operation, id, state.origin, syncRowBytes);
   let acknowledgement: unknown;
   try {
     acknowledgement = Reflect.apply(state.recordLocalCommit, state.coordinatorTarget, [receipt]);
@@ -1584,7 +1634,7 @@ async function runWriteAheadCreate<T>(
   state: CompositionState,
   invoker: () => UnknownFunction,
   command: unknown,
-  copy: (raw: unknown) => T,
+  copy: (raw: unknown) => CopiedLocalResult<T>,
 ): Promise<T> {
   checkMutationCapacity(state);
   const fn = invoker();
@@ -1600,16 +1650,17 @@ async function runWriteAheadCreate<T>(
     }
     throw normalised;
   }
-  const result = copy(raw);
+  const copied = copy(raw);
+  const result = copied.result;
   const id = (result as { readonly id: string }).id;
   try {
     const resolved: unknown = Reflect.apply(
       state.resolveCreateIntent as UnknownFunction,
       state.coordinatorTarget,
-      [token, id],
+      copied.syncRowBytes === undefined ? [token, id] : [token, id, copied.syncRowBytes],
     );
     if (isThenable(resolved)) fail("local_sync_marker_failed");
-    recordPending(state, "create", id);
+    recordPending(state, "create", id, copied.syncRowBytes);
   } catch {
     fail("local_sync_marker_failed");
   }
@@ -1633,7 +1684,7 @@ async function runWriteAheadOperation<T>(
   operation: SyncOperation,
   invoker: () => UnknownFunction,
   command: unknown,
-  copy: (raw: unknown) => T,
+  copy: (raw: unknown) => CopiedLocalResult<T>,
 ): Promise<T> {
   const snapshot = snapshotCommand(requireRecord(command));
   const noteId = requireNoteId(snapshot, "id");
@@ -1651,11 +1702,12 @@ async function runWriteAheadOperation<T>(
     }
     throw normalised;
   }
-  const result = copy(raw);
+  const copied = copy(raw);
+  const result = copied.result;
   const resultId = (result as { readonly id: string }).id;
   if (resultId !== noteId) fail("sync_failed");
   try {
-    recordPending(state, operation, resultId);
+    recordPending(state, operation, resultId, copied.syncRowBytes);
   } catch {
     // Intentionally absorbed: the write-ahead marker is already durable.
   }
@@ -1685,7 +1737,7 @@ async function runLocalOperation<T>(
   operation: SyncOperation,
   invoker: () => UnknownFunction,
   command: unknown,
-  copy: (raw: unknown) => T,
+  copy: (raw: unknown) => CopiedLocalResult<T>,
 ): Promise<T> {
   state.localDepth += 1;
   try {
@@ -1712,19 +1764,20 @@ async function runLocalOperation<T>(
     } catch (error) {
       throw normaliseThrow(error);
     }
-    const result = copy(raw);
+    const copied = copy(raw);
+    const result = copied.result;
     const id = (result as { readonly id: string }).id;
     if (operation === "create") {
       // The note is already committed locally; any failure to persist its
       // pending marker is reported as committed-but-unqueued, never as a
       // generic sync failure.
       try {
-        recordPending(state, operation, id);
+        recordPending(state, operation, id, copied.syncRowBytes);
       } catch {
         fail("local_sync_marker_failed");
       }
     } else {
-      recordPending(state, operation, id);
+      recordPending(state, operation, id, copied.syncRowBytes);
     }
     return result;
   } finally {

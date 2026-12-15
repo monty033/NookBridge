@@ -48,6 +48,24 @@
  * `conflicted`/locked-`data` string that is not valid JSON throws from
  * `JSON.parse`, exactly as the plugin's parse would on read; such a row
  * never reaches the collector.
+ *
+ * Contract edges, resolved for admission use (S1j review nits):
+ *
+ *   - A boolean property that is *present* with value `undefined`
+ *     normalises to `false` here (the plugin's loop assigns
+ *     `row[key] = row[key] === 1` for every present key), measuring
+ *     `,"locked":false` where an absent key measures nothing. Real
+ *     database/plugin rows never carry `undefined`; admission replicas
+ *     must not emit it (the adapter's replica builder never does), so
+ *     admission measures the stored form by construction.
+ *   - A lone surrogate in a pre-storage JS string is escaped by
+ *     `JSON.stringify` to six ASCII bytes, but core/SQLite storage turns
+ *     it into three U+FFFD codepoints, which the collector stringifies
+ *     back as nine UTF-8 bytes: measuring a pre-storage string
+ *     undercounts pushed P by 3 bytes per lone surrogate. Admission
+ *     therefore measures the stored form (the adapter replica builder
+ *     substitutes the stored U+FFFD sequence); read-path parity on
+ *     stored rows is exact without any substitution.
  */
 
 import { Buffer } from "node:buffer";

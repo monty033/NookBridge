@@ -7,10 +7,16 @@ release entries describe the supported boundary at the time of the release.
 
 ### Added
 
+- The batch-jam guard (step S1j): bridge writes are now admitted on the
+  serialized row size (P) as well as the data size, and the pending-sync
+  queue carries each row's P so a write that would leave too many large
+  rows queued for one push batch is refused until the next sync. At
+  today's bounds neither check can refuse a write admission already
+  accepts, so no outcome changes yet.
 - The P measure foundation for the Notesnook size ceiling (step S0, measurement
   only): a registry constant for the largest serialized content row the current
   server accepts, and a pure helper that measures a row exactly as core's sync
-  collector serializes it. No caller gates on either yet, so nothing changes.
+  collector serializes it. (Step S1j below now gates writes on it.)
 - At most one large row is held under the main-thread slot at a time. A read whose
   stored row is over the main-thread budget takes a process-wide slot and holds it
   until its answer is built: from just before its projection if it got the slot

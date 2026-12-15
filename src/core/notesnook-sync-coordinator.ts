@@ -8,8 +8,28 @@
  *
  * A local receipt is recorded as a bounded queue marker. Only a separately
  * injected executor may confirm that marker remotely. The state store is
- * likewise metadata-only: note operation, bounded note id, and a sequence
- * marker are the complete durable shape.
+ * likewise metadata-only: note operation, bounded note id, a sequence
+ * marker, and — since the pending-row budget (S1j) — the produced row's
+ * P (`syncRowBytes`) are the complete durable shape.
+ *
+ * Pending-byte accounting (batch-jam guard layer 2): a note's charge is
+ * the P of its latest marker carrying one, or the fixed legacy charge
+ * (`LEGACY_SYNC_ROW_CHARGE_BYTES`, deliberately decoupled from the
+ * rising admission bound) when none does — legacy markers loaded from
+ * pre-budget state therefore charge conservatively, never zero, and are
+ * replaced by their true P on the note's next content write or released
+ * on sync confirmation. `checkSyncRowCapacity` refuses a candidate row
+ * that would push the deduped total over
+ * `SYNC_ROW_PENDING_BUDGET_BYTES`; a confirmed drain removes the executed
+ * batch's markers and frees their charges (and their persisted P
+ * entries, rewritten from the surviving markers on the same save).
+ *
+ * Rollback: P persists only in the sync-state store's sidecar record,
+ * never in the main queue record, whose shape and exact-key validation
+ * are unchanged from before the budget existed. A pre-budget build
+ * therefore loads the queue intact on rollback (it never reads the
+ * sidecar); re-upgrading re-derives charges from any surviving sidecar
+ * entries and the legacy charge for the rest.
  */
 
 import {
@@ -17,6 +37,7 @@ import {
   isNotesnookWriteContractError,
   type NotesnookWriteErrorCode,
 } from "./notesnook-write-contract.js";
+import { LEGACY_SYNC_ROW_CHARGE_BYTES, SYNC_ROW_PENDING_BUDGET_BYTES } from "./size-limits.js";
 
 export { NotesnookWriteContractError };
 
@@ -50,6 +71,15 @@ export type SyncLocalCommit = Readonly<{
   readonly pendingSync: true;
   /** Who produced the commit. Absent means `"unknown"`, never `"mcp"`. */
   readonly origin?: SyncOrigin;
+  /**
+   * P of the content row this commit produced (`syncRowBytes` of the
+   * emitted row), for pending-byte accounting. Absent means the commit
+   * produced no content row (or the seam predates the budget): the
+   * coordinator then preserves a replaced marker's recorded P for the
+   * same note, or charges the fixed legacy charge when there is none.
+   * Bytes are metadata, never a body.
+   */
+  readonly syncRowBytes?: number;
 }>;
 
 /**
@@ -73,6 +103,17 @@ export type SyncPendingMarker = Readonly<{
    * is a new marker and starts unapproved.
    */
   readonly approved?: boolean;
+  /**
+   * Recorded P of the pending content row for this marker (see
+   * {@link SyncLocalCommit.syncRowBytes}). Absent on markers written
+   * before the pending-row budget existed and on write-ahead intents or
+   * placeholders whose row has not been produced yet; the coordinator
+   * charges those at the fixed legacy charge, never silently zero.
+   * A marker recorded without P against a note whose replaced marker
+   * carried P inherits that P, so a metadata-only write never lowers a
+   * pending content charge.
+   */
+  readonly syncRowBytes?: number;
 }>;
 
 /** Result of `approvePending`: counts and the sequence bound only. */
@@ -172,6 +213,24 @@ export type SyncLocalCommitResult = Readonly<{
  * so the local commit cannot land without a durable marker.
  */
 export type SyncCapacityResult =
+  | Readonly<{ readonly kind: "accept" }>
+  | Readonly<{ readonly kind: "full"; readonly capacity: number }>;
+
+/**
+ * One candidate content row for the pending-byte budget check: its P and,
+ * for an existing note, the note whose pending charge it replaces. A
+ * create carries no `noteId` (the id does not exist until the write).
+ */
+export type SyncRowBudgetCandidate = Readonly<{
+  readonly syncRowBytes: number;
+  readonly noteId?: string;
+}>;
+
+/**
+ * Result of {@link SyncCoordinator.checkSyncRowCapacity}: `full` reports
+ * the pending-row budget in `capacity`, mirroring {@link SyncCapacityResult}.
+ */
+export type SyncRowCapacityResult =
   | Readonly<{ readonly kind: "accept" }>
   | Readonly<{ readonly kind: "full"; readonly capacity: number }>;
 
@@ -322,12 +381,23 @@ export class SyncCoordinator {
 
     if (isReservedNoteId(id)) fail("invalid_input");
     const origin = stickyOrigin(this.#pending, id, parseOrigin(record));
+    const syncRowBytes = parseSyncRowBytes(record);
+
+    // Dedupe is per (operation, noteId) as before. When this commit
+    // carries no P of its own (a metadata-only write, a delete, a legacy
+    // seam) it inherits the latest recorded P among the markers it
+    // replaces, so it cannot silently lower the note's pending charge.
+    const replaced = this.#pending.filter(
+      (existing) => existing.operation === operation && existing.noteId === id,
+    );
+    const carried = syncRowBytes ?? latestExplicitSyncRowBytes(replaced);
 
     const marker = freezeMarker({
       operation,
       noteId: id,
       sequence: this.#nextSequence,
       origin,
+      ...(carried === undefined ? {} : { syncRowBytes: carried }),
     });
     const nextPending = [
       ...this.#pending.filter(
@@ -363,6 +433,7 @@ export class SyncCoordinator {
     readonly operation: "append" | "update" | "delete";
     readonly noteId: string;
     readonly origin?: SyncOrigin;
+    readonly syncRowBytes?: number;
   }): SyncPendingMarker {
     const record = requireRecord(intent, "sync intent");
     const operation = readProperty(record, "operation");
@@ -376,6 +447,7 @@ export class SyncCoordinator {
       fail("invalid_input");
     }
     const requested = parseOrigin(record);
+    const syncRowBytes = parseSyncRowBytes(record);
     // Nothing is persisted at the bound; an explicit sync drains the queue, so
     // this is the same `sync_required` refusal `checkCapacity` lets a caller
     // predict.
@@ -388,6 +460,7 @@ export class SyncCoordinator {
       noteId,
       sequence: this.#nextSequence,
       origin: stickyOrigin(this.#pending, noteId, requested),
+      ...(syncRowBytes === undefined ? {} : { syncRowBytes }),
     });
     const nextPending = [...this.#pending, marker];
     persist(this.#store, freezeState(nextPending));
@@ -402,9 +475,13 @@ export class SyncCoordinator {
    * note id cannot be a real note; if a crash leaves it behind, it stays
    * pending and its origin keeps blocking. Counts toward the marker cap.
    */
-  recordCreateIntent(intent: { readonly origin?: SyncOrigin }): SyncPendingMarker {
+  recordCreateIntent(intent: {
+    readonly origin?: SyncOrigin;
+    readonly syncRowBytes?: number;
+  }): SyncPendingMarker {
     const record = requireRecord(intent, "create intent");
     const origin = parseOrigin(record);
+    const syncRowBytes = parseSyncRowBytes(record);
     if (this.#pending.length >= MAX_PENDING_MARKERS) {
       fail("sync_required");
     }
@@ -414,6 +491,7 @@ export class SyncCoordinator {
       noteId: `${PENDING_CREATE_PREFIX}${this.#nextSequence}`,
       sequence: this.#nextSequence,
       origin,
+      ...(syncRowBytes === undefined ? {} : { syncRowBytes }),
     });
     const nextPending = [...this.#pending, marker];
     persist(this.#store, freezeState(nextPending));
@@ -428,12 +506,18 @@ export class SyncCoordinator {
    * placeholder's (not the token's), raised to any existing marker's rank for
    * the note. A token that matches no stored placeholder is a no-op.
    */
-  resolveCreateIntent(token: SyncPendingMarker, noteId: string): void {
+  resolveCreateIntent(token: SyncPendingMarker, noteId: string, syncRowBytes?: number): void {
     const record = requireRecord(token, "create intent token");
     const tokenOperation = readProperty(record, "operation");
     const tokenNoteId = readProperty(record, "noteId");
     const tokenSequence = readProperty(record, "sequence");
     if (typeof noteId !== "string" || !validNoteId(noteId) || isReservedNoteId(noteId)) {
+      fail("invalid_input");
+    }
+    if (
+      syncRowBytes !== undefined &&
+      (typeof syncRowBytes !== "number" || !Number.isSafeInteger(syncRowBytes) || syncRowBytes < 1)
+    ) {
       fail("invalid_input");
     }
     const placeholder = this.#pending.find(
@@ -446,11 +530,13 @@ export class SyncCoordinator {
     );
     if (placeholder === undefined) return;
 
+    const carried = syncRowBytes ?? placeholder.syncRowBytes;
     const resolved = freezeMarker({
       operation: "create",
       noteId,
       sequence: this.#nextSequence,
       origin: stickyOrigin(this.#pending, noteId, placeholder.origin),
+      ...(carried === undefined ? {} : { syncRowBytes: carried }),
     });
     const nextPending = [
       ...this.#pending.filter(
@@ -501,6 +587,81 @@ export class SyncCoordinator {
     return Object.freeze({ kind: "accept" as const });
   }
 
+  /**
+   * Deduped pending P total: the sum over notes of each note's latest
+   * recorded `syncRowBytes`, charging the fixed legacy charge for a note
+   * whose markers carry none (legacy markers, intents, placeholders). A
+   * confirmed drain removes the executed batch and frees its charges; a
+   * marker recorded during a flight stays charged.
+   */
+  pendingSyncRowBytes(): number {
+    let total = 0;
+    for (const charge of this.#pendingCharges().values()) total += charge;
+    return total;
+  }
+
+  /**
+   * Pending-byte budget check for one candidate content row (layer 2):
+   * accept when replacing the candidate note's current charge (or adding
+   * a new note's) keeps the deduped total within
+   * `SYNC_ROW_PENDING_BUDGET_BYTES`. Pure metadata; consults no remote
+   * service. The write path calls this before any mutator runs, so a
+   * `full` answer refuses the write with `sync_required` having mutated
+   * nothing. Known residual: an outstanding write-ahead create
+   * placeholder is charged while the create candidate (no noteId yet)
+   * does not subtract it, transiently double-counting one fixed legacy
+   * charge — bounded and safe-direction (draining the queue always
+   * leaves room for placeholder + candidate); revisited with the
+   * ceiling-scale steps.
+   */
+  checkSyncRowCapacity(candidate: SyncRowBudgetCandidate): SyncRowCapacityResult {
+    const record = requireRecord(candidate, "sync row budget candidate");
+    const syncRowBytes = readProperty(record, "syncRowBytes");
+    if (
+      typeof syncRowBytes !== "number" ||
+      !Number.isSafeInteger(syncRowBytes) ||
+      syncRowBytes < 1
+    ) {
+      fail("invalid_input");
+    }
+    const noteId = readProperty(record, "noteId");
+    if (noteId !== undefined) {
+      if (typeof noteId !== "string" || !validNoteId(noteId) || isReservedNoteId(noteId)) {
+        fail("invalid_input");
+      }
+    }
+    const charges = this.#pendingCharges();
+    let total = 0;
+    for (const charge of charges.values()) total += charge;
+    if (typeof noteId === "string") total -= charges.get(noteId) ?? 0;
+    if (total + syncRowBytes > SYNC_ROW_PENDING_BUDGET_BYTES) {
+      return Object.freeze({
+        kind: "full" as const,
+        capacity: SYNC_ROW_PENDING_BUDGET_BYTES,
+      });
+    }
+    return Object.freeze({ kind: "accept" as const });
+  }
+
+  /** Per-note charges behind {@link pendingSyncRowBytes}. */
+  #pendingCharges(): ReadonlyMap<string, number> {
+    const seen = new Set<string>();
+    const latest = new Map<string, { readonly sequence: number; readonly value: number }>();
+    for (const marker of this.#pending) {
+      seen.add(marker.noteId);
+      if (marker.syncRowBytes === undefined) continue;
+      const current = latest.get(marker.noteId);
+      if (current === undefined || marker.sequence > current.sequence) {
+        latest.set(marker.noteId, { sequence: marker.sequence, value: marker.syncRowBytes });
+      }
+    }
+    const charges = new Map<string, number>();
+    for (const noteId of seen) {
+      charges.set(noteId, latest.get(noteId)?.value ?? LEGACY_SYNC_ROW_CHARGE_BYTES);
+    }
+    return charges;
+  }
+
   /** Return a defensive, frozen copy of the bounded queue markers. */
   snapshot(): SyncCoordinatorState {
     return freezeState(this.#pending);
@@ -540,6 +701,7 @@ export class SyncCoordinator {
         sequence: marker.sequence,
         origin: marker.origin,
         approved: true,
+        ...(marker.syncRowBytes === undefined ? {} : { syncRowBytes: marker.syncRowBytes }),
       });
     });
     if (approved > 0) {
@@ -834,6 +996,10 @@ function validateState(value: unknown): SyncCoordinatorState {
     // Absent means not approved; anything but a boolean is rejected.
     const approved = readProperty(markerRecord, "approved");
     if (approved !== undefined && typeof approved !== "boolean") fail("invalid_input");
+    // Markers persisted before the pending-row budget have no
+    // `syncRowBytes`; they stay absent here and are charged at the
+    // fixed legacy charge by the accounting above, never zero.
+    const syncRowBytes = parseSyncRowBytes(markerRecord);
     if (
       !isOperation(operation) ||
       typeof noteId !== "string" ||
@@ -851,6 +1017,7 @@ function validateState(value: unknown): SyncCoordinatorState {
         sequence,
         origin,
         ...(approved === true ? { approved } : {}),
+        ...(syncRowBytes === undefined ? {} : { syncRowBytes }),
       }),
     );
   }
@@ -868,7 +1035,36 @@ function copyMarker(marker: SyncPendingMarker): SyncPendingMarker {
     sequence: marker.sequence,
     origin: marker.origin,
     ...(marker.approved === true ? { approved: true } : {}),
+    ...(marker.syncRowBytes === undefined ? {} : { syncRowBytes: marker.syncRowBytes }),
   });
+}
+
+/**
+ * Read and validate an optional `syncRowBytes` field: absent stays
+ * absent; anything present must be a positive safe integer P.
+ */
+function parseSyncRowBytes(record: Record<string, unknown>): number | undefined {
+  const value = readProperty(record, "syncRowBytes");
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    fail("invalid_input");
+  }
+  return value;
+}
+
+/**
+ * Latest recorded `syncRowBytes` among `markers` (greatest sequence), or
+ * `undefined` when none carries one.
+ */
+function latestExplicitSyncRowBytes(markers: readonly SyncPendingMarker[]): number | undefined {
+  let best: { readonly sequence: number; readonly value: number } | undefined;
+  for (const marker of markers) {
+    if (marker.syncRowBytes === undefined) continue;
+    if (best === undefined || marker.sequence > best.sequence) {
+      best = { sequence: marker.sequence, value: marker.syncRowBytes };
+    }
+  }
+  return best?.value;
 }
 
 function parseOrigin(record: Record<string, unknown>): SyncOrigin {

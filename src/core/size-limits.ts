@@ -273,12 +273,70 @@ export const ADMISSION_ROW_BYTES = 262_144;
  * plaintext check and the Mongo 16 MiB document limit are both looser, so
  * this one number is safe against either server generation.
  *
- * Measurement only for now (ceiling step S0): no production caller gates on
- * this entry yet, so adding it changes no behaviour. Later steps judge a
- * row by this exact ceiling on reads and by this ceiling minus a guard on
- * admission; the guard is a later step's constant, not this entry.
+ * Judged exactly on reads (a later step) and minus the guard below on
+ * admission (S1j, the batch-jam guard's layer 1): no bridge write may
+ * produce a row whose P exceeds {@link NOTESNOOK_ROW_ADMISSION_BYTES}.
  */
 export const NOTESNOOK_ROW_BYTES = 12_533_744;
+
+/**
+ * Guard subtracted from {@link NOTESNOOK_ROW_BYTES} for write admission.
+ *
+ * The cipher-length check itself is deterministic in P and needs no margin;
+ * this guard covers field-set drift only — plugin-shaped boolean forms,
+ * optional-field presence in an admission replica, a future core column,
+ * timestamp digit width. It does not cover codec growth between the
+ * measured form and the stored form (admission measures the stored form)
+ * or a reconstruction error the replica makes by construction (see the
+ * adapter's admission replica).
+ */
+export const NOTESNOOK_ROW_GUARD_BYTES = 4_096;
+
+/**
+ * Largest P the write path admits for one produced content row: the server
+ * ceiling minus {@link NOTESNOOK_ROW_GUARD_BYTES}.
+ *
+ * Layer 1 of the batch-jam guard (S1j). At today's bounds this never binds
+ * before `ADMISSION_ROW_BYTES`: a produced row is at most that many `data`
+ * bytes, and JSON escaping expands `data` by at most six times (control
+ * characters), so P stays far below this entry. It becomes the binding
+ * admission rule only when the data bound rises toward the ceiling.
+ */
+export const NOTESNOOK_ROW_ADMISSION_BYTES = NOTESNOOK_ROW_BYTES - NOTESNOOK_ROW_GUARD_BYTES;
+
+/**
+ * Largest total pending P, summed per note at its latest P, that bridge
+ * writes may leave queued for one push collection (batch-jam guard layer 2).
+ *
+ * Derivation from the push message limit. Core collects unsynced rows 100
+ * per `PushItems` message per collection, and the server caps one message
+ * at 100 MiB = 104,857,600 bytes. Seven near-ceiling rows jam a batch
+ * (7 × 16,710,219 cipher chars ≈ 117 MB at the admission bound), so the
+ * pending total — not just the single row — must be bounded. Reserve
+ * 10 MiB of the message for envelope overhead and rows this bridge did not
+ * write, leaving a 90 MiB cipher budget (94,371,840 chars). A cipher is
+ * base64url(P + 16), about 4/3 × P, so the P budget is 90 MiB × 3/4 =
+ * 67.5 MiB, rounded down to 64 MiB (67,108,864) for per-row base64
+ * rounding and tag bytes. At that budget the worst pending cipher sum is
+ * about (4/3) × (67,108,864 + 64×16) ≈ 89.5M chars — inside both the
+ * 90 MiB cipher budget and the 100 MiB message limit. At the admission
+ * bound five rows fit (5 × 12,529,648 = 62,648,240 ≤ budget; a sixth is
+ * refused); at 4 MiB rows exactly sixteen fit (16 × 4,194,304 = budget).
+ */
+export const SYNC_ROW_PENDING_BUDGET_BYTES = 67_108_864;
+
+/**
+ * Fixed charge for a pending marker with no recorded P (legacy markers,
+ * intents, placeholders, deletes): the coordinator's conservative stand-in
+ * until the row's true P is recorded or the marker drains.
+ *
+ * Deliberately its own number, not derived from `ADMISSION_ROW_BYTES`:
+ * that bound rises in later ceiling steps, and a legacy charge rising with
+ * it would eventually refuse writes on legacy markers alone. This value
+ * equals today's admission bound, which is the bound every pre-budget
+ * marker's row was produced under, and stays fixed as that bound moves.
+ */
+export const LEGACY_SYNC_ROW_CHARGE_BYTES = 262_144;
 
 /**
  * Largest `contentBytes` the write composition will relay back to a caller.
@@ -675,6 +733,10 @@ export const SIZE_LIMITS = Object.freeze({
   STORED_CONTENT_READ_BYTES,
   ADMISSION_ROW_BYTES,
   NOTESNOOK_ROW_BYTES,
+  NOTESNOOK_ROW_GUARD_BYTES,
+  NOTESNOOK_ROW_ADMISSION_BYTES,
+  SYNC_ROW_PENDING_BUDGET_BYTES,
+  LEGACY_SYNC_ROW_CHARGE_BYTES,
   COMPOSITION_RELAY_BYTES,
   LARGE_BODY_SLOT_BYTES,
   MAIN_THREAD_ROW_CHARS,
