@@ -93,6 +93,14 @@ const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
  * SIGKILLed by systemd with the lock left behind.
  */
 const RUNTIME_SHUTDOWN_TIMEOUT_MS = 10_000;
+/**
+ * Floor for the final runtime cleanup (close storage, release the lock)
+ * after the drain budget is spent: cleanup itself is fast (synchronous
+ * closes), so it gets at least this long even when in-flight work ate
+ * the whole drain budget.  Worst-case shutdown is therefore ~11 s,
+ * still below the 15 s TimeoutStopSec (review round 2, M2).
+ */
+const CLEANUP_GRACE_MS = 1_000;
 const DEFAULT_SOCKET_MODE = 0o770;
 const DEFAULT_MAX_CONNECTIONS = 32;
 const MAX_CONNECTIONS = 128;
@@ -568,8 +576,13 @@ export async function startNookdServer(
       for (const state of connections) destroyConnection(state);
       admissionTokens = 0;
       await waitForInFlight(inFlight, Math.min(normalized.shutdownTimeoutMs, remainingMs()));
-      await serverClosed;
-      await operatorServer?.close();
+      // Server/operator close are charged to the same remaining budget
+      // (review round 2, M2): a hang there abandons the close and moves
+      // on rather than eating systemd's SIGKILL margin unbounded.
+      await waitBounded(serverClosed, remainingMs());
+      if (operatorServer !== undefined) {
+        await waitBounded(operatorServer.close(), remainingMs());
+      }
       await unlinkOwnedSocket(normalized.socketPath, ownedSocketIdentity);
       // The runtime drain is bounded by the same total budget
       // (`RUNTIME_SHUTDOWN_TIMEOUT_MS`, 10 s by default, below systemd's
@@ -589,7 +602,9 @@ export async function startNookdServer(
       // unlinked above, so the stop completes inside TimeoutStopSec.
       await waitForRuntimeOps(runtimeOps, remainingMs());
       try {
-        await normalized.runtime.cleanup();
+        const cleanupWork = (async (): Promise<void> => normalized.runtime.cleanup())();
+        const completed = await waitBounded(cleanupWork, Math.max(remainingMs(), CLEANUP_GRACE_MS));
+        if (!completed) throw new Error("cleanup timeout");
       } catch {
         throw nookdServerError("nookd runtime cleanup failed");
       }
@@ -1771,6 +1786,26 @@ async function waitForRuntimeOps(
   });
   try {
     await Promise.race([work, timeout]);
+  } finally {
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+  }
+}
+
+/**
+ * Race `work` against `timeoutMs`: resolves `true` when the work settled
+ * first (a rejection propagates), `false` when the bound was reached and
+ * the work is abandoned.  The race keeps handlers attached to abandoned
+ * work, so a late rejection cannot surface as unhandled.
+ */
+async function waitBounded(work: Promise<unknown>, timeoutMs: number): Promise<boolean> {
+  const TIMEOUT = Symbol("timeout");
+  let timeoutHandle: ReturnType<typeof scheduleTimeout> | undefined;
+  const timeout = new Promise<typeof TIMEOUT>((resolve) => {
+    timeoutHandle = scheduleTimeout(() => resolve(TIMEOUT), timeoutMs);
+  });
+  try {
+    const result = await Promise.race([work, timeout]);
+    return result !== TIMEOUT;
   } finally {
     if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
   }

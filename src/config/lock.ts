@@ -23,25 +23,58 @@
  * wins.  A successful reclaim emits one categorical
  * `startup.lock.stale_reclaimed` log line with no paths and no PIDs.
  *
- * Legacy and corrupt records:
+ * Identity-less records (review round 2, #370): no lock artefact without
+ * a verifiable live holder may block startup forever.  One temporal rule
+ * covers every identity-less artefact — a legacy bare-PID lock, an empty
+ * lock, a corrupt or oversized regular-file lock, and a reclaim-gate
+ * directory with an absent or empty holder:
  *
- *   - A legacy bare PID (`"<pid>\n"`, the pre-v2 format) carries no boot
- *     or start-time proof.  It is reclaimed only when (a) no live process
- *     has that PID in this boot (a zombie counts as dead), or (b) the PID
- *     is alive but belongs to a process that is not a nookd — detected by
- *     reading `/proc/<pid>/cmdline` and checking only whether some
- *     argument's basename is `nookd`/`nookd.js`; the argv itself is never
- *     logged, stored, or forwarded.  A live PID that cannot be classified
- *     this way, our own PID, and a live nookd are refused.  The pre-v2
+ *   - Predating the boot: file mtime before the kernel boot time
+ *     (`btime` in `/proc/stat`) → stale, any format.  The artefact was
+ *     necessarily left by a previous boot (e.g. a legacy lock naming the
+ *     PID this starter was deterministically assigned at reboot).
+ *   - Predating the putative holder: for a legacy record naming a live
+ *     PID (ours included), file mtime before that process's start →
+ *     stale: a record cannot predate its holder, so we did not write it
+ *     (own PID) or the named process did not write it (another live
+ *     process, e.g. a live nookd-named process after a reboot).  Holder
+ *     start is read from the `/proc/<pid>` directory mtime — the kernel's
+ *     realtime start timestamp for the process — rather than derived
+ *     from `btime` + field-22 ticks, which would need a USER_HZ/CLK_TCK
+ *     value Linux does not expose and would inherit btime's 1 s
+ *     granularity; the procfs mtime is the direct kernel value at
+ *     nanosecond timestamp resolution.
+ *   - Grace age: an empty, corrupt/oversized regular-file, or
+ *     absent/empty-gate-holder artefact older than
+ *     `IDENTITYLESS_LOCK_GRACE_MS` (5 s) → stale.  A genuinely in-flight
+ *     acquirer cannot be endangered by this: the create→write window in
+ *     `finishAcquisition` is sub-millisecond with no await in between,
+ *     and even a process paused inside that window fails its own
+ *     re-read verification (inode+record at the path) closed after its
+ *     empty file is reclaimed — it can never become a second holder.
+ *     Fresh identity-less artefacts (current boot, within grace, and
+ *     not predating any named holder) keep refusing.
+ *
+ * Legacy specifics, within that rule:
+ *
+ *   - A legacy bare PID (`"<pid>\n"`, the pre-v2 format) with a live
+ *     holder named by a same-boot, post-holder-start file is reclaimed
+ *     only when the PID belongs to a process that is not a nookd —
+ *     detected by reading `/proc/<pid>/cmdline` and checking only whether
+ *     some argument's basename is `nookd`/`nookd.js`; the argv itself is
+ *     never logged, stored, or forwarded.  A live PID that cannot be
+ *     classified this way and a live nookd are refused.  The pre-v2
  *     two-line form (`"<pid>\n<start>\n"`) is treated the same way, except
  *     that an exact PID+start-time match is refused without the cmdline
  *     check and a start-time mismatch is reclaimed as PID reuse.
- *   - An empty file is an in-flight acquisition (a holder creates the
- *     file before writing) and is refused, never reclaimed.
- *   - Any other unreadable or malformed content (including a symlink, a
- *     non-regular file, or an oversized file) fails closed: acquisition
- *     is refused and a categorical `startup.lock.format_invalid` line is
- *     logged, again with no paths and no PIDs.
+ *   - A corrupt or oversized **regular** file is a torn write from a
+ *     dead holder once it is pre-boot or past grace (reclaimed above);
+ *     while fresh it fails closed with a categorical
+ *     `startup.lock.format_invalid` line.  Symlinks and non-regular
+ *     files always fail closed with that log: no crash of this code can
+ *     produce one (writers only ever create regular files), so one is a
+ *     deliberate local tamper signal in a 0700 service directory and
+ *     stays operator territory.  No paths or PIDs are logged either way.
  *   - Without `/proc` (non-Linux, or the boot ID / our own start time
  *     cannot be read) no reclaim is attempted at all: behaviour is the
  *     pre-#370 fail-closed `wx` refusal, plus a categorical
@@ -56,12 +89,14 @@
  * the record it classified, discards that isolated file, and then wins
  * or loses on its own `wx` create.  A foreign replacement caught by the
  * verification is linked back to the lock path and never unlinked.  A
- * contender that cannot take the gate (a live holder, or an
- * indistinguishable empty/corrupt gate left by a holder killed between
- * `mkdir` and writing its identity file) refuses; that residue can be
- * removed by an operator and never blocks the fast path when no lock
- * file exists.  Stale gate directories are reclaimed by the same
- * rename-aside-and-verify discipline.
+ * contender that cannot take the gate (a live holder, or a fresh
+ * identity-less gate) refuses; a pre-boot or past-grace identity-less
+ * gate is stale under the same temporal rule and is reclaimed by
+ * renaming the whole gate directory aside, verifying directory
+ * identity plus holder absent/empty state, discarding it, and retrying
+ * `mkdir`.  A paused live reclaimer whose gate was taken loses safely
+ * at its rename/`wx`/finish verifications, exactly like a paused `wx`
+ * acquirer above.
  *
  * Release is unchanged in spirit: the file is renamed aside and removed
  * only when its inode and record still match (see
@@ -96,6 +131,17 @@ const HELD: Map<string, HeldLock> = new Map();
 
 /** Bounded lock/gate reads: a holder record is a few hundred bytes. */
 const MAX_LOCK_RECORD_BYTES = 8_192;
+
+/**
+ * Grace for identity-less artefacts (empty/corrupt regular lock files
+ * and absent/empty gate holders): fresh artefacts refuse (a genuine
+ * acquirer is inside its sub-millisecond create→write window), older
+ * ones are stale.  5 s is orders of magnitude beyond that window even
+ * under load or scheduling delay, far below any operator-relevant
+ * outage, and the finish-verification makes even a >5 s paused
+ * acquirer fail closed rather than double-hold (see module header).
+ */
+const IDENTITYLESS_LOCK_GRACE_MS = 5_000;
 
 const lockLogger = createLogger({ bindings: { component: "lock" } });
 
@@ -314,7 +360,53 @@ export function holderRecord(pid: number = process.pid): string {
   return `${JSON.stringify({ v: 2, pid, boot: readBootId(), start: readStartTimeTicks(pid), token })}\n`;
 }
 
-type ProcInfo = Readonly<{ bootId: string; ownStarttime: string }>;
+type ProcInfo = Readonly<{
+  bootId: string;
+  ownStarttime: string;
+  /** Kernel boot time in ms (`btime`), or `null` when unreadable. */
+  bootTimeMs: number | null;
+  /** Our own process start in ms (procfs dir mtime), or `null`. */
+  ownStartMs: number | null;
+  nowMs: number;
+}>;
+
+/** Kernel boot time in ms from `/proc/stat` `btime`, or `null`. */
+function readBootTimeMs(): number | null {
+  try {
+    const match = /^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"));
+    if (match === null) return null;
+    const seconds = Number(match[1]);
+    return Number.isSafeInteger(seconds) && seconds > 0 ? seconds * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * A process's start time in ms: the mtime of `/proc/<pid>`, which the
+ * kernel sets to the process's realtime start instant at nanosecond
+ * timestamp resolution.  Preferred over `btime + field22/CLK_TCK`:
+ * Linux exposes no USER_HZ value to convert ticks with, and `btime`
+ * itself is only second-granular, so the derived instant could be off
+ * by ~1 s either way.  Returns `null` when the entry cannot be read.
+ */
+function procStartMs(pid: number): number | null {
+  try {
+    return lstatSync(`/proc/${pid}`).mtimeMs;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Test-only seam: override the boot time the temporal rule compares
+ * against, so tests can stage a pre-boot artefact on a host whose real
+ * boot was long ago.  Production never sets this.
+ */
+let bootTimeMsOverride: number | null = null;
+export function setLockBootTimeMsForTests(value: number | null): void {
+  bootTimeMsOverride = value;
+}
 
 /** Current-boot facts reclaim decisions need; `null` off Linux / without `/proc`. */
 function currentProcInfo(): ProcInfo | null {
@@ -322,7 +414,26 @@ function currentProcInfo(): ProcInfo | null {
   if (bootId === null) return null;
   const ownStarttime = readStartTimeTicks(process.pid);
   if (ownStarttime === null) return null;
-  return { bootId, ownStarttime };
+  return {
+    bootId,
+    ownStarttime,
+    bootTimeMs: bootTimeMsOverride ?? readBootTimeMs(),
+    ownStartMs: procStartMs(process.pid),
+    nowMs: Date.now(),
+  };
+}
+
+function predatesBoot(mtimeMs: number, proc: ProcInfo): boolean {
+  return proc.bootTimeMs !== null && mtimeMs < proc.bootTimeMs;
+}
+
+function olderThanGrace(mtimeMs: number, proc: ProcInfo): boolean {
+  return proc.nowMs - mtimeMs > IDENTITYLESS_LOCK_GRACE_MS;
+}
+
+/** The unified temporal rule for identity-less artefacts (module header). */
+function identitylessStaleByTime(mtimeMs: number, proc: ProcInfo): boolean {
+  return predatesBoot(mtimeMs, proc) || olderThanGrace(mtimeMs, proc);
 }
 
 type ParsedRecord =
@@ -390,53 +501,75 @@ function isNookdProcess(pid: number): boolean | null {
   }
 }
 
+type ProcLookup =
+  | Readonly<{ kind: "found"; state: string; starttime: string }>
+  | Readonly<{ kind: "dead" }>
+  | Readonly<{ kind: "unknown" }>;
+
+function lookupProcStat(pid: number): ProcLookup {
+  const stat = readProcStat(pid);
+  if (stat !== null) return { kind: "found", state: stat.state, starttime: stat.starttime };
+  try {
+    readFileSync(`/proc/${pid}/stat`, "utf8");
+    return { kind: "unknown" };
+  } catch (error) {
+    return (error as { code?: string }).code === "ENOENT" ? { kind: "dead" } : { kind: "unknown" };
+  }
+}
+
 /**
  * Decide whether an existing record describes a live holder.  Refusal is
  * the exception, not the default: only a current-boot record whose exact
- * process is alive (or an indistinguishable in-flight/unknown record)
- * refuses.
+ * process is alive (or an indistinguishable fresh/unknown record)
+ * refuses.  Identity-less records (empty, corrupt, legacy) additionally
+ * follow the temporal rule in the module header via `mtimeMs`.
  */
-function classifyHolder(content: string, proc: ProcInfo): LockClass {
+function classifyHolder(content: string, proc: ProcInfo, mtimeMs: number): LockClass {
   const parsed = parseHolderRecord(content);
   if (parsed.kind === "empty") {
-    // A holder creates the file before writing its record; this window
-    // must never be stolen.
-    return { kind: "live" };
+    // Fresh empty = in-flight acquirer (sub-millisecond window).  A
+    // pre-boot or past-grace empty file has no live acquirer; reclaiming
+    // it is safe because a genuinely paused acquirer fails its own
+    // finish-verification closed (see module header).
+    return identitylessStaleByTime(mtimeMs, proc) ? { kind: "stale" } : { kind: "live" };
   }
-  if (parsed.kind === "corrupt") return { kind: "indeterminate", corrupt: true };
+  if (parsed.kind === "corrupt") {
+    return identitylessStaleByTime(mtimeMs, proc)
+      ? { kind: "stale" }
+      : { kind: "indeterminate", corrupt: true };
+  }
 
   if (parsed.kind === "v2") {
+    // The v2 path stays exact: boot ID + PID + start time, no temporal rule.
     if (parsed.boot !== proc.bootId) return { kind: "stale" };
-    const stat = readProcStat(parsed.pid);
-    if (stat === null) {
-      // No such process in this boot (a vanished /proc entry is a dead PID).
-      try {
-        readFileSync(`/proc/${parsed.pid}/stat`, "utf8");
-        return { kind: "indeterminate", corrupt: false };
-      } catch (error) {
-        if ((error as { code?: string }).code === "ENOENT") return { kind: "stale" };
-        return { kind: "indeterminate", corrupt: false };
-      }
-    }
-    if (stat.state === "Z") return { kind: "stale" };
-    return stat.starttime === parsed.start ? { kind: "live" } : { kind: "stale" };
+    const lookup = lookupProcStat(parsed.pid);
+    if (lookup.kind === "dead") return { kind: "stale" };
+    if (lookup.kind === "unknown") return { kind: "indeterminate", corrupt: false };
+    if (lookup.state === "Z") return { kind: "stale" };
+    return lookup.starttime === parsed.start ? { kind: "live" } : { kind: "stale" };
   }
 
-  // Legacy formats.
-  if (parsed.pid === process.pid) return { kind: "live" };
-  const stat = readProcStat(parsed.pid);
-  if (stat === null) {
-    try {
-      readFileSync(`/proc/${parsed.pid}/stat`, "utf8");
-      return { kind: "indeterminate", corrupt: false };
-    } catch (error) {
-      if ((error as { code?: string }).code === "ENOENT") return { kind: "stale" };
-      return { kind: "indeterminate", corrupt: false };
-    }
+  // Legacy formats: identity-less, so the temporal rule applies first.
+  if (predatesBoot(mtimeMs, proc)) return { kind: "stale" };
+  if (parsed.pid === process.pid) {
+    // A record naming us cannot predate our own start — that file is a
+    // previous holder's (deterministic PID reuse across boots is the
+    // production case).  Written after we started, it is a genuine
+    // double-acquire (the HELD map normally catches this earlier).
+    if (proc.ownStartMs !== null && mtimeMs < proc.ownStartMs) return { kind: "stale" };
+    return { kind: "live" };
   }
-  if (stat.state === "Z") return { kind: "stale" };
+  const lookup = lookupProcStat(parsed.pid);
+  if (lookup.kind === "dead") return { kind: "stale" };
+  if (lookup.kind === "unknown") return { kind: "indeterminate", corrupt: false };
+  if (lookup.state === "Z") return { kind: "stale" };
+  // A record cannot predate the live process it names, whatever the
+  // process is: written before it started, it is not its lock.
+  const holderStartMs = procStartMs(parsed.pid);
+  if (holderStartMs === null) return { kind: "indeterminate", corrupt: false };
+  if (mtimeMs < holderStartMs) return { kind: "stale" };
   if (parsed.start !== null) {
-    return stat.starttime === parsed.start ? { kind: "live" } : { kind: "stale" };
+    return lookup.starttime === parsed.start ? { kind: "live" } : { kind: "stale" };
   }
   const nookd = isNookdProcess(parsed.pid);
   if (nookd === true) return { kind: "live" };
@@ -446,7 +579,15 @@ function classifyHolder(content: string, proc: ProcInfo): LockClass {
 
 type LockFileSnapshot =
   | Readonly<{ kind: "absent" }>
-  | Readonly<{ kind: "present"; ino: number; dev: number; content: string }>
+  | Readonly<{
+      kind: "present";
+      ino: number;
+      dev: number;
+      mtimeMs: number;
+      size: number;
+      /** File content, or `null` for an oversized regular file (not read). */
+      content: string | null;
+    }>
   | Readonly<{ kind: "indeterminate"; corrupt: boolean }>;
 
 function readLockFile(path: string): LockFileSnapshot {
@@ -457,19 +598,50 @@ function readLockFile(path: string): LockFileSnapshot {
     if ((error as { code?: string }).code === "ENOENT") return { kind: "absent" };
     return { kind: "indeterminate", corrupt: false };
   }
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_LOCK_RECORD_BYTES) {
+  // Symlinks and non-regular files are a tamper signal (see module
+  // header): always indeterminate-corrupt, never reclaimed by time.
+  if (!stat.isFile() || stat.isSymbolicLink()) {
     return { kind: "indeterminate", corrupt: true };
+  }
+  if (stat.size > MAX_LOCK_RECORD_BYTES) {
+    return {
+      kind: "present",
+      ino: stat.ino,
+      dev: stat.dev,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      content: null,
+    };
   }
   try {
     return {
       kind: "present",
       ino: stat.ino,
       dev: stat.dev,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
       content: readFileSync(path, "utf8"),
     };
   } catch {
     return { kind: "indeterminate", corrupt: false };
   }
+}
+
+/**
+ * Classify a present snapshot's content, applying the temporal rule to
+ * oversized regular files (`content === null`) exactly as to corrupt
+ * ones: pre-boot or past-grace → stale, fresh → indeterminate-corrupt.
+ */
+function classifySnapshot(
+  snapshot: Extract<LockFileSnapshot, { kind: "present" }>,
+  proc: ProcInfo,
+): LockClass {
+  if (snapshot.content === null) {
+    return identitylessStaleByTime(snapshot.mtimeMs, proc)
+      ? { kind: "stale" }
+      : { kind: "indeterminate", corrupt: true };
+  }
+  return classifyHolder(snapshot.content, proc, snapshot.mtimeMs);
 }
 
 function uniqueSibling(path: string, tag: string): string {
@@ -480,12 +652,72 @@ function gateDirFor(lockCanonical: string): string {
   return `${lockCanonical}.reclaim`;
 }
 
+type GateSnapshot = Readonly<{
+  ino: number;
+  dev: number;
+  mtimeMs: number;
+  holder: LockFileSnapshot;
+}>;
+
+function snapshotGateDir(gateDir: string, holderPath: string): GateSnapshot | null {
+  try {
+    const stat = lstatSync(gateDir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) return null;
+    return {
+      ino: stat.ino,
+      dev: stat.dev,
+      mtimeMs: stat.mtimeMs,
+      holder: readLockFile(holderPath),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function gateSnapshotsMatch(a: GateSnapshot, b: GateSnapshot): boolean {
+  if (a.ino !== b.ino || a.dev !== b.dev) return false;
+  if (a.holder.kind !== b.holder.kind) return false;
+  if (a.holder.kind === "absent") return true;
+  if (a.holder.kind === "present" && b.holder.kind === "present") {
+    return (
+      a.holder.ino === b.holder.ino &&
+      a.holder.dev === b.holder.dev &&
+      a.holder.mtimeMs === b.holder.mtimeMs &&
+      a.holder.size === b.holder.size &&
+      a.holder.content === b.holder.content
+    );
+  }
+  return false;
+}
+
+/**
+ * Whether an existing gate is stale residue that may be discarded.
+ * A gate with a present holder file classifies exactly like a lock
+ * record (v2 exact, or the identity-less temporal rule).  A gate whose
+ * holder is absent — a reclaimer killed between `mkdir` and writing
+ * its identity — is an empty identity-less artefact timed by the gate
+ * directory's own mtime.  A non-regular holder refuses (tamper signal,
+ * as for lock files).
+ */
+function gateIsStale(gate: GateSnapshot, proc: ProcInfo): boolean {
+  if (gate.holder.kind === "present") {
+    return classifySnapshot(gate.holder, proc).kind === "stale";
+  }
+  if (gate.holder.kind === "absent") {
+    // No holder file: an empty identity-less artefact timed by the
+    // gate directory's own mtime (when the killed reclaimer made it).
+    return classifyHolder("", proc, gate.mtimeMs).kind === "stale";
+  }
+  return false;
+}
+
 /**
  * Take the reclaim gate: a fixed-name directory created with `mkdir`.
  * While held, no other reclaimer may detach the stale lock.  A stale
- * gate (its recorded holder is dead, from another boot, or a reused PID)
- * is reclaimed by renaming the directory aside, verifying the identity
- * file inside, and removing only that verified directory.
+ * gate (its recorded holder is dead/from another boot/reused, or it is
+ * identity-less residue past the temporal rule) is reclaimed by
+ * renaming the directory aside, verifying directory identity plus
+ * holder state, and removing only that verified directory.
  */
 function acquireReclaimGate(lockCanonical: string, record: string, proc: ProcInfo): boolean {
   const gateDir = gateDirFor(lockCanonical);
@@ -495,10 +727,9 @@ function acquireReclaimGate(lockCanonical: string, record: string, proc: ProcInf
       mkdirSync(gateDir, 0o700);
     } catch (error) {
       if ((error as { code?: string }).code !== "EEXIST") return false;
-      // A gate already exists.  Classify its identity before touching it.
-      const snapshot = readLockFile(holderPath);
-      if (snapshot.kind !== "present") return false;
-      if (classifyHolder(snapshot.content, proc).kind !== "stale") return false;
+      // A gate already exists.  Classify it before touching it.
+      const snapshot = snapshotGateDir(gateDir, holderPath);
+      if (snapshot === null || !gateIsStale(snapshot, proc)) return false;
       let detached: string;
       try {
         detached = uniqueSibling(gateDir, "stale");
@@ -507,8 +738,8 @@ function acquireReclaimGate(lockCanonical: string, record: string, proc: ProcInf
         if ((renameError as { code?: string }).code === "ENOENT") continue;
         return false;
       }
-      const verified = readLockFile(join(detached, "holder"));
-      if (verified.kind !== "present" || verified.content !== snapshot.content) {
+      const verified = snapshotGateDir(detached, join(detached, "holder"));
+      if (verified === null || !gateSnapshotsMatch(verified, snapshot)) {
         // We detached someone else's gate; put it back if the name is free.
         try {
           lstatSync(gateDir);
@@ -522,7 +753,9 @@ function acquireReclaimGate(lockCanonical: string, record: string, proc: ProcInf
         return false;
       }
       try {
-        unlinkSync(join(detached, "holder"));
+        if (verified.holder.kind === "present") {
+          unlinkSync(join(detached, "holder"));
+        }
         rmdirSync(detached);
       } catch {
         return false;
@@ -596,8 +829,9 @@ function finishAcquisition(
   }
   if (written !== buf.length) {
     // Removal is best-effort.  Its outcome is not consumed: if the file
-    // remains, acquisition still fails closed.  (An empty remnant is
-    // refused as in-flight by the next starter.)
+    // remains, acquisition still fails closed.  (A fresh empty remnant
+    // is refused as in-flight by the next starter; one past the grace
+    // is reclaimed by it — see the module header.)
     try {
       releaseOwnedLockFile(canonical, ino, undefined);
     } catch {
@@ -610,6 +844,11 @@ function finishAcquisition(
     }
     return null;
   }
+  // Ownership verify: the file at the path must still be the inode we
+  // created carrying our record.  This is what makes reclaiming a
+  // past-grace empty file safe against a genuinely paused acquirer: it
+  // resumes, writes to its detached inode, reads back a different
+  // inode/record here, and fails closed instead of double-holding.
   const check = readLockFile(canonical);
   if (check.kind !== "present" || check.ino !== ino || check.content !== record) {
     try {
@@ -635,7 +874,13 @@ function finishAcquisition(
  */
 function reclaimStaleLock(
   canonical: string,
-  expected: Readonly<{ ino: number; dev: number; content: string }>,
+  expected: Readonly<{
+    ino: number;
+    dev: number;
+    mtimeMs: number;
+    size: number;
+    content: string | null;
+  }>,
   record: string,
   proc: ProcInfo,
 ): HeldLock | null {
@@ -646,11 +891,13 @@ function reclaimStaleLock(
       if (
         fresh.ino !== expected.ino ||
         fresh.dev !== expected.dev ||
+        fresh.mtimeMs !== expected.mtimeMs ||
+        fresh.size !== expected.size ||
         fresh.content !== expected.content
       ) {
         return null;
       }
-      if (classifyHolder(fresh.content, proc).kind !== "stale") return null;
+      if (classifySnapshot(fresh, proc).kind !== "stale") return null;
       let detached: string;
       try {
         detached = uniqueSibling(canonical, "stale");
@@ -665,6 +912,8 @@ function reclaimStaleLock(
           isolated.kind === "present" &&
           isolated.ino === expected.ino &&
           isolated.dev === expected.dev &&
+          isolated.mtimeMs === expected.mtimeMs &&
+          isolated.size === expected.size &&
           isolated.content === expected.content;
         if (!matches) {
           // A foreign (live) replacement was detached: link it back and
@@ -753,7 +1002,7 @@ export function tryAcquireLock(stateDir: string): (() => void) | null {
         if (existing.corrupt) lockLogger.warn("startup.lock.format_invalid", {});
         return null;
       }
-      const classification = classifyHolder(existing.content, proc);
+      const classification = classifySnapshot(existing, proc);
       if (classification.kind === "live") return null;
       if (classification.kind === "indeterminate") {
         if (classification.corrupt) lockLogger.warn("startup.lock.format_invalid", {});
@@ -761,7 +1010,13 @@ export function tryAcquireLock(stateDir: string): (() => void) | null {
       }
       const held = reclaimStaleLock(
         canonical,
-        { ino: existing.ino, dev: existing.dev, content: existing.content },
+        {
+          ino: existing.ino,
+          dev: existing.dev,
+          mtimeMs: existing.mtimeMs,
+          size: existing.size,
+          content: existing.content,
+        },
         record,
         proc,
       );

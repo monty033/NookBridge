@@ -11,7 +11,18 @@
 
 import type { Buffer } from "node:buffer";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout } from "node:timers";
@@ -24,6 +35,7 @@ import {
   lockFileExists,
   lockPath,
   releaseLock,
+  setLockBootTimeMsForTests,
   tryAcquireLock,
 } from "../src/config/lock.js";
 
@@ -38,6 +50,17 @@ function startTimeOf(pid: number): string {
   return fields[19] as string;
 }
 
+/** Process start in ms, exactly as the lock derives it: /proc/<pid> mtime. */
+function procStartMsOf(pid: number): number {
+  return lstatSync(`/proc/${pid}`).mtimeMs;
+}
+
+/** Set a path's mtime to an absolute epoch-ms instant. */
+function setMtimeMs(path: string, mtimeMs: number): void {
+  const when = new Date(mtimeMs);
+  utimesSync(path, when, when);
+}
+
 /** A v2 holder record for `pid`, with selected identity fields replaced. */
 function v2Record(pid: number, overrides: Record<string, unknown> = {}): string {
   const parsed = JSON.parse(holderRecord(pid)) as Record<string, unknown>;
@@ -49,6 +72,7 @@ describe("Stage 1 — single-instance lock: stale recovery (#370)", () => {
   const children: ChildProcess[] = [];
 
   afterEach(() => {
+    setLockBootTimeMsForTests(null);
     vi.restoreAllMocks();
     for (const child of children.splice(0)) {
       child.kill("SIGKILL");
@@ -273,6 +297,224 @@ describe("Stage 1 — single-instance lock: stale recovery (#370)", () => {
     expect(lockFileExists(dir)).toBe(true);
     expect(existsSync(path)).toBe(true);
   });
+
+  // ---- Review round 2: unified temporal rule for identity-less artefacts ----
+
+  it("reclaims a legacy own-PID lock aged before our own start (deterministic PID reuse)", () => {
+    const dir = freshDir();
+    const path = lockPath(dir);
+    writeFileSync(path, `${process.pid}\n`);
+    setMtimeMs(path, procStartMsOf(process.pid) - 60_000);
+
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    release?.();
+  });
+
+  it("reclaims a legacy lock predating a live nookd-named holder's start", async () => {
+    const dir = freshDir();
+    const holder = liveNookdProcess(dir);
+    await waitForCmdline(holder.pid as number, "nookd.js");
+    const path = lockPath(dir);
+    writeFileSync(path, `${holder.pid}\n`);
+    setMtimeMs(path, procStartMsOf(holder.pid as number) - 60_000);
+
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    release?.();
+  });
+
+  it("reclaims a pre-boot legacy lock naming a live nookd (btime seam)", async () => {
+    const dir = freshDir();
+    const holder = liveNookdProcess(dir);
+    await waitForCmdline(holder.pid as number, "nookd.js");
+    const path = lockPath(dir);
+    writeFileSync(path, `${holder.pid}\n`);
+    // The lock is newer than the holder, so only the pre-boot rule can
+    // reclaim it: fake a boot time after the lock's mtime.
+    setLockBootTimeMsForTests(Date.now() + 60_000);
+
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    release?.();
+  });
+
+  it("reclaims a pre-boot empty lock (btime seam)", () => {
+    const dir = freshDir();
+    const path = lockPath(dir);
+    writeFileSync(path, "");
+    setLockBootTimeMsForTests(Date.now() + 60_000);
+
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    release?.();
+  });
+
+  it("reclaims a pre-boot corrupt lock (btime seam)", () => {
+    const dir = freshDir();
+    const path = lockPath(dir);
+    writeFileSync(path, "torn write from a previous boot\n");
+    setLockBootTimeMsForTests(Date.now() + 60_000);
+
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    release?.();
+  });
+
+  it("reclaims a pre-boot gate residue with a stale lock (btime seam)", () => {
+    const dir = freshDir();
+    const path = lockPath(dir);
+    writeFileSync(path, v2Record(deadPid(), { start: "12345" }));
+    mkdirSync(`${path}.reclaim`, { mode: 0o700 });
+    setLockBootTimeMsForTests(Date.now() + 60_000);
+
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    release?.();
+  });
+
+  it("reclaims an aged empty lock (past grace)", () => {
+    const dir = freshDir();
+    const path = lockPath(dir);
+    writeFileSync(path, "");
+    setMtimeMs(path, Date.now() - 60_000);
+
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    release?.();
+  });
+
+  it("reclaims an aged corrupt lock (past grace)", () => {
+    const dir = freshDir();
+    const path = lockPath(dir);
+    writeFileSync(path, "torn write\n");
+    setMtimeMs(path, Date.now() - 60_000);
+
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    release?.();
+  });
+
+  it("refuses a fresh oversized lock, reclaims it aged, and always refuses a symlink", () => {
+    const dir = freshDir();
+    const path = lockPath(dir);
+    writeFileSync(path, "x".repeat(9_000));
+
+    expect(tryAcquireLock(dir)).toBeNull();
+    expect(existsSync(path)).toBe(true);
+
+    setMtimeMs(path, Date.now() - 60_000);
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    release?.();
+
+    const target = join(dir, "elsewhere.txt");
+    writeFileSync(target, "target\n");
+    symlinkSync(target, path);
+    setMtimeMs(target, Date.now() - 60_000);
+    expect(tryAcquireLock(dir)).toBeNull();
+    expect(existsSync(path)).toBe(true);
+  });
+
+  it("refuses fresh gate residue, reclaims aged gate residue (absent and empty holder)", () => {
+    const dir = freshDir();
+    const path = lockPath(dir);
+    const stale = v2Record(deadPid(), { start: "12345" });
+    writeFileSync(path, stale);
+    const gateDir = `${path}.reclaim`;
+    mkdirSync(gateDir, { mode: 0o700 });
+
+    // Fresh absent holder: a live reclaimer may be mid-acquire.
+    expect(tryAcquireLock(dir)).toBeNull();
+    expect(readFileSync(path, "utf8")).toBe(stale);
+    expect(existsSync(gateDir)).toBe(true);
+
+    // Aged absent holder: stale residue, reclaimed through the gate path.
+    setMtimeMs(gateDir, Date.now() - 60_000);
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    release?.();
+
+    // Aged empty holder file: same rule via the holder's mtime.
+    writeFileSync(path, stale);
+    mkdirSync(gateDir, { mode: 0o700 });
+    const holderPath = join(gateDir, "holder");
+    writeFileSync(holderPath, "");
+    setMtimeMs(holderPath, Date.now() - 60_000);
+    setMtimeMs(gateDir, Date.now() - 60_000);
+    const again = tryAcquireLock(dir);
+    expect(again).not.toBeNull();
+    again?.();
+  });
+
+  it("a paused in-flight acquirer whose empty lock was reclaimed fails closed on resume", async () => {
+    const dir = freshDir();
+    const resumed = join(dir, "resume");
+    const resultFile = join(dir, "child-result.txt");
+    const childSource = `
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import { join } from "node:path";
+import process from "node:process";
+
+const [lockFile, readyFile, resumeFile, resultPath] = process.argv.slice(-4);
+// Stage 1 of a real acquisition: exclusive create, then pause before the
+// record write (the paused-acquirer window the grace rule must survive).
+const fd = openSync(lockFile, "wx", 0o600);
+const ino = fstatSync(fd).ino;
+writeFileSync(readyFile, "ready");
+const deadline = Date.now() + 30000;
+while (!existsSync(resumeFile)) {
+  if (Date.now() > deadline) process.exit(1);
+}
+const record = "paused-acquirer-record\\n";
+writeSync(fd, Buffer.from(record, "utf8"), 0, Buffer.byteLength(record), 0);
+closeSync(fd);
+// finishAcquisition's verify: path must still be our inode + record.
+const checkIno = (await import("node:fs")).lstatSync(lockFile).ino;
+const checkContent = readFileSync(lockFile, "utf8");
+const held = checkIno === ino && checkContent === record;
+writeFileSync(resultPath, held ? "held" : "failed-closed");
+process.exit(held ? 0 : 3);
+`;
+    const childPath = join(dir, "paused-acquirer.mjs");
+    writeFileSync(childPath, childSource);
+    const child = spawn(
+      process.execPath,
+      [childPath, lockPath(dir), join(dir, "ready"), resumed, resultFile],
+      { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] },
+    );
+    children.push(child);
+    const diag: string[] = [];
+    child.stdout?.on("data", (chunk: Buffer) => diag.push(String(chunk)));
+    child.stderr?.on("data", (chunk: Buffer) => diag.push(String(chunk)));
+
+    const readyDeadline = Date.now() + 30_000;
+    while (Date.now() < readyDeadline && !existsSync(join(dir, "ready"))) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(existsSync(join(dir, "ready")), diag.join("\n")).toBe(true);
+
+    // Age the empty lock past grace, then reclaim it from this process.
+    setMtimeMs(lockPath(dir), Date.now() - 60_000);
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    expect(tryAcquireLock(dir)).toBeNull();
+
+    // Resume the paused acquirer: its verify must fail closed (exit 3),
+    // and this process must remain the sole holder.
+    writeFileSync(resumed, "");
+    const code = await new Promise<number | null>((resolve) => {
+      child.on("exit", (exitCode) => resolve(exitCode));
+    });
+    expect(code, diag.join("\n")).toBe(3);
+    expect(readFileSync(resultFile, "utf8")).toBe("failed-closed");
+    expect(tryAcquireLock(dir)).toBeNull();
+    const record = JSON.parse(readFileSync(lockPath(dir), "utf8")) as Record<string, unknown>;
+    expect(record["pid"]).toBe(process.pid);
+
+    release?.();
+    expect(existsSync(lockPath(dir))).toBe(false);
+  }, 60_000);
 
   it("races N concurrent acquirers in separate processes to exactly one winner", async () => {
     const dir = freshDir();

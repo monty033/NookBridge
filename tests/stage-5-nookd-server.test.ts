@@ -714,6 +714,34 @@ describe("R4 — runtime ownership outlives the transport", () => {
     }
   });
 
+  it("bounds a never-settling runtime cleanup instead of hanging shutdown (#370 r2)", async () => {
+    const directory = await mkdtemp(path.join("/tmp", "nbk-r4-cleanup-"));
+    tempDirectories.push(directory);
+    const socketPath = path.join(directory, "nookbridge.sock");
+    const cleanup = vi.fn(() => new Promise<void>(() => undefined));
+    const handle = await startNookdServer({
+      socketPath,
+      runtime: Object.freeze({
+        search: async () => [],
+        cleanup,
+      }) as NookdServerRuntime,
+      installSignalHandlers: false,
+      runtimeShutdownTimeoutMs: 100,
+      resolvePeer: async (): Promise<OperatorPeer> => ({
+        uid: process.getuid?.() ?? 0,
+        gid: process.getgid?.() ?? 0,
+        groups: [],
+      }),
+    });
+    // Not pushed to `handles`: the shared afterEach would re-await this
+    // already-rejected shutdown.  The shutdown below unlinks the socket.
+
+    const startedMs = Date.now();
+    await expect(handle.shutdown()).rejects.toThrow("nookd runtime cleanup failed");
+    expect(Date.now() - startedMs).toBeLessThan(5_000);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the connection slot occupied until detached runtime work settles", async () => {
     const { socketPath, records, search, gate } = await ownershipFixture({ maxConnections: 1 });
     const a = await connect(socketPath);

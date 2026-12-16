@@ -21,16 +21,27 @@
  * deliberately never-settling search exits inside the 10 s shutdown
  * bound (well under systemd's 15 s TimeoutStopSec) leaving no lock;
  * (e) a legacy bare-PID lock with a dead PID starts per policy.
+ * Review round 2 adds: (f) an empty lock aged past the 5 s grace starts;
+ * (g) gate residue (empty aged holder) beside a stale lock starts; (h) a
+ * pre-boot legacy lock naming a live nookd-named process starts.  (h)
+ * cannot be staged with the child's own future PID, so it pins the
+ * pre-boot rule instead: the lock names a live dummy `nookd.js` process
+ * and is written after that process started (holder-start cannot reclaim
+ * it), while the child harness sets the lock's test-only btime seam
+ * (`NB_SMOKE_BOOT_TIME_MS`, read only by this script's child) to after
+ * the lock's mtime — only the pre-boot rule can then reclaim it.
  */
 
 import { spawn, spawnSync } from "node:child_process";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -197,6 +208,10 @@ function FakeDatabase() {
 }
 
 try {
+  if (process.env.NB_SMOKE_BOOT_TIME_MS) {
+    const { setLockBootTimeMsForTests } = await import(${JSON.stringify(pathToFileURL(dist("config/lock.js")).href)});
+    setLockBootTimeMsForTests(Number(process.env.NB_SMOKE_BOOT_TIME_MS));
+  }
   const runtime = await createProductionServiceRuntime({
     stateDir,
     keys: createSystemdCredentialKeyStore({ credentialsDirectory: credentialsDir }),
@@ -238,10 +253,11 @@ function check(label, ok, detail = "") {
   return ok;
 }
 
-function startDaemon(socket) {
+function startDaemon(socket, extraEnv = {}) {
   const child = spawn(process.execPath, [childPath, stateDir, socket, credentialsDir], {
     cwd: repoRoot,
     stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, ...extraEnv },
   });
   const captured = { stdout: "", stderr: "" };
   child.stdout.on("data", (chunk) => {
@@ -388,6 +404,75 @@ try {
     cleanExit !== null && !existsSync(lockPath),
     `exit in ${Date.now() - cleanStarted} ms`,
   );
+
+  const ageSeconds = (path, msAgo) => {
+    const when = new Date(Date.now() - msAgo);
+    utimesSync(path, when, when);
+  };
+  async function startAndStop(label, daemon, startedMs) {
+    live.push(daemon.child);
+    await waitFor(() => daemon.captured.stdout.includes("READY"), 30_000, `${label} READY`);
+    await waitHealthy(socketPath);
+    check(
+      label,
+      daemon.captured.stdout.includes("startup.lock.stale_reclaimed"),
+      `READY+health in ${Date.now() - startedMs} ms`,
+    );
+    daemon.child.kill("SIGTERM");
+    const exit = await waitExit(daemon.child, 15_000);
+    check(`${label} — clean stop releases lock`, exit !== null && !existsSync(lockPath));
+  }
+
+  // (f) Empty lock aged past the 5 s grace.
+  writeFileSync(lockPath, "", { mode: 0o600 });
+  ageSeconds(lockPath, 60_000);
+  await startAndStop(
+    "(f) aged empty lock reclaimed and healthy",
+    startDaemon(socketPath),
+    Date.now(),
+  );
+
+  // (g) Gate residue: empty aged holder beside a stale (other-boot) lock.
+  const deadPid = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" }).pid;
+  writeFileSync(
+    lockPath,
+    `${JSON.stringify({ v: 2, pid: deadPid, boot: "previous-boot", start: "1", token: "smoke" })}\n`,
+    { mode: 0o600 },
+  );
+  const gateDir = `${lockPath}.reclaim`;
+  mkdirSync(gateDir, { mode: 0o700 });
+  const gateHolder = join(gateDir, "holder");
+  writeFileSync(gateHolder, "", { mode: 0o600 });
+  ageSeconds(gateHolder, 60_000);
+  ageSeconds(gateDir, 60_000);
+  await startAndStop(
+    "(g) aged gate residue + stale lock reclaimed and healthy",
+    startDaemon(socketPath),
+    Date.now(),
+  );
+
+  // (h) Pre-boot legacy lock naming a live nookd-named process.  The lock
+  // is written after the dummy started (holder-start cannot reclaim it);
+  // the child's btime seam pins the boot time after the lock's mtime, so
+  // only the pre-boot rule reclaims it.  See the header for why the seam
+  // replaces staging the child's own future PID.
+  const dummyDir = join(root, "dummy");
+  mkdirSync(dummyDir, { mode: 0o700 });
+  const dummyScript = join(dummyDir, "nookd.js");
+  writeFileSync(dummyScript, "setTimeout(() => {}, 60000);\n");
+  const dummy = spawn(process.execPath, [dummyScript], { stdio: "ignore" });
+  live.push(dummy);
+  const dummyStartMs = lstatSync(`/proc/${dummy.pid}`).mtimeMs;
+  writeFileSync(lockPath, `${dummy.pid}\n`, { mode: 0o600 });
+  const lockMtimeMs = dummyStartMs + 500;
+  const lockWhen = new Date(lockMtimeMs);
+  utimesSync(lockPath, lockWhen, lockWhen);
+  await startAndStop(
+    "(h) pre-boot legacy lock (live nookd PID, btime seam) reclaimed and healthy",
+    startDaemon(socketPath, { NB_SMOKE_BOOT_TIME_MS: String(lockMtimeMs + 60_000) }),
+    Date.now(),
+  );
+  dummy.kill("SIGKILL");
 } catch (error) {
   check("smoke harness", false, error instanceof Error ? error.message : "unknown error");
   for (const child of live) {
