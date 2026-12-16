@@ -1039,13 +1039,13 @@ describe("bundle reinitialize — exclusive ownership", () => {
     }
   });
 
-  it("refuses a stale lock file and preserves it", async () => {
+  it("reclaims a stale lock whose holder is dead and reinitializes (#370)", async () => {
     const root = mkRoot("nookbridge-bundle-lock-stale-");
-    const { stateDir, credentialsDir, memberBytes } = buildBundleFixture(root);
-    // A pid far above pid_max is not alive (ESRCH). Even so, a stale lock fails
-    // closed: nothing reclaims it, and an operator removes it by hand.
-    const staleContents = "2147483646\n";
-    writeFileSync(lockPath(stateDir), staleContents);
+    const { stateDir, credentialsDir } = buildBundleFixture(root);
+    // A pid far above pid_max is not alive (ESRCH). Under the #370 lock
+    // contract a dead holder's legacy lock is stale and is reclaimed under
+    // the gate; a live holder still refuses (previous test).
+    writeFileSync(lockPath(stateDir), "2147483646\n");
 
     const result = await runBundle(
       ["bundle", "reinitialize", APPROVE, ACK],
@@ -1053,16 +1053,9 @@ describe("bundle reinitialize — exclusive ownership", () => {
       credentialsDir,
     );
 
-    expect(result.kind).toBe("error");
-    if (result.kind !== "error") return;
-    expect(result.exitCode).toBe(2);
-    expect(result.message.toLowerCase()).toContain("locked");
-    expect(existsSync(lockPath(stateDir))).toBe(true);
-    expect(readFileSync(lockPath(stateDir), "utf8")).toBe(staleContents);
-    expect(existsSync(quarantineRoot(stateDir))).toBe(false);
-    for (const member of BUNDLE_MEMBERS) {
-      expect(readFileSync(join(stateDir, member)).equals(memberBytes[member]!)).toBe(true);
-    }
+    expect(result.kind).toBe("reinitialized");
+    expect(existsSync(quarantineRoot(stateDir))).toBe(true);
+    expect(existsSync(lockPath(stateDir))).toBe(false);
   });
 
   it("T-B1 refuses when the holder record cannot be written, leaves no lock, and retries cleanly", async () => {
@@ -2742,8 +2735,8 @@ process.exit(0);
 
       const lockFile = lockPath(stateDir);
       expect(existsSync(lockFile)).toBe(true);
-      const firstLine = (readFileSync(lockFile, "utf8").split("\n")[0] ?? "").trim();
-      expect(firstLine).toBe((wins[0] ?? "").split(/\s+/)[1]);
+      const holder = JSON.parse(readFileSync(lockFile, "utf8")) as { pid?: unknown };
+      expect(holder.pid).toBe(Number((wins[0] ?? "").split(/\s+/)[1]));
 
       writeFileSync(join(barrierDir, "release"), "");
       const codes = await Promise.all(children.map((child) => waitForExit(child, 30000)));

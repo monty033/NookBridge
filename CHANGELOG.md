@@ -151,6 +151,18 @@ release entries describe the supported boundary at the time of the release.
 
 ### Fixed
 
+- A stale single-instance lock left by an unclean stop (SIGKILL, OOM kill,
+  power loss, or a host restart) no longer blocks every later nookd start:
+  the lock now records the holder's PID, kernel boot ID and process start
+  time (issue #370). Acquisition refuses only a lock from the current boot
+  whose exact holder process is still alive; any other record — another
+  boot, a dead holder, a reused PID, or a legacy bare-PID lock whose PID is
+  dead or now belongs to a non-nookd process — is reclaimed atomically
+  under a reclaim gate so racing starters produce exactly one winner, and
+  the reclaim is logged categorically as `startup.lock.stale_reclaimed`
+  with no paths or PIDs. Malformed lock records still fail closed. The
+  SIGTERM shutdown drain is likewise bounded (10 s, below systemd's 15 s
+  TimeoutStopSec) so a normal stop always releases the lock and socket.
 - Bridge-written notes now carry Notesnook block ids (`data-block-id`) in core's
   sequential scheme on every forward write path (create, update, append, and
   the native/versioned emit behind operator edits), so reading a

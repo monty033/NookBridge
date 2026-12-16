@@ -83,6 +83,16 @@ const MAX_FRAME_BYTES_ON_WIRE = RPC_FRAME_BYTES;
 const MAX_PAYLOAD_BYTES = MAX_FRAME_BYTES_ON_WIRE - FRAME_PREFIX_BYTES;
 const MAX_PENDING_BYTES = MAX_FRAME_BYTES_ON_WIRE * 2;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5_000;
+/**
+ * Total budget (issue #370) for draining in-flight work during shutdown,
+ * measured from the start of `shutdown()`: the connection-loop wait and
+ * the runtime-operation wait share it.  It must stay well below systemd's
+ * `TimeoutStopSec=15s` (see `scripts/install-systemd.sh`) so a SIGTERM stop
+ * always reaches runtime cleanup — which closes the encrypted storage and
+ * releases the single-instance lock and the socket — instead of being
+ * SIGKILLed by systemd with the lock left behind.
+ */
+const RUNTIME_SHUTDOWN_TIMEOUT_MS = 10_000;
 const DEFAULT_SOCKET_MODE = 0o770;
 const DEFAULT_MAX_CONNECTIONS = 32;
 const MAX_CONNECTIONS = 128;
@@ -233,6 +243,13 @@ export type StartNookdServerOptions = Readonly<{
   applySocketGroup?: (socketPath: string, gid: number) => Promise<void>;
   /** Maximum time to let an in-flight handler finish during shutdown. */
   shutdownTimeoutMs?: number;
+  /**
+   * Internal seam: total budget for draining in-flight runtime operations
+   * during shutdown (see `RUNTIME_SHUTDOWN_TIMEOUT_MS`).  Production omits
+   * it and gets the 10 s bound; tests inject a short value to prove the
+   * bound without waiting it out.
+   */
+  runtimeShutdownTimeoutMs?: number;
   /** Maximum number of simultaneously accepted Unix-socket connections. */
   maxConnections?: number;
   /** Maximum number of requests processed on one connection. */
@@ -542,22 +559,35 @@ export async function startNookdServer(
   const shutdown = (): Promise<void> => {
     if (shutdownPromise !== undefined) return shutdownPromise;
     shutdownPromise = (async (): Promise<void> => {
+      const shutdownStartedMs = Date.now();
+      const remainingMs = (): number =>
+        Math.max(0, normalized.runtimeShutdownTimeoutMs - (Date.now() - shutdownStartedMs));
       accepting = false;
       removeSignalHandlers();
       const serverClosed = closeServer(server);
       for (const state of connections) destroyConnection(state);
       admissionTokens = 0;
-      await waitForInFlight(inFlight, normalized.shutdownTimeoutMs);
+      await waitForInFlight(inFlight, Math.min(normalized.shutdownTimeoutMs, remainingMs()));
       await serverClosed;
       await operatorServer?.close();
       await unlinkOwnedSocket(normalized.socketPath, ownedSocketIdentity);
-      // shutdownTimeoutMs only caps the connection loops above. The runtime
-      // (and its database) is released only once every runtime op has settled;
-      // there is deliberately no timeout here. systemd TimeoutStopSec/SIGKILL
-      // is the backstop and SQLite WAL recovers a crash.
-      while (runtimeOps.size > 0) {
-        await Promise.allSettled([...runtimeOps]);
-      }
+      // The runtime drain is bounded by the same total budget
+      // (`RUNTIME_SHUTDOWN_TIMEOUT_MS`, 10 s by default, below systemd's
+      // 15 s TimeoutStopSec).  Within the budget, cleanup still waits for
+      // every runtime op to settle, as before.  Past it, in-flight
+      // operations are abandoned: their connections are already destroyed,
+      // so no response is ever sent for them; their promises keep the
+      // `allSettled` handlers attached by the wait below, so a late
+      // settlement cannot surface as an unhandled rejection; and cleanup
+      // closes the runtime underneath them.  An abandoned sync or write
+      // therefore either already committed (and stays committed) or
+      // settles against a closed runtime and fails categorically — a
+      // SQLite statement/transaction is never half-written, because
+      // SQLite journaling makes each one atomic and rolls an uncommitted
+      // transaction back on the next open.  Cleanup then
+      // releases the single-instance lock and the socket path is already
+      // unlinked above, so the stop completes inside TimeoutStopSec.
+      await waitForRuntimeOps(runtimeOps, remainingMs());
       try {
         await normalized.runtime.cleanup();
       } catch {
@@ -1379,6 +1409,7 @@ function captureStartOptions(options: StartNookdServerOptions): StartNookdServer
     const resolveGroupId = options.resolveGroupId;
     const applySocketGroup = options.applySocketGroup;
     const shutdownTimeoutMs = options.shutdownTimeoutMs;
+    const runtimeShutdownTimeoutMs = options.runtimeShutdownTimeoutMs;
     const maxConnections = options.maxConnections;
     const maxRequestsPerConnection = options.maxRequestsPerConnection;
     const abuseBounds = options.abuseBounds;
@@ -1396,6 +1427,7 @@ function captureStartOptions(options: StartNookdServerOptions): StartNookdServer
       ...(resolveGroupId === undefined ? {} : { resolveGroupId }),
       ...(applySocketGroup === undefined ? {} : { applySocketGroup }),
       ...(shutdownTimeoutMs === undefined ? {} : { shutdownTimeoutMs }),
+      ...(runtimeShutdownTimeoutMs === undefined ? {} : { runtimeShutdownTimeoutMs }),
       ...(maxConnections === undefined ? {} : { maxConnections }),
       ...(maxRequestsPerConnection === undefined ? {} : { maxRequestsPerConnection }),
       ...(abuseBounds === undefined ? {} : { abuseBounds }),
@@ -1414,6 +1446,7 @@ type NormalizedStartNookdServerOptions = Omit<
   | "socketMode"
   | "applySocketGroup"
   | "shutdownTimeoutMs"
+  | "runtimeShutdownTimeoutMs"
   | "maxConnections"
   | "maxRequestsPerConnection"
   | "abuseBounds"
@@ -1426,6 +1459,7 @@ type NormalizedStartNookdServerOptions = Omit<
   readonly applySocketGroup: (socketPath: string, gid: number) => Promise<void>;
   readonly policy: ServicePolicy;
   readonly shutdownTimeoutMs: number;
+  readonly runtimeShutdownTimeoutMs: number;
   readonly maxConnections: number;
   readonly maxRequestsPerConnection: number;
   readonly abuseBounds: ServiceAbuseBounds;
@@ -1488,6 +1522,10 @@ function validateOptions(options: StartNookdServerOptions): NormalizedStartNookd
   if (!Number.isInteger(shutdownTimeoutMs) || shutdownTimeoutMs < 1) {
     throw nookdServerError("invalid nookd shutdown timeout");
   }
+  const runtimeShutdownTimeoutMs = options.runtimeShutdownTimeoutMs ?? RUNTIME_SHUTDOWN_TIMEOUT_MS;
+  if (!Number.isInteger(runtimeShutdownTimeoutMs) || runtimeShutdownTimeoutMs < 1) {
+    throw nookdServerError("invalid nookd shutdown timeout");
+  }
   const maxConnections = options.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
   if (!Number.isInteger(maxConnections) || maxConnections < 1 || maxConnections > MAX_CONNECTIONS) {
     throw nookdServerError("invalid nookd connection limit");
@@ -1542,6 +1580,7 @@ function validateOptions(options: StartNookdServerOptions): NormalizedStartNookd
     socketMode: options.socketMode ?? DEFAULT_SOCKET_MODE,
     applySocketGroup: options.applySocketGroup ?? defaultApplySocketGroup,
     shutdownTimeoutMs,
+    runtimeShutdownTimeoutMs,
     maxConnections,
     maxRequestsPerConnection,
     abuseBounds,
@@ -1699,6 +1738,33 @@ async function writeFrame(state: ConnectionState, frame: Uint8Array): Promise<bo
 async function waitForInFlight(inFlight: Set<Promise<void>>, timeoutMs: number): Promise<void> {
   if (inFlight.size === 0) return;
   const work = Promise.allSettled([...inFlight]).then(() => undefined);
+  let timeoutHandle: ReturnType<typeof scheduleTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timeoutHandle = scheduleTimeout(resolve, timeoutMs);
+  });
+  try {
+    await Promise.race([work, timeout]);
+  } finally {
+    if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+  }
+}
+
+/**
+ * Wait for every runtime operation to settle, but no longer than
+ * `timeoutMs`.  Operations settling after the bound was reached are
+ * abandoned by the caller (see the shutdown site); the `allSettled`
+ * handlers attached here stay attached to them either way.
+ */
+async function waitForRuntimeOps(
+  runtimeOps: Set<Promise<unknown>>,
+  timeoutMs: number,
+): Promise<void> {
+  if (runtimeOps.size === 0 || timeoutMs <= 0) return;
+  const work = (async (): Promise<void> => {
+    while (runtimeOps.size > 0) {
+      await Promise.allSettled([...runtimeOps]);
+    }
+  })();
   let timeoutHandle: ReturnType<typeof scheduleTimeout> | undefined;
   const timeout = new Promise<void>((resolve) => {
     timeoutHandle = scheduleTimeout(resolve, timeoutMs);

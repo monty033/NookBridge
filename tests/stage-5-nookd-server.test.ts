@@ -568,7 +568,11 @@ describe("R4 — runtime ownership outlives the transport", () => {
   }
 
   async function ownershipFixture(
-    options: { shutdownTimeoutMs?: number; maxConnections?: number } = {},
+    options: {
+      shutdownTimeoutMs?: number;
+      runtimeShutdownTimeoutMs?: number;
+      maxConnections?: number;
+    } = {},
   ): Promise<{
     handle: NookdServerHandle;
     socketPath: string;
@@ -680,6 +684,30 @@ describe("R4 — runtime ownership outlives the transport", () => {
       gate.resolve([{ title: "late" }]);
       await shutdown;
       expect(events).toEqual(["settled", "cleanup"]);
+    } finally {
+      gate.resolve([]);
+      socket.destroy();
+    }
+  });
+
+  it("bounds the runtime drain: cleanup runs after the budget even if work never settles (#370)", async () => {
+    const { handle, socketPath, events, cleanup, search, gate } = await ownershipFixture({
+      shutdownTimeoutMs: 50,
+      runtimeShutdownTimeoutMs: 100,
+    });
+    const socket = await connect(socketPath);
+    socket.write(requestBytes("t370", "needle"));
+    await vi.waitFor(() => expect(search).toHaveBeenCalledTimes(1));
+
+    try {
+      const startedMs = Date.now();
+      await handle.shutdown();
+      // The gate is deliberately left unresolved: the bounded drain must
+      // abandon the operation and still reach cleanup (which releases the
+      // lock in production) well inside the default budget.
+      expect(Date.now() - startedMs).toBeLessThan(5_000);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(["cleanup"]);
     } finally {
       gate.resolve([]);
       socket.destroy();

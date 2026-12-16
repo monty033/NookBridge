@@ -36,6 +36,7 @@
     "format:check": "prettier --check .",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:stale-lock-smoke": "node scripts/stale-lock-smoke.mjs",
     "artifact:linux": "bash scripts/build-linux-artifact.sh",
     "artifact:verify": "bash scripts/verify-linux-artifact.sh",
     "release:status": "bash scripts/release.sh status",
