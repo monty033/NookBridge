@@ -34,16 +34,24 @@
  *     necessarily left by a previous boot (e.g. a legacy lock naming the
  *     PID this starter was deterministically assigned at reboot).
  *   - Predating the putative holder: for a legacy record naming a live
- *     PID (ours included), file mtime before that process's start →
- *     stale: a record cannot predate its holder, so we did not write it
- *     (own PID) or the named process did not write it (another live
- *     process, e.g. a live nookd-named process after a reboot).  Holder
- *     start is read from the `/proc/<pid>` directory mtime — the kernel's
- *     realtime start timestamp for the process — rather than derived
- *     from `btime` + field-22 ticks, which would need a USER_HZ/CLK_TCK
- *     value Linux does not expose and would inherit btime's 1 s
- *     granularity; the procfs mtime is the direct kernel value at
- *     nanosecond timestamp resolution.
+ *     PID (ours included), file mtime before that process's start by
+ *     more than `HOLDER_START_TOLERANCE_MS` (2 s) → stale: a record
+ *     cannot predate its holder, so we did not write it (own PID) or the
+ *     named process did not write it (another live process, e.g. a live
+ *     nookd-named process after a reboot).  Holder start is **derived**:
+ *     `btime_ms + field22_ticks × 1000 / USER_HZ`, with `USER_HZ = 100`
+ *     hard-coded — Linux's fixed userspace ABI value (`sysconf(
+ *     _SC_CLK_TCK)` / `getconf CLK_TCK` reports 100 here; Node cannot
+ *     call sysconf).  The `/proc/<pid>` directory mtime must NOT be
+ *     used: on this kernel it is the inode-instantiation (first-lookup)
+ *     time, not the process start (review round 3 probe: a lock written
+ *     at start+0.3 s precedes a dir first looked up at +2.0 s, which
+ *     would falsely reclaim a live holder — the dangerous direction).
+ *     The derived value is always ≤ the true start (btime is floored to
+ *     whole seconds, measured −0.98 s; tick conversion truncates), and
+ *     the 2 s tolerance (1 s btime floor + filesystem mtime granularity)
+ *     makes every residual error refuse-leaning.  See the error-direction
+ *     table below.
  *   - Grace age: an empty, corrupt/oversized regular-file, or
  *     absent/empty-gate-holder artefact older than
  *     `IDENTITYLESS_LOCK_GRACE_MS` (5 s) → stale.  A genuinely in-flight
@@ -54,6 +62,22 @@
  *     empty file is reclaimed — it can never become a second holder.
  *     Fresh identity-less artefacts (current boot, within grace, and
  *     not predating any named holder) keep refusing.
+ *
+ * Error direction per rule (review round 3): false-reclaim (stale when a
+ * live holder exists) must be impossible from clock/granularity effects;
+ * every rule below errs toward refuse, except where noted:
+ *
+ *   | Rule | Inputs | Error direction |
+ *   |---|---|---|
+ *   | v2 exact (boot+PID+start) | kernel IDs, no clocks | exact; no temporal error |
+ *   | Predates boot (mtime < btime) | btime is a floor; a file written in the boot's first second has mtime ≥ btime | refuse-leaning; false-stale only on a wall-clock step-back across boot (accepted theoretical residue) |
+ *   | Predates holder (derived start − 2 s tolerance) | derived ≤ true start (btime floor ≤1 s, tick truncation); tolerance covers floor + fs mtime granularity | refuse-only: predation is declared only past the tolerance, so granularity can only delay a reclaim, never cause one |
+ *   | Grace age (empty/corrupt/gate > 5 s) | regular on-disk mtimes | false-stale vs a paused acquirer is safe: finish-verification fails it closed (single holder preserved) |
+ *   | Gate absent-holder (dir mtime + grace) | regular directory mtime | as grace row |
+ *   | Legacy dead/zombie, cmdline nookd check | /proc liveness/argv, no clocks | no clock error direction |
+ *
+ * Fresh identity-less artefacts always refuse; only oversized/corrupt
+ * *regular* files and the classes above can become stale by time.
  *
  * Legacy specifics, within that rule:
  *
@@ -142,6 +166,25 @@ const MAX_LOCK_RECORD_BYTES = 8_192;
  * acquirer fail closed rather than double-hold (see module header).
  */
 const IDENTITYLESS_LOCK_GRACE_MS = 5_000;
+
+/**
+ * Linux USER_HZ: clock ticks per second for `/proc/<pid>/stat` field 22.
+ * Fixed at 100 by the userspace ABI on all mainstream Linux architectures
+ * (`sysconf(_SC_CLK_TCK)`; `getconf CLK_TCK` reports 100 on this host).
+ * Node cannot call sysconf, so the ABI constant is hard-coded here.
+ */
+const USER_HZ = 100;
+
+/**
+ * Predation tolerance for the holder-start rule: a lock counts as
+ * predating its putative holder only when its mtime is more than this
+ * far before the derived holder start.  2 s covers the derived start's
+ * full error budget — `btime` is floored to whole seconds (derived start
+ * up to ~1 s early, measured −0.98 s) plus filesystem mtime granularity
+ * — so every residual error refuses rather than reclaims (see the
+ * error-direction table in the module header).
+ */
+const HOLDER_START_TOLERANCE_MS = 2_000;
 
 const lockLogger = createLogger({ bindings: { component: "lock" } });
 
@@ -365,7 +408,7 @@ type ProcInfo = Readonly<{
   ownStarttime: string;
   /** Kernel boot time in ms (`btime`), or `null` when unreadable. */
   bootTimeMs: number | null;
-  /** Our own process start in ms (procfs dir mtime), or `null`. */
+  /** Our own derived process start in ms (btime + own starttime), or `null`. */
   ownStartMs: number | null;
   nowMs: number;
 }>;
@@ -383,19 +426,26 @@ function readBootTimeMs(): number | null {
 }
 
 /**
- * A process's start time in ms: the mtime of `/proc/<pid>`, which the
- * kernel sets to the process's realtime start instant at nanosecond
- * timestamp resolution.  Preferred over `btime + field22/CLK_TCK`:
- * Linux exposes no USER_HZ value to convert ticks with, and `btime`
- * itself is only second-granular, so the derived instant could be off
- * by ~1 s either way.  Returns `null` when the entry cannot be read.
+ * Derived process start in ms: `bootTimeMs + ticks × 1000 / USER_HZ`.
+ * `btime` is floored to whole seconds and tick counts truncate, so the
+ * result is always ≤ the true start (by <1 s + <10 ms) — the safe
+ * direction once `HOLDER_START_TOLERANCE_MS` is applied on top.  The
+ * `/proc/<pid>` directory mtime must never be used for this: it is the
+ * first-lookup (inode-instantiation) time, which can be arbitrarily
+ * later than the process start and would falsely reclaim its lock.
+ * Returns `null` when no boot time is available (rule then skipped,
+ * which errs toward refuse).
  */
-function procStartMs(pid: number): number | null {
-  try {
-    return lstatSync(`/proc/${pid}`).mtimeMs;
-  } catch {
-    return null;
-  }
+function derivedStartMs(starttimeTicks: string, bootTimeMs: number | null): number | null {
+  if (bootTimeMs === null) return null;
+  const ticks = Number(starttimeTicks);
+  if (!Number.isSafeInteger(ticks) || ticks < 0) return null;
+  return bootTimeMs + (ticks * 1000) / USER_HZ;
+}
+
+/** Whether `mtimeMs` predates a holder start beyond the tolerance. */
+function predatesHolder(mtimeMs: number, derivedStartMs: number | null): boolean {
+  return derivedStartMs !== null && mtimeMs < derivedStartMs - HOLDER_START_TOLERANCE_MS;
 }
 
 /**
@@ -414,11 +464,12 @@ function currentProcInfo(): ProcInfo | null {
   if (bootId === null) return null;
   const ownStarttime = readStartTimeTicks(process.pid);
   if (ownStarttime === null) return null;
+  const bootTimeMs = bootTimeMsOverride ?? readBootTimeMs();
   return {
     bootId,
     ownStarttime,
-    bootTimeMs: bootTimeMsOverride ?? readBootTimeMs(),
-    ownStartMs: procStartMs(process.pid),
+    bootTimeMs,
+    ownStartMs: derivedStartMs(ownStarttime, bootTimeMs),
     nowMs: Date.now(),
   };
 }
@@ -556,7 +607,7 @@ function classifyHolder(content: string, proc: ProcInfo, mtimeMs: number): LockC
     // previous holder's (deterministic PID reuse across boots is the
     // production case).  Written after we started, it is a genuine
     // double-acquire (the HELD map normally catches this earlier).
-    if (proc.ownStartMs !== null && mtimeMs < proc.ownStartMs) return { kind: "stale" };
+    if (predatesHolder(mtimeMs, proc.ownStartMs)) return { kind: "stale" };
     return { kind: "live" };
   }
   const lookup = lookupProcStat(parsed.pid);
@@ -564,10 +615,12 @@ function classifyHolder(content: string, proc: ProcInfo, mtimeMs: number): LockC
   if (lookup.kind === "unknown") return { kind: "indeterminate", corrupt: false };
   if (lookup.state === "Z") return { kind: "stale" };
   // A record cannot predate the live process it names, whatever the
-  // process is: written before it started, it is not its lock.
-  const holderStartMs = procStartMs(parsed.pid);
-  if (holderStartMs === null) return { kind: "indeterminate", corrupt: false };
-  if (mtimeMs < holderStartMs) return { kind: "stale" };
+  // process is: written before it started (past tolerance), it is not
+  // its lock.  Derived start comes from field 22 + btime; when no boot
+  // time is available the rule is skipped and the checks below refuse.
+  if (predatesHolder(mtimeMs, derivedStartMs(lookup.starttime, proc.bootTimeMs))) {
+    return { kind: "stale" };
+  }
   if (parsed.start !== null) {
     return lookup.starttime === parsed.start ? { kind: "live" } : { kind: "stale" };
   }

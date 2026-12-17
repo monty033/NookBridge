@@ -13,7 +13,6 @@ import type { Buffer } from "node:buffer";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import {
   existsSync,
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -50,9 +49,20 @@ function startTimeOf(pid: number): string {
   return fields[19] as string;
 }
 
-/** Process start in ms, exactly as the lock derives it: /proc/<pid> mtime. */
-function procStartMsOf(pid: number): number {
-  return lstatSync(`/proc/${pid}`).mtimeMs;
+/**
+ * Derived process start in ms, computed independently of the lock code:
+ * /proc/stat btime (whole seconds) + field-22 ticks at USER_HZ=100.
+ * Deliberately NOT the /proc/<pid> directory mtime (round-3 finding:
+ * that is first-lookup time, not process start).
+ */
+function derivedStartMsOf(pid: number): number {
+  const btimeSec = Number(/^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"))?.[1]);
+  return btimeSec * 1000 + Number(startTimeOf(pid)) * 10;
+}
+
+function realBootTimeMs(): number {
+  const btimeSec = Number(/^btime (\d+)$/m.exec(readFileSync("/proc/stat", "utf8"))?.[1]);
+  return btimeSec * 1000;
 }
 
 /** Set a path's mtime to an absolute epoch-ms instant. */
@@ -304,7 +314,7 @@ describe("Stage 1 — single-instance lock: stale recovery (#370)", () => {
     const dir = freshDir();
     const path = lockPath(dir);
     writeFileSync(path, `${process.pid}\n`);
-    setMtimeMs(path, procStartMsOf(process.pid) - 60_000);
+    setMtimeMs(path, derivedStartMsOf(process.pid) - 60_000);
 
     const release = tryAcquireLock(dir);
     expect(release).not.toBeNull();
@@ -317,7 +327,7 @@ describe("Stage 1 — single-instance lock: stale recovery (#370)", () => {
     await waitForCmdline(holder.pid as number, "nookd.js");
     const path = lockPath(dir);
     writeFileSync(path, `${holder.pid}\n`);
-    setMtimeMs(path, procStartMsOf(holder.pid as number) - 60_000);
+    setMtimeMs(path, derivedStartMsOf(holder.pid as number) - 60_000);
 
     const release = tryAcquireLock(dir);
     expect(release).not.toBeNull();
@@ -515,6 +525,154 @@ process.exit(held ? 0 : 3);
     release?.();
     expect(existsSync(lockPath(dir))).toBe(false);
   }, 60_000);
+
+  it("probe (round 3): a live holder whose /proc dir was never looked up before classify is refused", async () => {
+    const dir = freshDir();
+    const path = lockPath(dir);
+    // Holder fixture: an `sh` script named nookd.js (argv basename makes
+    // it a nookd-named live process).  It writes its own legacy lock as
+    // its first action and signals ready — and NOTHING touches
+    // /proc/<holder-pid> before classification: this test polls only the
+    // ready file, never cmdline/stat.  This reproduces the reviewer's
+    // first-lookup-late semantics (dir mtime would be ≈ classify time,
+    // after the lock write) that a Node holder cannot reproduce because
+    // Node touches /proc/self during startup.
+    const script = join(dir, "nookd.js");
+    writeFileSync(script, 'printf "%s\\n" $$ > "$1"\nprintf ready > "$2"\nsleep 30\n');
+    const ready = join(dir, "ready");
+    const holder = spawn("sh", [script, path, ready], { stdio: "ignore" });
+    children.push(holder);
+
+    const deadline = Date.now() + 15_000;
+    while (Date.now() < deadline && !existsSync(ready)) {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    expect(existsSync(ready)).toBe(true);
+    const contents = readFileSync(path, "utf8");
+
+    // Defer the first /proc/<pid> access well past the lock write (the
+    // reviewer's probe deferred lookup to +2.0 s), so a first-lookup-time
+    // derivation would land >2 s after the lock's mtime.
+    await new Promise((resolve) => setTimeout(resolve, 2_500));
+
+    // First /proc/<pid> access happens inside tryAcquireLock's classify.
+    expect(tryAcquireLock(dir)).toBeNull();
+    expect(readFileSync(path, "utf8")).toBe(contents);
+  }, 30_000);
+
+  it("holder-start tolerance boundary: derived−1999 refuses, derived−2001 reclaims", async () => {
+    const dir = freshDir();
+    const holder = liveNookdProcess(dir);
+    await waitForCmdline(holder.pid as number, "nookd.js");
+    const path = lockPath(dir);
+    writeFileSync(path, `${holder.pid}\n`);
+    // Pin boot time via the seam so the derived start is exact.
+    setLockBootTimeMsForTests(realBootTimeMs());
+    const derived = derivedStartMsOf(holder.pid as number);
+
+    setMtimeMs(path, derived - 1_999);
+    expect(tryAcquireLock(dir)).toBeNull();
+
+    setMtimeMs(path, derived - 2_001);
+    const release = tryAcquireLock(dir);
+    expect(release).not.toBeNull();
+    release?.();
+  });
+
+  it("mixed race: reclaimers and looping fast-path starters together produce exactly one winner", async () => {
+    const dir = freshDir();
+    const barrier = mkdtempSync(join(tmpdir(), "nb-stale-mixed-"));
+    dirs.push(barrier);
+    writeFileSync(lockPath(dir), v2Record(deadPid(), { start: "12345" }));
+
+    const childSource = `
+import { existsSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import process from "node:process";
+import { tryAcquireLock } from ${JSON.stringify(join(process.cwd(), "src", "config", "lock.ts"))};
+
+const [mode, index, stateDir, barrierDir] = process.argv.slice(-4);
+const resultFile = join(barrierDir, "result-" + index + ".txt");
+writeFileSync(join(barrierDir, "ready-" + index + ".txt"), "ready");
+const goDeadline = Date.now() + 30000;
+while (!existsSync(join(barrierDir, "go"))) {
+  if (Date.now() > goDeadline) { writeFileSync(resultFile, "timeout " + process.pid); process.exit(1); }
+}
+let release = null;
+if (mode === "loop") {
+  const deadline = Date.now() + 6000;
+  while (release === null && Date.now() < deadline) {
+    release = tryAcquireLock(stateDir);
+    if (release === null) await new Promise((r) => setTimeout(r, 5));
+  }
+} else {
+  release = tryAcquireLock(stateDir);
+}
+if (release) {
+  writeFileSync(resultFile, "won " + process.pid);
+  const relDeadline = Date.now() + 30000;
+  while (!existsSync(join(barrierDir, "release")) && Date.now() < relDeadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  release();
+  process.exit(0);
+}
+writeFileSync(resultFile, "lost " + process.pid);
+process.exit(0);
+`;
+    const childPath = join(barrier, "child.ts");
+    writeFileSync(childPath, childSource);
+    const viteNode = join(process.cwd(), "node_modules", ".bin", "vite-node");
+    const modes = ["race", "race", "race", "race", "loop", "loop", "loop", "loop"];
+    const kids: ChildProcess[] = modes.map((mode, index) =>
+      spawn(viteNode, [childPath, mode, String(index), dir, barrier], {
+        cwd: process.cwd(),
+        stdio: ["ignore", "pipe", "pipe"],
+      }),
+    );
+    children.push(...kids);
+    const diag: string[] = [];
+    kids.forEach((kid, index) => {
+      diag[index] = "";
+      kid.stdout?.on("data", (chunk: Buffer) => {
+        diag[index] += String(chunk);
+      });
+      kid.stderr?.on("data", (chunk: Buffer) => {
+        diag[index] += String(chunk);
+      });
+    });
+
+    const readyDeadline = Date.now() + 30_000;
+    while (
+      Date.now() < readyDeadline &&
+      !modes.every((_, index) => existsSync(join(barrier, `ready-${index}.txt`)))
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    writeFileSync(join(barrier, "go"), "");
+    const resultPaths = modes.map((_, index) => join(barrier, `result-${index}.txt`));
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline && !resultPaths.every((p) => existsSync(p))) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+    const results = resultPaths.map((p) => (existsSync(p) ? readFileSync(p, "utf8").trim() : ""));
+    const wins = results.filter((r) => r.startsWith("won "));
+    const losses = results.filter((r) => r.startsWith("lost "));
+    expect(wins.length, diag.join("\n")).toBe(1);
+    expect(losses.length, diag.join("\n")).toBe(modes.length - 1);
+
+    writeFileSync(join(barrier, "release"), "");
+    const codes = await Promise.all(
+      kids.map(
+        (kid) =>
+          new Promise<number | null>((resolve) => {
+            if (kid.exitCode !== null || kid.signalCode !== null) return resolve(kid.exitCode);
+            kid.on("exit", (code) => resolve(code));
+          }),
+      ),
+    );
+    for (const code of codes) expect(code, diag.join("\n")).toBe(0);
+  }, 90_000);
 
   it("races N concurrent acquirers in separate processes to exactly one winner", async () => {
     const dir = freshDir();
