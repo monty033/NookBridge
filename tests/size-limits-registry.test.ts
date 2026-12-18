@@ -348,6 +348,10 @@ describe("size limit registry", () => {
         "keystore/systemd-credential-keystore.ts: SYSTEMD_CREDENTIAL_MAX_BYTES",
         "a credential file read, not note content",
       ],
+      [
+        "config/lock.ts: MAX_LOCK_RECORD_BYTES",
+        "a lock holder record read, not note content (#370)",
+      ],
       ["service/operator-capabilities.ts: MAX_DIRECTORY_FILE_BYTES", "a passwd/group file read"],
       ["service/socket-group-resolver.ts: MAX_GROUP_FILE_BYTES", "a passwd/group file read"],
       ["service/peer-credentials.ts: MAX_HELPER_STDOUT_BYTES", "helper stdout, not note content"],

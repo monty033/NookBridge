@@ -568,7 +568,11 @@ describe("R4 — runtime ownership outlives the transport", () => {
   }
 
   async function ownershipFixture(
-    options: { shutdownTimeoutMs?: number; maxConnections?: number } = {},
+    options: {
+      shutdownTimeoutMs?: number;
+      runtimeShutdownTimeoutMs?: number;
+      maxConnections?: number;
+    } = {},
   ): Promise<{
     handle: NookdServerHandle;
     socketPath: string;
@@ -684,6 +688,58 @@ describe("R4 — runtime ownership outlives the transport", () => {
       gate.resolve([]);
       socket.destroy();
     }
+  });
+
+  it("bounds the runtime drain: cleanup runs after the budget even if work never settles (#370)", async () => {
+    const { handle, socketPath, events, cleanup, search, gate } = await ownershipFixture({
+      shutdownTimeoutMs: 50,
+      runtimeShutdownTimeoutMs: 100,
+    });
+    const socket = await connect(socketPath);
+    socket.write(requestBytes("t370", "needle"));
+    await vi.waitFor(() => expect(search).toHaveBeenCalledTimes(1));
+
+    try {
+      const startedMs = Date.now();
+      await handle.shutdown();
+      // The gate is deliberately left unresolved: the bounded drain must
+      // abandon the operation and still reach cleanup (which releases the
+      // lock in production) well inside the default budget.
+      expect(Date.now() - startedMs).toBeLessThan(5_000);
+      expect(cleanup).toHaveBeenCalledTimes(1);
+      expect(events).toEqual(["cleanup"]);
+    } finally {
+      gate.resolve([]);
+      socket.destroy();
+    }
+  });
+
+  it("bounds a never-settling runtime cleanup instead of hanging shutdown (#370 r2)", async () => {
+    const directory = await mkdtemp(path.join("/tmp", "nbk-r4-cleanup-"));
+    tempDirectories.push(directory);
+    const socketPath = path.join(directory, "nookbridge.sock");
+    const cleanup = vi.fn(() => new Promise<void>(() => undefined));
+    const handle = await startNookdServer({
+      socketPath,
+      runtime: Object.freeze({
+        search: async () => [],
+        cleanup,
+      }) as NookdServerRuntime,
+      installSignalHandlers: false,
+      runtimeShutdownTimeoutMs: 100,
+      resolvePeer: async (): Promise<OperatorPeer> => ({
+        uid: process.getuid?.() ?? 0,
+        gid: process.getgid?.() ?? 0,
+        groups: [],
+      }),
+    });
+    // Not pushed to `handles`: the shared afterEach would re-await this
+    // already-rejected shutdown.  The shutdown below unlinks the socket.
+
+    const startedMs = Date.now();
+    await expect(handle.shutdown()).rejects.toThrow("nookd runtime cleanup failed");
+    expect(Date.now() - startedMs).toBeLessThan(5_000);
+    expect(cleanup).toHaveBeenCalledTimes(1);
   });
 
   it("keeps the connection slot occupied until detached runtime work settles", async () => {
