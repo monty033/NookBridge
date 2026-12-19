@@ -20,9 +20,11 @@ release entries describe the supported boundary at the time of the release.
   the read path (lock classification, metadata, listing, diagnostics and body
   reads alike), and write pre-reads read the raw row first too: an over-bound
   id-less row is refused in milliseconds without the rewrite or its persist.
-  A table-bearing span over 2 MiB is refused before a worker job is posted,
-  so a giant table answers `unavailable` without a worker heap death or a
-  tripped breaker; container descent (a later step) lifts that guard. The
+  A table-bearing span over 2 MiB, or a `<blockquote>`/`<div>` container span
+  over 256 KiB, is refused before a worker job is posted, so a giant
+  container answers `unavailable` without a worker heap death or a tripped
+  breaker; container descent (a later step) lifts that guard. A tiny-type row
+  already over the read threshold is refused without core's conversion. The
   decoder, parser and fallback caps are raised to fit the
   4 MiB step (decode and per-block/inline caps 8 MiB, structural counts
   2,097,152, parser tokens 8,000,000, fallback tokens 4,000,000); they remain

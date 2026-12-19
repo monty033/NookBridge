@@ -452,21 +452,54 @@ export const WORKER_ROUTING_CHARS = 32_768;
 export const CHUNKED_SPAN_TOKENS = 128;
 
 /**
+ * Largest single container span (`<blockquote>` or `<div>`, callouts
+ * included) that a chunked read will hand to a worker span job, in stored
+ * bytes.  A span over it whose first tag is one of those containers is
+ * refused `unavailable` before any span job is posted.
+ *
+ * A span this large is one giant top-level block (ordinary 128-token spans
+ * are tens of KiB), and folding a whole container materialises every child
+ * block at once.  Measured on the real worker host (256/32/8 MiB, the
+ * production 8 s per-job budget, load 3.3-6.3, one fresh host per run):
+ *
+ *   - 128 KiB: blockquote 3.3 s, callout 3.5 s, plain div 0.5 s — completes;
+ *   - 256 KiB: blockquote 6.0 s, callout 6.5 s, plain div 0.6 s — completes;
+ *   - 384 KiB: blockquote 6.4 s, callout 5.9 s, plain div 0.9 s — the span
+ *     serializer refuses a piece (the read falls back, so it does not
+ *     complete);
+ *   - 512 KiB: timeout death at 8.2 s (blockquote and callout);
+ *   - 768 KiB and 1 MiB: timeout death at 8.3 s;
+ *   - 4 MiB: heap death at ~2.4 s (blockquote, callout, div).
+ *
+ * 256 KiB is the largest size measured to complete cleanly under load, so
+ * the guard sits just above it.  A timeout or heap death counts against the
+ * breaker for every read, which is what this contains; the note answers
+ * `unavailable` immediately instead.  The table keeps its own larger bound
+ * below because a 1-2 MiB table was measured to complete (and so must never
+ * be refused), while containers never do above 256 KiB.
+ *
+ * Container descent (S3) is what lifts this, after which this entry is
+ * removed.
+ */
+export const CHUNKED_SINGLE_CONTAINER_SPAN_BYTES = 262_144;
+
+/**
  * Largest single table-bearing span, in stored bytes, that a chunked read
  * will hand to a worker span job. A span over it that contains a table is
  * refused `unavailable` before any span job is posted.
  *
  * A span this large is one giant top-level block (ordinary 128-token spans
  * are tens of KiB), and decoding a whole table block materialises every row
- * at once: measured at 4 MiB, a single-table span dies by heap on every
- * attempt, and a repeated heap death counts against the breaker, taking every
- * worker read down for the cooldown. The value is the previous read bound
- * (and the old decode bound): the largest row the worker heap was proven
- * against at the 1 MiB step. Other giant-block shapes measured alive at
- * 4 MiB (list 122 MiB, paragraph 157 MiB of the 256 MiB cap) are left to
- * their own bounds; refusing the measured-dead shape is categorical and
- * contained. Container descent (S3) is what lifts this, after which this
- * entry is removed.
+ * at once.  Measured on the real worker host (256/32/8 MiB, 8 s job budget,
+ * load 6.2-6.4): 1 MiB completes in 1.4 s; 2 MiB completes in 3.0 s; 3 MiB
+ * dies by heap in 5.2 s; 4 MiB dies by heap in ~2.4 s.  The value is the
+ * largest measured to complete, which is also the previous read bound (and
+ * the old decode bound): the largest row the worker heap was proven against
+ * at the 1 MiB step.  A repeated heap death counts against the breaker,
+ * taking every worker read down for the cooldown.  Other giant-block shapes
+ * measured alive at 4 MiB (list 122 MiB, paragraph 157 MiB of the 256 MiB
+ * cap) are left to their own bounds.  Container descent (S3) is what lifts
+ * this, after which this entry is removed.
  */
 export const CHUNKED_SINGLE_TABLE_SPAN_BYTES = 2_097_152;
 
@@ -786,6 +819,7 @@ export const SIZE_LIMITS = Object.freeze({
   MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
   CHUNKED_SPAN_TOKENS,
+  CHUNKED_SINGLE_CONTAINER_SPAN_BYTES,
   CHUNKED_SINGLE_TABLE_SPAN_BYTES,
   CHUNKED_READ_DEADLINE_MS,
   NEGOTIATED_READ_REQUEST_TIMEOUT_MS,

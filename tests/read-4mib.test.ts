@@ -268,6 +268,25 @@ describe("the lock probe is keyed by CONTENT id", () => {
   });
 });
 
+describe("tiny-type rows", () => {
+  it("refuses an over-threshold tiny row without converting it", async () => {
+    // Core's tiny -> tiptap conversion runs inside findByNoteId and persists
+    // its result; an already-over-threshold row can only be refused
+    // downstream, so it must not be converted first.
+    const row = contentRow("x".repeat(4_198_400), { type: "tiny" });
+    expect(syncRowBytes(row)).toBeGreaterThan(STAGING_READ_ROW_BYTES);
+    const { source, read } = makeSource("", { row });
+    await expect(readContent(source)).rejects.toThrow(/unsupported_content/);
+    expect(read.byNoteIdCalls).toEqual([]);
+  });
+
+  it("keeps core's conversion path for a tiny row within the threshold", async () => {
+    const { source, read } = makeSource("", { row: contentRow("<p>x</p>", { type: "tiny" }) });
+    await expect(readContent(source)).rejects.toThrow(/unsupported_content/);
+    expect(read.byNoteIdCalls).toEqual([NOTE_ID]);
+  });
+});
+
 describe("the 4 MiB decoder budgets", () => {
   it("keeps structural counts above any count a 4 MiB row can tokenise into", () => {
     // The smallest tokenisable unit is 8 bytes (`<p>x</p>` for a block,

@@ -395,6 +395,17 @@ export function flattenLiveDatabaseToReadOnly(
         (row as { type?: unknown }).type === "tiny" &&
         contentFindByNoteIdFn !== undefined
       ) {
+        // Core's tiny -> tiptap conversion runs inside findByNoteId and
+        // persists its result.  A tiny row already over the read threshold
+        // can only be refused downstream, so measure its raw P first and
+        // return it unconverted: no conversion and no persist.
+        let rawBytes: number;
+        try {
+          rawBytes = syncRowBytes(row as Record<string, unknown>);
+        } catch {
+          throw projectionError("unsupported_content");
+        }
+        if (rawBytes > STAGING_READ_ROW_BYTES) return row;
         return callThrough(
           contentFindByNoteIdFn,
           [id],

@@ -364,6 +364,77 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
     expect(audits).toEqual([]);
   }, 120_000);
 
+  describe("container-span containment", () => {
+    const containerOf = (kind: string, target: number): string => {
+      const inner = "<p>x</p>".repeat(Math.floor((target - 50) / "<p>x</p>".length));
+      if (kind === "blockquote")
+        return `<div data-type="document"><blockquote>${inner}</blockquote></div>`;
+      if (kind === "callout")
+        return `<div data-type="document"><div data-type="callout" data-variant="info">${inner}</div></div>`;
+      if (kind === "div") return `<div data-type="document"><div>${inner}</div></div>`;
+      const row = "<tr><td>x</td></tr>";
+      return `<div data-type="document"><table>${row.repeat(
+        Math.floor(target / row.length),
+      )}</table></div>`;
+    };
+    const readThrough = (host: ReturnType<typeof built.createProjectionWorkerHost>, data: string) =>
+      host.projectChunked(
+        {
+          envelope: { type: "tiptap", data },
+          binding: { noteId: "contained", revision: REVISION },
+        },
+        { spanTokens: 128 },
+      );
+
+    for (const [kind, dying] of [
+      ["blockquote", 524_288],
+      ["callout", 524_288],
+      ["div", 4_194_304],
+      ["table", 4_194_304],
+    ] as const) {
+      it(`${kind}: three giant reads refuse without a worker death, then a small read succeeds`, async () => {
+        const audits: unknown[] = [];
+        const host = built.createProjectionWorkerHost({
+          keyBytes: KEY,
+          resourceLimits: {
+            maxOldGenerationSizeMb: 256,
+            maxYoungGenerationSizeMb: 32,
+            stackSizeMb: 8,
+          },
+          jobTimeoutMs: 8_000,
+          audit: (event) => audits.push(event),
+        });
+        hosts.push(host);
+        const giant = containerOf(kind, dying);
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          await expect(readThrough(host, giant)).rejects.toThrow(/projection worker unavailable/);
+        }
+        const small = await readThrough(host, "<p>small</p>");
+        expect(small.ok).toBe(true);
+        expect(audits).toEqual([]);
+      }, 120_000);
+    }
+
+    it("completes container spans on the allowed side of each bound", async () => {
+      const host = built.createProjectionWorkerHost({
+        keyBytes: KEY,
+        resourceLimits: {
+          maxOldGenerationSizeMb: 256,
+          maxYoungGenerationSizeMb: 32,
+          stackSizeMb: 8,
+        },
+        jobTimeoutMs: 8_000,
+      });
+      hosts.push(host);
+      const blockquote = await readThrough(host, containerOf("blockquote", 131_072));
+      expect(blockquote.ok).toBe(true);
+      const div = await readThrough(host, containerOf("div", 131_072));
+      expect(div.ok).toBe(true);
+      const table = await readThrough(host, containerOf("table", 1_048_576));
+      expect(table.ok).toBe(true);
+    }, 120_000);
+  });
+
   it("answers oversize without projecting for the same ~4 MiB note read without accept", async () => {
     const counts = { project: 0, chunked: 0 };
     const { runtime } = await fixture({

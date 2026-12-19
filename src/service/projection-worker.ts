@@ -32,7 +32,10 @@ import type {
   NoteDocumentErrorCode,
   NoteDocumentSerializationStage,
 } from "../core/note-document.js";
-import { CHUNKED_SINGLE_TABLE_SPAN_BYTES } from "../core/size-limits.js";
+import {
+  CHUNKED_SINGLE_CONTAINER_SPAN_BYTES,
+  CHUNKED_SINGLE_TABLE_SPAN_BYTES,
+} from "../core/size-limits.js";
 import type {
   ProjectStoredContentInput,
   StoredContentProjection,
@@ -672,22 +675,27 @@ export function createProjectionWorkerHost(
 
       const scan: NativeSpanScanResult = scanReply.scan;
       const body = storedBody(input.envelope);
-      // A single table-bearing span this large materialises a whole table
-      // block at once.  The worker heap is not sized for it at this read bound
-      // (measured: a 4 MiB single-table span dies by heap on every attempt),
-      // and a heap death counts against the breaker for every read, so refuse
-      // before posting any span job.  Stored text cannot contain a literal
-      // `<table` (it is escaped), so the substring is a real table tag.
+      // A single giant container span folds a whole container into memory at
+      // once.  The worker heap and the 8 s span budget are not sized for it at
+      // this read bound (measured: containers over 256 KiB time out or die by
+      // heap, tables over 2 MiB die by heap), and either death counts against
+      // the breaker for every read, so refuse before posting any span job.
       // Container descent (S3) is what lifts this.
-      if (
-        scan.spans.some(
-          (span) =>
-            span.end - span.start > CHUNKED_SINGLE_TABLE_SPAN_BYTES &&
-            body.slice(span.start, span.end).includes("<table"),
-        )
-      ) {
-        throw new ProjectionWorkerUnavailableError();
-      }
+      const refusedSpan = scan.spans.find((span) => {
+        const spanBytes = span.end - span.start;
+        if (spanBytes > CHUNKED_SINGLE_TABLE_SPAN_BYTES) {
+          // Stored text cannot contain a literal `<table` (it is escaped), so
+          // the substring is a real table tag.
+          const tableAt = body.indexOf("<table", span.start);
+          if (tableAt !== -1 && tableAt < span.end) return true;
+        }
+        if (spanBytes > CHUNKED_SINGLE_CONTAINER_SPAN_BYTES) {
+          const head = body.slice(span.start, span.start + 64).trimStart();
+          if (head.startsWith("<blockquote") || head.startsWith("<div")) return true;
+        }
+        return false;
+      });
+      if (refusedSpan !== undefined) throw new ProjectionWorkerUnavailableError();
       const open =
         scan.container === undefined
           ? ""
