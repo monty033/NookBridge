@@ -914,6 +914,15 @@ interface ParseStep {
   readonly done: boolean;
 }
 /**
+ * Staging token cap for one native parse (the 4 MiB second step, #337).
+ *
+ * Every token consumes at least two bytes of a row, so a row at the P
+ * threshold can hold at most ~2.1M tokens; 8,000,000 leaves ~4× headroom.
+ * It is a sanity refusal for hostile structure, never a bound a legal row is
+ * expected to hit. The ceiling step replaces it.
+ */
+export const MAX_NATIVE_PARSE_TOKENS = 8_000_000;
+/**
  * Consume tokens until the document ends or this step's budget is spent. State
  * is carried in `state`, so a later step resumes exactly where this one left
  * off, with the same stack.
@@ -924,10 +933,9 @@ function parseStep(html: string, state: ParseState, options: ParseOptions): Pars
   while (state.pos < html.length) {
     if (consumed >= stopAfter) return { done: false };
     consumed++;
-    // Staging token cap for the 1 MiB first step (#337): every token
-    // consumes at least two bytes of a ≤1 MiB row, so 2,000,000 is ~4×
-    // the most tokens such a row can hold. The ceiling step replaces it.
-    if (++state.count > 2_000_000 || state.stack.length > 64) fail("document_too_complex");
+    if (++state.count > MAX_NATIVE_PARSE_TOKENS || state.stack.length > 64) {
+      fail("document_too_complex");
+    }
     const parent = state.stack.at(-1)!;
     // A frame and the mode must agree. A `{ tag, start }` frame in build mode
     // (or the reverse) would silently drop or corrupt content, so it is a bug,

@@ -1,12 +1,13 @@
 /**
- * #337 first step — end-to-end through the real daemon and the real proxy.
+ * #337 read-bound steps (1 MiB and 4 MiB) end-to-end through the real daemon
+ * and the real proxy.
  *
- * A ~1 MiB stored note is read by `NookdSocketClient.getNote` exactly as
- * nook-mcp reads it: single frame first (`oversize` from the row-size early
- * exit), then one retry with `accept` through the chunked worker path.
- * The worker is the built production entry (private dist build, as in
- * projection-worker-chunked.test.ts); the daemon, server timeout race,
- * body slot and proxy are the real source modules.
+ * A stored note is read by `NookdSocketClient.getNote` exactly as nook-mcp
+ * reads it: single frame first (`oversize` from the row-size early exit), then
+ * one retry with `accept` through the chunked worker path. The worker is the
+ * built production entry (private dist build, as in
+ * projection-worker-chunked.test.ts); the daemon, server timeout race, body
+ * slot and proxy are the real source modules.
  */
 
 import { Buffer } from "node:buffer";
@@ -73,6 +74,10 @@ const REVISION = `rev_${"a".repeat(32)}`;
 const FLAT_PARA = `<p>${"lorem ipsum dolor sit amet ".repeat(4)}</p>`;
 const BIG_DATA = `<div data-type="document">${FLAT_PARA.repeat(8_800)}</div>`;
 const BIG_ENVELOPE = { type: "tiptap" as const, data: BIG_DATA };
+// ~4.09 MB of the same paragraphs: over the 1 MiB first bound, under the
+// 4 MiB P gate (4,198,400 bytes including the row overhead).
+const BIG4_DATA = `<div data-type="document">${FLAT_PARA.repeat(35_600)}</div>`;
+const BIG4_ENVELOPE = { type: "tiptap" as const, data: BIG4_DATA };
 const encoder = new TextEncoder();
 const delay = (ms: number) =>
   new Promise<void>((resolveDelay) => {
@@ -295,6 +300,71 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
     if (!big.ok || big.envelope.result.kind !== "note") throw new Error("expected a note");
     expect(big.envelope.result.contentStatus).toBe("ok");
   }, 60_000);
+});
+
+describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
+  it("returns the full markdown for a ~4 MiB note via the oversize→accept retry", async () => {
+    expect(Buffer.byteLength(BIG4_DATA, "utf8")).toBeGreaterThan(1_048_576);
+    expect(Buffer.byteLength(BIG4_DATA, "utf8")).toBeLessThanOrEqual(4_194_304);
+    const counts = { project: 0, chunked: 0 };
+    const { socketPath } = await fixture({
+      snapshot: async (id: string) => ({ metadata: metadata(id), content: BIG4_ENVELOPE }),
+      projectionWorker: realWorkerPort(counts),
+    });
+    const client = new NookdSocketClient({ socketPath });
+    const result = await client.getNote("big4");
+    expect(result.ok).toBe(true);
+    if (!result.ok || result.envelope.result.kind !== "note") throw new Error("expected a note");
+    expect(result.envelope.result.contentStatus).toBe("ok");
+    const oracle = projectStoredContent({
+      envelope: BIG4_ENVELOPE,
+      binding: { noteId: "big4", revision: REVISION },
+      bodyMarkdownBytes: RESPONSE_BODY_BYTES,
+    });
+    expect(result.envelope.result.markdown).toBe(oracle.markdown);
+    expect(Buffer.byteLength(result.envelope.result.markdown ?? "", "utf8")).toBeGreaterThan(
+      3_500_000,
+    );
+    expect(counts.chunked).toBeGreaterThanOrEqual(1);
+    // The strict span path carried it; no whole-job fallback was needed.
+    expect(counts.project).toBe(0);
+  }, 180_000);
+
+  it("answers oversize without projecting for the same ~4 MiB note read without accept", async () => {
+    const counts = { project: 0, chunked: 0 };
+    const { runtime } = await fixture({
+      snapshot: async (id: string) => ({ metadata: metadata(id), content: BIG4_ENVELOPE }),
+      projectionWorker: realWorkerPort(counts),
+    });
+    const response = await handleRpcRequest(
+      { id: "direct-4", method: "notes.get", params: { id: "big4" } },
+      runtime,
+      createReadWriteNoDeleteServicePolicy(),
+    );
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("oversize");
+    expect(response.result.markdown).toBeUndefined();
+    expect(counts.project).toBe(0);
+    expect(counts.chunked).toBe(0);
+  });
+
+  it("keeps the unavailable answer when the snapshot refuses a row over the P gate", async () => {
+    let snapshotCalls = 0;
+    const { socketPath } = await fixture({
+      snapshot: async (id: string) => {
+        snapshotCalls += 1;
+        return { metadata: metadata(id), contentRefusal: "read_failed" as const };
+      },
+      projectionWorker: realWorkerPort({ project: 0, chunked: 0 }),
+    });
+    const client = new NookdSocketClient({ socketPath });
+    const result = await client.getNote("over4");
+    expect(result.ok).toBe(true);
+    if (!result.ok || result.envelope.result.kind !== "note") throw new Error("expected a note");
+    expect(result.envelope.result.contentStatus).toBe("unavailable");
+    expect(result.envelope.result.contentReason).toBe("read_failed");
+    expect(snapshotCalls).toBe(1);
+  });
 });
 
 describe("negotiated timeout derivation", () => {

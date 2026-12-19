@@ -7,6 +7,23 @@ release entries describe the supported boundary at the time of the release.
 
 ### Added
 
+- The second #337 read-bound step: a negotiated read may now return a stored
+  row up to `STAGING_READ_ROW_BYTES` (4,198,400 bytes of P, the serialized row
+  as Notesnook syncs it), projected span by span in the worker under the same
+  30 s deadline; the wire body bound is 8 MiB of Markdown. The snapshot gate
+  now judges P rather than `data` bytes, so an escape-dense row under 4 MiB of
+  HTML can answer `unavailable`; a plain row of exactly 4 MiB still reads.
+  Rows over the bound answer `unavailable`, as before; a read that does not
+  negotiate still answers `oversize` over 256 KiB without projecting. Reads of
+  a note that names its content row go through the pure by-id content reader,
+  so core's first-read block-id rewrite (issue #366) is no longer triggered on
+  the read path. The decoder, parser and fallback caps are raised to fit the
+  4 MiB step (decode and per-block/inline caps 8 MiB, structural counts
+  2,097,152, parser tokens 8,000,000, fallback tokens 4,000,000); they remain
+  staging values issue #337 replaces with Notesnook's own limits. Writes and
+  admission bounds are unchanged. At 4 MiB, dense tiny-paragraph notes still
+  exceed the 30 s read deadline and a giant single block can still exhaust the
+  worker heap; both answer `unavailable` categorically, never a partial note.
 - The batch-jam guard (step S1j): bridge writes are now admitted on the
   serialized row size (P) as well as the data size, and the pending-sync
   queue carries each row's P so a write that would leave too many large

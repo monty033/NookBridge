@@ -295,10 +295,17 @@ describe("T02 deterministic Markdown interchange", () => {
     );
   });
   it("enforces byte, inline, block, item and depth budgets", () => {
-    // Magnitudes are one past the 1 MiB first-step caps (inline cap in
-    // bytes, so `é` at two bytes each needs cap/2 + 1 repetitions).
+    // Magnitudes are one past the caps. At the 4 MiB second step the
+    // Markdown input bound (4 MiB) is below the inline and block byte caps
+    // (8 MiB), so an over-cap inline or block is refused by the input bound
+    // first; the inline/block caps themselves are exercised on the native
+    // path (native-chunked-decode, native-span-fold, note-document-canonical-
+    // bytes). `é` is two bytes, so the input bound needs LIMIT/2 repetitions.
     rejects(() => parse(header + "é".repeat(LIMIT / 2)), "oversize_document");
-    rejects(() => parse(md("é".repeat(MAX_NOTE_DOCUMENT_INLINE_BYTES / 2 + 1))), "oversize_inline");
+    rejects(
+      () => parse(md("é".repeat(MAX_NOTE_DOCUMENT_INLINE_BYTES / 2 + 1))),
+      "oversize_document",
+    );
     rejects(
       () => parse(md(Array.from({ length: MAX_NOTE_DOCUMENT_BLOCKS + 1 }, () => "a").join("\n\n"))),
       "oversize_document",
@@ -328,7 +335,7 @@ describe("T02 deterministic Markdown interchange", () => {
     );
     rejects(
       () => parse(md("```\n" + "é".repeat(MAX_NOTE_DOCUMENT_INLINE_BYTES / 2 + 1) + "\n```")),
-      "oversize_inline",
+      "oversize_document",
     );
     rejects(
       () =>
@@ -339,7 +346,7 @@ describe("T02 deterministic Markdown interchange", () => {
               '"]]}\n:::',
           ),
         ),
-      "oversize_block",
+      "oversize_document",
     );
   });
   it("rejects hostile AST objects without invoking accessors or mutating inputs", () => {

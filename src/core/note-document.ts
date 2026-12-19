@@ -290,20 +290,21 @@ export function normaliseNoteDocumentListKind(value: unknown): NoteListKind {
  *   (T02/T03 own payload handling).
  */
 /**
- * Staging counts for the 1 MiB first step: a 1 MiB row of the smallest
- * blocks (`<p>x</p>`) already holds ~131k top-level blocks, so the counts
- * sit at 262,144 — above any count a ≤1 MiB row can tokenise into. The
- * #337 ceiling step replaces them with Notesnook's own limits (the read
- * profile's scheduling budgets, never refusals).
+ * Staging counts for the 4 MiB second step: a 4 MiB row of the smallest
+ * blocks (`<p>x</p>`) already holds ~524k top-level blocks, so the counts
+ * sit at 2,097,152 (the read bound in bytes over two) — above any count a
+ * ≤4 MiB row can tokenise into. The #337 ceiling step replaces them with
+ * Notesnook's own limits (the read profile's scheduling budgets, never
+ * refusals).
  */
-export const MAX_NOTE_DOCUMENT_BLOCKS = 262144;
+export const MAX_NOTE_DOCUMENT_BLOCKS = 2_097_152;
 export const MAX_NOTE_DOCUMENT_BLOCK_BYTES = DOCUMENT_BLOCK_BYTES;
 export const MAX_NOTE_DOCUMENT_INLINE_BYTES = DOCUMENT_INLINE_BYTES;
-export const MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK = 262144;
-export const MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST = 262144;
-export const MAX_NOTE_DOCUMENT_TASK_CHILDREN = 262144;
+export const MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK = 2_097_152;
+export const MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST = 2_097_152;
+export const MAX_NOTE_DOCUMENT_TASK_CHILDREN = 2_097_152;
 /**
- * Staging depth for the 1 MiB first step (owner decision, #337): matches
+ * Staging depth for the 4 MiB second step (owner decision, #337): matches
  * the read-only fallback's own depth cap, so the strict and fallback
  * decoders refuse the same nesting. The #337 ceiling step re-justifies
  * depth against Notesnook's own nesting.

@@ -48,24 +48,27 @@ The intended content limit is Notesnook's, not this project's: NookBridge must
 not withhold note content that Notesnook itself accepts. That limit is not in
 force yet, and the bounds below are staging values rather than policy.
 
-A read is bounded in several places. A stored content row over
-`STORED_CONTENT_READ_BYTES` (1,048,576 bytes) is refused before any projection
-runs, and the caller sees `unavailable` rather than `oversize` — on every read,
-framed or not, so a read that answered `oversize` is already under that
-threshold. A read without `accept` of a row over 262,144 bytes answers
-`oversize` from the row size alone, without projecting: that is the answer the
-MCP proxy retries on with `accept`, and no content is returned either way. A
-read without `accept` at or under that size is bounded by the response budget
-(65,536 bytes less the envelope allowance and the note's charged metadata). A
-protocol-2 caller may offer to accept a response body (`accept: { bodyBytes }`),
-which sets that read's content bound to the smaller of its offer and
-`RESPONSE_BODY_BYTES` (2,097,152 bytes) — an offer below the single-frame budget
-therefore lowers it. That is twice the stored-row threshold, so a
-body read of a large note normally hits the threshold first. Projection is not
-bounded at twice the stored row, though: an `accept` offer below that bound, a
-failed header preflight, Markdown a body cannot carry, or structure that grows
-by more than 2× — a `> ` prefix on every line of a nested blockquote, for
-instance — can each make a note under the threshold answer `oversize`.
+A read is bounded in several places. A stored content row whose P (the
+serialized row as Notesnook syncs it) is over `STAGING_READ_ROW_BYTES`
+(4,198,400 bytes) is refused before any projection runs, and the caller sees
+`unavailable` rather than `oversize` — on every read, framed or not, so a read
+that answered `oversize` is already under that threshold. The snapshot gate
+judges P, not `data` bytes: an escape-dense row can sit under 4 MiB of data and
+still serialize past the threshold, and it is refused rather than decoded. A
+read without `accept` of a row over 262,144 bytes answers `oversize` from the
+row size alone, without projecting: that is the answer the MCP proxy retries on
+with `accept`, and no content is returned either way. A read without `accept`
+at or under that size is bounded by the response budget (65,536 bytes less the
+envelope allowance and the note's charged metadata). A protocol-2 caller may
+offer to accept a response body (`accept: { bodyBytes }`), which sets that
+read's content bound to the smaller of its offer and `RESPONSE_BODY_BYTES`
+(8,388,608 bytes) — an offer below the single-frame budget therefore lowers it.
+That is twice the 4 MiB data bound, so a body read of a large note normally
+hits the row threshold first. Projection is not bounded at twice the stored row,
+though: an `accept` offer below that bound, a failed header preflight, Markdown
+a body cannot carry, or structure that grows by more than 2× — a `> ` prefix on
+every line of a nested blockquote, for instance — can each make a note under
+the threshold answer `oversize`.
 
 Text a declared body cannot carry goes back to the single-frame answer rather
 than being sent as a body. A lone surrogate is delivered inline as a JSON
@@ -86,7 +89,7 @@ be read.
 
 The content bounds here are staging values rather than policy: the stored-row
 threshold, the wire body bound, the decoder limits and the fallback's byte,
-token and depth caps are now sized to the 1 MiB first step (negotiated reads
+token and depth caps are now sized to the 4 MiB second step (negotiated reads
 decode and project span by span in the worker; the main thread joins the
 pieces and encodes the body) and are replaced with Notesnook's own limits by
 issue #337.
@@ -98,7 +101,7 @@ keeps the earlier bound deliberately: the operator view and edit preimage
 refuse stored rows over 262,144 bytes before decoding (the operator
 transport cannot fetch larger notes today), and the write path refuses a
 content update against such a row before any decode, as it did before the
-1 MiB step.
+read bound moved.
 
 The conditions do not change with the bound. A Vault-locked note still never has
 its content read, content over the applicable bound is still withheld rather

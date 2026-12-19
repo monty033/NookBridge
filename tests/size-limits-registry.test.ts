@@ -104,7 +104,8 @@ describe("size limit registry", () => {
       MCP_MESSAGE_BYTES: 65_536,
       MCP_QUERY_BYTES: 512,
       STORED_CONTENT_BYTES: 262_144,
-      STORED_CONTENT_READ_BYTES: 1_048_576,
+      STORED_CONTENT_READ_BYTES: 4_194_304,
+      STAGING_READ_ROW_BYTES: 4_198_400,
       ADMISSION_ROW_BYTES: 262_144,
       NOTESNOOK_ROW_BYTES: 12_533_744,
       NOTESNOOK_ROW_GUARD_BYTES: 4_096,
@@ -114,7 +115,7 @@ describe("size limit registry", () => {
       REQUEST_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
       RESPONSE_BODY_BYTES: 2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
       COMPOSITION_RELAY_BYTES: 262_144,
-      LARGE_BODY_SLOT_BYTES: 2_097_152,
+      LARGE_BODY_SLOT_BYTES: 8_388_608,
       MAIN_THREAD_ROW_CHARS: 262_144,
       WORKER_ROUTING_CHARS: 32_768,
       CHUNKED_SPAN_TOKENS: 128,
@@ -125,20 +126,20 @@ describe("size limit registry", () => {
       PROJECTION_WORKER_YOUNG_GENERATION_MB: 32,
       PROJECTION_WORKER_STACK_MB: 8,
       BODY_RECEIVE_TIMEOUT_MS: 30_000,
-      NATIVE_DECODE_BYTES: 2_097_152,
+      NATIVE_DECODE_BYTES: 8_388_608,
       NATIVE_EMIT_BYTES: 262_144,
       STORED_TITLE_BYTES: 1_024,
       FRAGMENT_BYTES: 32_768,
       MARKDOWN_CODEC_STORED_BYTES: 1_048_576,
       CONFLICT_RESOLVE_PAYLOAD_BYTES: 65_536,
-      DOCUMENT_BLOCK_BYTES: 2_097_152,
-      DOCUMENT_INLINE_BYTES: 2_097_152,
+      DOCUMENT_BLOCK_BYTES: 8_388_608,
+      DOCUMENT_INLINE_BYTES: 8_388_608,
       DOCUMENT_OPAQUE_SENTINEL_BYTES: 128,
       DOCUMENT_OPAQUE_TEXT_BYTES: 8_192,
       DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES: 16_384,
       DOCUMENT_REFERENCE_URL_BYTES: 2_048,
       DOCUMENT_REFERENCE_LABEL_BYTES: 256,
-      PROJECTION_HTML_BYTES: 1_048_576,
+      PROJECTION_HTML_BYTES: 4_198_400,
       NOTES_GET_MARKDOWN_BYTES: 262_144,
       NOTES_QUERY_BYTES: 4_194_304,
       DOCUMENT_MARKDOWN_BYTES: 4_194_304,
@@ -257,12 +258,20 @@ describe("size limit registry", () => {
     // already admitted, so that threshold is the read side's ceiling. It is not a
     // global one: the write adapter also decodes rows straight from its own store
     // (`notesnook-write-adapter.ts`), under this same entry. The decode bound
-    // sits at twice the read threshold (1 MiB first step): it measures the
-    // whole JSON envelope while the read threshold measures `data`, and the
+    // sits at twice the read threshold (4 MiB second step): it measures the
+    // whole JSON envelope while the read threshold sizes from `data`, and the
     // JSON overhead over a row at exactly the threshold is what the factor
-    // covers — at equality every maximal row would take the Markdown
-    // fallback by design accident rather than by measurement.
+    // covers.
     expect(SIZE_LIMITS.NATIVE_DECODE_BYTES).toBeGreaterThanOrEqual(
+      SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
+    );
+    // The row gate judges P, which is never smaller than `data`, so it sits at
+    // or above the data-size companion. The exact value is the 4 MiB step's
+    // derivation: four MiB plus the 4 KiB allowance for row overhead and
+    // field-form drift (M8). A value at exactly 4 MiB would refuse a plain
+    // 4 MiB row (its P carries the row overhead).
+    expect(SIZE_LIMITS.STAGING_READ_ROW_BYTES).toBe(4 * 1_048_576 + 4_096);
+    expect(SIZE_LIMITS.STAGING_READ_ROW_BYTES).toBeGreaterThanOrEqual(
       SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
     );
     // And what the serializer emits, the decoder must be able to open again —

@@ -18,9 +18,9 @@
  * because a read without `accept` is bounded by the frame it has to fit;
  * `REQUEST_BODY_BYTES` follows admission and `RESPONSE_BODY_BYTES` follows the
  * read threshold, so each direction's wire sizing tracks its own rule;
- * `PROJECTION_HTML_BYTES` follows `STORED_CONTENT_READ_BYTES` because both
- * measure the same stored string, so the fallback's cap cannot bind before the
- * read threshold. `COMPOSITION_RELAY_BYTES` is the larger of the inbound cap and
+ * `PROJECTION_HTML_BYTES` follows `STAGING_READ_ROW_BYTES` because a stored
+ * `data` string is never longer than the P of the row carrying it, so the
+ * fallback's cap cannot bind before the read threshold. `COMPOSITION_RELAY_BYTES` is the larger of the inbound cap and
  * admission, because a composed result's byte count is the caller's text for a
  * Markdown write but the produced row for a native one; `LARGE_BODY_SLOT_BYTES`
  * is the larger of the two wire directions, because the shared slot holds one
@@ -237,11 +237,34 @@ export const STORED_CONTENT_BYTES = 262_144;
  * Both orderings above are asserted by the registry test; neither is an
  * equality, because the three bounds move at different times.
  *
- * Staging value: 1 MiB is the first #337 step (negotiated reads only, via
+ * Staging value: 4 MiB is the second #337 step (negotiated reads only, via
  * the chunked worker path — see {@link NON_NEGOTIATED_ROW_BYTES}); the #337
- * ceiling step replaces it with Notesnook's own limit.
+ * ceiling step replaces it with Notesnook's own limit. The row gate itself
+ * judges P against {@link STAGING_READ_ROW_BYTES}; this entry is the
+ * data-size companion the wire and decoder derivations below are sized
+ * from.
  */
-export const STORED_CONTENT_READ_BYTES = 1_048_576;
+export const STORED_CONTENT_READ_BYTES = 4_194_304;
+
+/**
+ * Largest P (see {@link NOTESNOOK_ROW_BYTES}) the read path will open, in
+ * bytes of the sync collector's serialized row form. Staging.
+ *
+ * The snapshot readers judge this, not `data` bytes: the row they hold is
+ * the plugin-shaped record, and this is the exact quantity the sync server
+ * will measure if the row is ever pushed. 4,198,400 = 4 × 1,048,576 +
+ * 4,096: four MiB of plain `data` plus the 4 KiB allowance for the row
+ * overhead (measured at 287 B for a plain plugin-shaped row) and field-form
+ * drift. Escape-dense rows refuse by P by design: a row whose `data` is
+ * under 4 MiB but whose JSON escaping pushes P over this bound is refused
+ * `unavailable` rather than decoded.
+ *
+ * Staging value: the #337 ceiling step replaces it with
+ * {@link NOTESNOOK_ROW_BYTES}. Kept separate from
+ * {@link STORED_CONTENT_READ_BYTES} because one is a P gate on the row and
+ * the other sizes the wire and decoder derivations from `data` bytes.
+ */
+export const STAGING_READ_ROW_BYTES = 4_198_400;
 
 /**
  * Largest produced stored-content row the write path admits.
@@ -385,7 +408,7 @@ export const REQUEST_BODY_BYTES = 2 * ADMISSION_ROW_BYTES;
  * carry, and every read without `accept`, is bounded by
  * `PROJECTION_MARKDOWN_BYTES`.
  *
- * Staging value: derived from the 1 MiB first-step read bound; the #337
+ * Staging value: derived from the 4 MiB second-step read bound; the #337
  * ceiling step re-derives it from Notesnook's own limit.
  */
 export const RESPONSE_BODY_BYTES = 2 * STORED_CONTENT_READ_BYTES;
@@ -422,8 +445,8 @@ export const WORKER_ROUTING_CHARS = 32_768;
  * entry instead of restating the number).
  *
  * The chunked route sits at {@link WORKER_ROUTING_CHARS} (32,768 code units),
- * below {@link STORED_CONTENT_READ_BYTES} (1,048,576 bytes), so negotiated rows
- * between the two bounds exercise the chunked path.
+ * below {@link STAGING_READ_ROW_BYTES}, so negotiated rows between the two
+ * bounds exercise the chunked path.
  * Staging value: #337/C6 re-measures the budget together with the ceiling.
  */
 export const CHUNKED_SPAN_TOKENS = 128;
@@ -431,11 +454,11 @@ export const CHUNKED_SPAN_TOKENS = 128;
 /**
  * Wall-clock bound for one negotiated chunked read, in milliseconds. Staging.
  *
- * Provisional: the owner's planned first step is a 1 MiB ceiling with a 30 s
- * deadline for negotiated large reads, and the step that raises the bound sets
- * the final value. Callers must clamp the value they pass to the time left
- * before the daemon's request timeout, so the effective deadline never exceeds
- * that time left. A negotiated `notes.get` is given
+ * Provisional: chosen for the 1 MiB first step and kept at the 4 MiB second
+ * step (dense shapes answer `unavailable` inside it); the step that raises the
+ * bound to the ceiling sets the final value. Callers must clamp the value they
+ * pass to the time left before the daemon's request timeout, so the effective
+ * deadline never exceeds that time left. A negotiated `notes.get` is given
  * {@link NEGOTIATED_READ_REQUEST_TIMEOUT_MS} by the daemon, so the clamp
  * leaves the full 30 s available to a negotiated read; every other request
  * keeps the 10 s `requestTimeoutMs`.
@@ -458,8 +481,8 @@ export const CHUNKED_READ_DEADLINE_MS = 30_000;
  * abuse-bounds schema field: the server derives it where the accept
  * offer is already known, before the request race is armed.
  *
- * Staging value: sized for the 1 MiB first step; the #337 ceiling step
- * re-measures it with the final deadline.
+ * Staging value: sized for the read steps so far (1 MiB, now 4 MiB); the #337
+ * ceiling step re-measures it with the final deadline.
  */
 export const NEGOTIATED_READ_REQUEST_TIMEOUT_MS = 42_000;
 
@@ -473,7 +496,7 @@ export const NEGOTIATED_READ_REQUEST_TIMEOUT_MS = 42_000;
  * refused by the single-frame markdown bound, or worse, return small
  * markdown (a clamped table) for a row today's readers refuse. Answering
  * `oversize` from the row size alone is also the signal the MCP proxy
- * retries on with `accept`, which is what makes a 1 MiB note readable at
+ * retries on with `accept`, which is what makes a large note readable at
  * all through that proxy.
  *
  * Staging value: the #337 ceiling step replaces this early exit with
@@ -528,10 +551,10 @@ export const PROJECTION_WORKER_STACK_MB = 8;
  * nothing about routing: such a row is still a worker job if it is over
  * `WORKER_ROUTING_CHARS`.
  *
- * Counted in UTF-16 code units of the stored `data` field. Equal to
- * `STORED_CONTENT_READ_BYTES` today by coincidence of the same fixture set, not
- * by construction: #337 raises the read bound while this budget stays where the
- * main thread is known to cope.
+ * Counted in UTF-16 code units of the stored `data` field. It matched
+ * `STORED_CONTENT_READ_BYTES` at the 1 MiB step by coincidence of the same
+ * fixture set, not by construction: the read bound has now moved to 4 MiB
+ * while this budget stays where the main thread is known to cope.
  *
  * Active since the 1 MiB first step: a negotiated row over 262,144 code
  * units is held under the large-row slot while it is projected in the
@@ -559,12 +582,12 @@ export const BODY_RECEIVE_TIMEOUT_MS = 30_000;
  * check after decoding. The serializer has its own entry: reading a document
  * that is already written and producing a new one are different decisions.
  *
- * Staging value: twice the 1 MiB first-step read bound — the whole-document
+ * Staging value: twice the 4 MiB second-step read bound — the whole-document
  * check measures the JSON form of the envelope, whose overhead over the
  * raw `data` bytes is what the factor covers. The #337 ceiling step
  * replaces it with Notesnook's own limit.
  */
-export const NATIVE_DECODE_BYTES = 2_097_152;
+export const NATIVE_DECODE_BYTES = 8_388_608;
 
 /**
  * Largest native document the serializer will emit.
@@ -614,21 +637,21 @@ export const FRAGMENT_BYTES = 32_768;
  * `NATIVE_DECODE_BYTES`: the validator's whole-document check multiplies the
  * block count by this cap, so raising this one raises that product too.
  *
- * Staging value: twice the 1 MiB first-step read bound — a block's
+ * Staging value: twice the 4 MiB second-step read bound — a block's
  * serialized form is larger than the stored bytes it came from, and a cap
  * set at the row ceiling itself refuses a note at exactly that ceiling.
  * The #337 ceiling step replaces it with Notesnook's own limit.
  */
-export const DOCUMENT_BLOCK_BYTES = 2_097_152;
+export const DOCUMENT_BLOCK_BYTES = 8_388_608;
 
 /**
  * Largest single inline run in a decoded document.
  *
- * Staging value: twice the 1 MiB first-step read bound, for the same
+ * Staging value: twice the 4 MiB second-step read bound, for the same
  * serialized-overhead reason as {@link DOCUMENT_BLOCK_BYTES}; the #337
  * ceiling step replaces it with Notesnook's own limit.
  */
-export const DOCUMENT_INLINE_BYTES = 2_097_152;
+export const DOCUMENT_INLINE_BYTES = 8_388_608;
 
 /** Largest opaque-block sentinel the decoder will carry. */
 export const DOCUMENT_OPAQUE_SENTINEL_BYTES = 128;
@@ -658,12 +681,13 @@ export const DOCUMENT_REFERENCE_LABEL_BYTES = 256;
  * strict decoder rejected: the discovery and write-runner paths project
  * stored content directly, and only the read path reaches it as a fallback.
  *
- * Derived from `STORED_CONTENT_READ_BYTES` rather than repeating the literal:
- * both measure the same stored `data` string, so equal values mean this cap
- * cannot bind before the read threshold. As an independent literal it would
- * start refusing HTML that passes the threshold the moment that threshold rises.
+ * Derived from {@link STAGING_READ_ROW_BYTES} rather than repeating the
+ * literal: the row gate judges P, and stored `data` bytes are never more than
+ * P, so this cap cannot bind before the read threshold. As an independent
+ * literal it would start refusing HTML that passes the threshold the moment
+ * that threshold rises.
  */
-export const PROJECTION_HTML_BYTES = STORED_CONTENT_READ_BYTES;
+export const PROJECTION_HTML_BYTES = STAGING_READ_ROW_BYTES;
 
 // ---------------------------------------------------------------------------
 // Operator CLI and journals.
@@ -731,6 +755,7 @@ export const SIZE_LIMITS = Object.freeze({
   MCP_QUERY_BYTES,
   STORED_CONTENT_BYTES,
   STORED_CONTENT_READ_BYTES,
+  STAGING_READ_ROW_BYTES,
   ADMISSION_ROW_BYTES,
   NOTESNOOK_ROW_BYTES,
   NOTESNOOK_ROW_GUARD_BYTES,
