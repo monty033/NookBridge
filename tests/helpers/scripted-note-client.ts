@@ -27,6 +27,7 @@ import type {
 export interface RecordedNoteRead {
   readonly params: RpcNotesGetParams;
   readonly negotiate: boolean;
+  readonly metadataOnly: boolean;
 }
 
 export type ScriptedReply = NookdSocketResult | Promise<NookdSocketResult>;
@@ -126,11 +127,12 @@ export class ScriptedNoteClient extends NookdSocketClient {
 
   override async getNote(
     params: string | RpcNotesGetParams,
-    options: { readonly negotiate?: boolean } = {},
+    options: { readonly negotiate?: boolean; readonly metadataOnly?: boolean } = {},
   ): Promise<NookdSocketResult> {
     this.reads.push({
       params: typeof params === "string" ? { id: params } : params,
       negotiate: options.negotiate !== false,
+      metadataOnly: options.metadataOnly === true,
     });
     return this.#nextRead();
   }

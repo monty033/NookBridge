@@ -44,7 +44,7 @@ import type { NookdSocketFailure, NookdSocketResult } from "./socket-client.js";
 export interface NoteDaemonClient {
   getNote(
     params: string | RpcNotesGetParams,
-    options?: { readonly negotiate?: boolean },
+    options?: { readonly negotiate?: boolean; readonly metadataOnly?: boolean },
   ): Promise<NookdSocketResult>;
 }
 
@@ -87,6 +87,7 @@ export interface NoteReadServiceOptions {
   readonly handleTtlMs?: number;
   readonly pollAfterMs?: number;
   readonly maxConcurrentFetches?: number;
+  readonly maxQueuedFetches?: number;
   readonly randomHandle?: () => string;
 }
 
@@ -214,6 +215,7 @@ export class NoteReadService {
       ...(options.maxConcurrentFetches === undefined
         ? {}
         : { maxConcurrent: options.maxConcurrentFetches }),
+      ...(options.maxQueuedFetches === undefined ? {} : { maxQueued: options.maxQueuedFetches }),
       ...(options.randomHandle === undefined ? {} : { randomHandle: options.randomHandle }),
       load: (selectorKey, context) => this.#load(selectorKey, context),
     });
@@ -263,12 +265,16 @@ export class NoteReadService {
   }
 
   #startFetch(request: ParsedGetNote): NoteReadAnswer {
-    const params = selectorParams(request.selector);
+    return this.#startFetchFor(request.selectorKey, selectorParams(request.selector));
+  }
+
+  #startFetchFor(selectorKey: string, params: RpcNotesGetParams): NoteReadAnswer {
     const startedAt = this.#clock();
-    return {
-      kind: "result",
-      payload: preparingPayload(this.#preparing.start(request.selectorKey, { params, startedAt })),
-    };
+    const poll = this.#preparing.start(selectorKey, { params, startedAt });
+    // The waiting set is bounded; a full queue is an availability answer,
+    // never an unbounded allocation.
+    if (poll.status === "refused") return { kind: "error", code: "service_unavailable" };
+    return { kind: "result", payload: preparingPayload(poll) };
   }
 
   /**
@@ -398,7 +404,11 @@ export class NoteReadService {
     const params = selector.id !== undefined ? { id: entry.noteId } : selectorParams(selector);
     let result: NookdSocketResult;
     try {
-      result = await this.#client.getNote(params, { negotiate: false });
+      // One small metadata request: the daemon answers lock state, existence,
+      // the authorised/visible outcome and the revision without reading or
+      // projecting content, and its lock rule uses pure by-id readers so a
+      // legacy id-less row is not rewritten.
+      result = await this.#client.getNote(params, { negotiate: false, metadataOnly: true });
     } catch {
       return { kind: "unavailable" };
     }
@@ -429,17 +439,23 @@ export class NoteReadService {
       this.#cache.purge(entry.noteId);
       return { kind: "locked", note };
     }
+    if (value.contentStatus === "unavailable") return { kind: "unavailable" };
+    // Bind the answer to the cached bytes: the revision first, the exact
+    // Markdown hash only when the daemon actually sent content. Neither
+    // available means the entry cannot be proven current: fail closed.
     if (entry.revision !== undefined && note.revision !== undefined) {
       if (entry.revision !== note.revision) {
         this.#cache.purge(entry.noteId);
         return { kind: "changed" };
       }
     } else if (value.contentStatus === "ok" && typeof value.markdown === "string") {
-      // No revision to compare: the exact bytes still bind the entry.
       if (sha256Hex(value.markdown) !== entry.markdownSha256) {
         this.#cache.purge(entry.noteId);
         return { kind: "changed" };
       }
+    } else {
+      this.#cache.purge(entry.noteId);
+      return { kind: "changed" };
     }
     return { kind: "serve" };
   }
@@ -506,6 +522,7 @@ export class NoteReadService {
     if (poll.status === "error") {
       return { kind: "error", code: socketCodeToMcp(poll.code) };
     }
+    if (poll.status === "refused") return { kind: "error", code: "service_unavailable" };
     if (poll.status === "note") {
       return {
         kind: "result",
@@ -534,16 +551,7 @@ export class NoteReadService {
       return { kind: "error", code: "service_unavailable" };
     }
     if (revalidation.kind === "changed") {
-      const startedAt = this.#clock();
-      return {
-        kind: "result",
-        payload: preparingPayload(
-          this.#preparing.start(`id:${entry.noteId}`, {
-            params: { id: entry.noteId },
-            startedAt,
-          }),
-        ),
-      };
+      return this.#startFetchFor(`id:${entry.noteId}`, { id: entry.noteId });
     }
     return this.#serve(entry, {
       selector: { id: entry.noteId },

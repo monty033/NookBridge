@@ -20,6 +20,7 @@ import { randomBytes } from "node:crypto";
 import {
   MCP_PREPARING_HANDLE_TTL_MS,
   MCP_PREPARING_MAX_CONCURRENT_FETCHES,
+  MCP_PREPARING_MAX_QUEUED_FETCHES,
   MCP_PREPARING_POLL_AFTER_MS,
 } from "../core/size-limits.js";
 import type { NookdSocketFailure } from "./socket-client.js";
@@ -52,7 +53,8 @@ export type PreparingPoll =
       readonly contentReason?: string;
     }
   | { readonly status: "error"; readonly code: NookdSocketFailure }
-  | { readonly status: "expired" };
+  | { readonly status: "expired" }
+  | { readonly status: "refused" };
 
 export interface PreparingFetchesOptions<T> {
   /** Runs one fetch and fills the cache on success. */
@@ -64,6 +66,7 @@ export interface PreparingFetchesOptions<T> {
   readonly handleTtlMs?: number;
   readonly pollAfterMs?: number;
   readonly maxConcurrent?: number;
+  readonly maxQueued?: number;
 }
 
 interface Flight<T> {
@@ -82,6 +85,7 @@ export class PreparingFetches<T> {
   readonly #handleTtlMs: number;
   readonly #pollAfterMs: number;
   readonly #maxConcurrent: number;
+  readonly #maxQueued: number;
   readonly #byHandle = new Map<string, Flight<T>>();
   readonly #bySelector = new Map<string, Flight<T>>();
   readonly #queue: Flight<T>[] = [];
@@ -94,6 +98,7 @@ export class PreparingFetches<T> {
     this.#handleTtlMs = options.handleTtlMs ?? MCP_PREPARING_HANDLE_TTL_MS;
     this.#pollAfterMs = options.pollAfterMs ?? MCP_PREPARING_POLL_AFTER_MS;
     this.#maxConcurrent = options.maxConcurrent ?? MCP_PREPARING_MAX_CONCURRENT_FETCHES;
+    this.#maxQueued = options.maxQueued ?? MCP_PREPARING_MAX_QUEUED_FETCHES;
   }
 
   #expired(flight: Flight<T>, now: number): boolean {
@@ -123,6 +128,9 @@ export class PreparingFetches<T> {
     this.#sweep();
     const existing = this.#bySelector.get(selectorKey);
     if (existing !== undefined) return this.#answer(existing);
+    // Bound the waiting set across distinct selectors; running fetches are
+    // bounded separately and a settled handle is swept at its TTL.
+    if (this.#queue.length >= this.#maxQueued) return { status: "refused" };
     const flight: Flight<T> = {
       handle: this.#randomHandle(),
       selectorKey,

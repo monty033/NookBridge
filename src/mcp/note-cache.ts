@@ -65,7 +65,7 @@ export interface NoteCacheLimits {
   readonly maxEntries: number;
   readonly idleTtlMs: number;
   readonly absoluteTtlMs: number;
-  /** Largest charged size of one entry (the daemon's body bound today). */
+  /** Largest Markdown size of one entry (the daemon's body bound today). */
   readonly maxEntryBytes: number;
 }
 
@@ -216,7 +216,9 @@ export class NoteContentCache {
   put(insert: NoteCacheInsert): NoteCacheEntry | undefined {
     const now = this.#clock();
     const charged = chargedBytes(insert);
-    if (charged > this.#limits.totalBytes || charged > this.#limits.maxEntryBytes) {
+    // The per-entry bound is on the note's Markdown, as the brief states it;
+    // the index is charged to the shared total budget below.
+    if (insert.markdownBytes > this.#limits.maxEntryBytes || charged > this.#limits.totalBytes) {
       return undefined;
     }
     this.#purgeExpired();

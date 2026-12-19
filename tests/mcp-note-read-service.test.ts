@@ -80,7 +80,7 @@ describe("under-threshold notes", () => {
         markdownBytes: Buffer.byteLength(markdown),
       },
     });
-    expect(client.reads).toEqual([{ params: { id: ID }, negotiate: false }]);
+    expect(client.reads).toEqual([{ params: { id: ID }, negotiate: false, metadataOnly: false }]);
     // Nothing was cached for a note that is never paged.
     expect(service.cache.size).toBe(0);
   });
@@ -207,6 +207,8 @@ describe("per-page revalidation (OD7)", () => {
     const payload = payloadOf(await service.getNote({ id: ID, page: 1 }));
     expect((payload.page as { index: number }).index).toBe(1);
     expect(client.reads.map((read) => read.negotiate)).toEqual([false, false]);
+    // The page turn revalidates with the metadata-only flag.
+    expect(client.reads.map((read) => read.metadataOnly)).toEqual([false, true]);
   });
 
   it("refetches on a revision change and never mixes pages", async () => {
@@ -256,8 +258,9 @@ describe("per-page revalidation (OD7)", () => {
     const first = payloadOf(await service.getNote({ id: ID }));
     const second = payloadOf(await service.getNote({ id: ID, page: 0 }));
     expect(second.integrityToken).toBe(first.integrityToken);
-    // Revalidated, but no refetch: exactly one non-negotiating probe per call.
+    // Revalidated, but no refetch: no call negotiates a body.
     expect(client.reads.every((read) => !read.negotiate)).toBe(true);
+    expect(client.reads.map((read) => read.metadataOnly)).toEqual([false, true]);
   });
 
   it("starts the fetch flow when the entry was evicted", async () => {
@@ -436,6 +439,45 @@ describe("preparing lifecycle", () => {
     await tick();
     const ready = payloadOf(await service.getNote({ handle: "8".repeat(32) }));
     expect((ready.page as { index: number }).index).toBe(0);
+  });
+
+  it("fails closed when neither revision nor hash can bind the cached entry", async () => {
+    const noRevision = { id: ID, title: `title ${ID}` };
+    const markdown = bigMarkdown();
+    const client = new ScriptedNoteClient([
+      noteOk(noRevision, markdown), // fill: metadata carries no revision
+      noteStatus(noRevision, "oversize"), // page turn: still no revision to compare
+    ]);
+    const service = new NoteReadService({ client, randomHandle: () => "5".repeat(32) });
+    await service.getNote({ id: ID });
+    const payload = payloadOf(await service.getNote({ id: ID, page: 1 }));
+    // Purged and refetched; never a page from an unverifiable entry.
+    expect(payload).toMatchObject({ kind: "note", status: "preparing", handle: "5".repeat(32) });
+    expect(service.cache.size).toBe(0);
+  });
+
+  it("refuses a new selector when the preparing queue is full", async () => {
+    const fetchA = deferred();
+    const client = new ScriptedNoteClient([
+      noteStatus(noteMetadata("a"), "oversize"),
+      fetchA.promise,
+      noteStatus(noteMetadata("b"), "oversize"),
+      noteStatus(noteMetadata("c"), "oversize"),
+    ]);
+    const service = new NoteReadService({
+      client,
+      maxConcurrentFetches: 1,
+      maxQueuedFetches: 1,
+      randomHandle: (() => {
+        let next = 0;
+        return () => `queue${next++}`;
+      })(),
+    });
+    expect(payloadOf(await service.getNote({ id: "a" })).phase).toBe("running");
+    expect(payloadOf(await service.getNote({ id: "b" })).phase).toBe("queued");
+    expect(codeOf(await service.getNote({ id: "c" }))).toBe("service_unavailable");
+    fetchA.resolve(noteOk(noteMetadata("a"), bigMarkdown()));
+    await tick();
   });
 
   it("reports a failed fetch categorically and consumes the handle", async () => {

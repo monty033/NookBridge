@@ -17,7 +17,9 @@ release entries describe the supported boundary at the time of the release.
   caches projected notes in memory only (64 MiB / 8 entries, 10-minute idle and
   60-minute absolute lifetimes) and re-checks the note's metadata before every
   cached page, so a lock, a policy denial or a deletion stops the very next
-  page call instead of serving stale plaintext. A note that needs the
+  page call instead of serving stale plaintext: the check is one metadata-only
+  daemon read that never projects or decodes content, so it costs milliseconds
+  at any note size and cannot rewrite a legacy row. A note that needs the
   negotiated large read answers `status: "preparing"` with a handle: call again
   with that handle until it is ready; do not treat preparing as a result. The
   proxy's stdio read buffer is now the registry's 32 MiB bound instead of the

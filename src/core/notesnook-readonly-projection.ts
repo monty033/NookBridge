@@ -263,6 +263,7 @@ export function flattenLiveDatabaseToReadOnly(
     "Notesnook read-only projection: notes.note is unavailable",
   );
   const contentFindByNoteIdFn = readOptionalContentFindByNoteId(source);
+  const pureContentGetFn = readOptionalPureContentGet(source);
   const relationsFromFn = readOptionalRelationsFrom(source);
   const relationsToFn = readOptionalRelationsTo(source);
   /**
@@ -337,6 +338,20 @@ export function flattenLiveDatabaseToReadOnly(
   };
 
   /**
+   * The content half of the lock rule.  The pure by-id read is preferred
+   * because it cannot rewrite the row; the legacy note-id lookup stays the
+   * fallback for a source without `content.collection.get`, or a note that
+   * names no content id.
+   */
+  const readContentLockState = async (id: string, note: unknown): Promise<LockedStateRead> => {
+    if (pureContentGetFn !== undefined) {
+      const contentId = readNoteContentId(note);
+      if (contentId !== undefined) return readLockedStateDetailed(pureContentGetFn, contentId);
+    }
+    return readLockedStateDetailed(contentFindByNoteIdFn, id);
+  };
+
+  /**
    * The one lock rule every surface uses.  Metadata only; nothing is
    * decrypted, and no title or body is read.
    *
@@ -351,7 +366,7 @@ export function flattenLiveDatabaseToReadOnly(
     // reading `contentId` off it would silently look like "no content".  That
     // is "cannot decide", the same verdict `readNoteBodyPresence` gives.
     if (note === undefined || note === null || typeof note !== "object") return "undecidable";
-    const read = await readLockedStateDetailed(contentFindByNoteIdFn, id);
+    const read = await readContentLockState(id, note);
     // Core marks `Note.locked` deprecated and never stores it (there is no such
     // column), so a marker can only come from a fake or an old record shape.
     // It may only make the answer stricter, never looser: `true` beats even a
@@ -1849,6 +1864,54 @@ function readOptionalContentFindByNoteId(
   );
 }
 
+/**
+ * Read `content.collection.get` as a detached, pure by-id reader.
+ * `content.get` and `content.findByNoteId` are deliberately NOT read, because
+ * they run core's `preProcess` and persist the rewritten row.  Absent when the
+ * source is not shaped that way; the caller then falls back to the lookup it
+ * already had.
+ */
+function readOptionalPureContentGet(
+  source: NotesnookReadOnlyProjectionSource,
+): ((contentId: string) => Promise<unknown>) | undefined {
+  let content: unknown;
+  try {
+    content = (source as unknown as Record<string, unknown>).content;
+  } catch {
+    return undefined;
+  }
+  if (content === undefined || content === null || typeof content !== "object") return undefined;
+  let collection: unknown;
+  try {
+    collection = (content as Record<string, unknown>).collection;
+  } catch {
+    return undefined;
+  }
+  if (collection === undefined || collection === null || typeof collection !== "object") {
+    return undefined;
+  }
+  let get: unknown;
+  try {
+    get = (collection as Record<string, unknown>).get;
+  } catch {
+    return undefined;
+  }
+  if (typeof get !== "function") return undefined;
+  return async (contentId: string): Promise<unknown> =>
+    Reflect.apply(get as (...args: unknown[]) => unknown, collection, [contentId]);
+}
+
+/** The note's content row id, or `undefined` when it names none. */
+function readNoteContentId(note: unknown): string | undefined {
+  if (note === null || typeof note !== "object") return undefined;
+  try {
+    const contentId = (note as Record<string, unknown>).contentId;
+    return typeof contentId === "string" && contentId.length > 0 ? contentId : undefined;
+  } catch {
+    throw projectionError("Notesnook read-only projection: note contentId getter threw");
+  }
+}
+
 function unavailableContentDiagnostic(): NotesnookReadOnlyContentDiagnostic {
   return Object.freeze({
     contentType: "unavailable" as NotesnookReadOnlyContentType,
@@ -1905,7 +1968,7 @@ type LockedStateRead =
   | { readonly record: "present"; readonly locked: boolean | undefined };
 
 async function readLockedStateDetailed(
-  findByNoteId: ((...args: unknown[]) => unknown) | undefined,
+  findByNoteId: ((id: string) => unknown) | undefined,
   id: string,
 ): Promise<LockedStateRead> {
   if (findByNoteId === undefined) return { record: "unprobed" };

@@ -207,9 +207,9 @@ export type RpcNotesSyncParams = Record<string, never>;
 export type RpcNotesListNotebooksParams = Record<string, never>;
 
 export type RpcNotesGetParams =
-  | { readonly id: string }
-  | RpcNotesPathParams
-  | RpcNotesExplicitPathParams;
+  | { readonly id: string; readonly metadataOnly?: true }
+  | (RpcNotesPathParams & { readonly metadataOnly?: true })
+  | (RpcNotesExplicitPathParams & { readonly metadataOnly?: true });
 
 /**
  * Bounded `notes.create` params.  The closed surface is exactly
@@ -748,8 +748,13 @@ export interface RpcNoteMetadata {
 export interface RpcGetNoteResult {
   readonly kind: "note";
   readonly note: RpcNoteMetadata;
-  /** Categorical outcome of the bounded content read; see notes.get docs. */
-  readonly contentStatus: "ok" | "locked" | "oversize" | "unavailable";
+  /**
+   * Categorical outcome of the bounded content read; see notes.get docs.
+   * `"metadata"` is the metadata-only answer: no content was read or
+   * projected, and the note record carries the metadata `notes.get`
+   * already returns.
+   */
+  readonly contentStatus: "ok" | "locked" | "oversize" | "unavailable" | "metadata";
   readonly contentReason?: "reader_unavailable" | "read_failed";
   /** Present only when contentStatus === "ok". */
   readonly markdown?: string;
@@ -1822,7 +1827,18 @@ function parseRpcFrameInternal(input: Uint8Array, allowBody: boolean): RpcFrameR
     paramsObj = objectCreate(null) as Record<string, unknown>;
     paramsObj.query = query;
   } else if (method === "notes.get") {
-    if (keysAreExactly(paramKeys, ["id"])) {
+    // `metadataOnly` is an optional read modifier on the same closed
+    // selector grammar: it asks for the note's metadata and lock state
+    // without reading or projecting content. It is only ever `true`.
+    const metadataOnlyKey = paramKeys.includes("metadataOnly");
+    if (metadataOnlyKey && paramsRecord.metadataOnly !== true) {
+      throw rpcProtocolError("rpc protocol: request metadataOnly must be true");
+    }
+    const selectorKeys = metadataOnlyKey
+      ? paramKeys.filter((key) => key !== "metadataOnly")
+      : paramKeys;
+    paramsObj = objectCreate(null) as Record<string, unknown>;
+    if (keysAreExactly(selectorKeys, ["id"])) {
       const noteId = paramsRecord.id;
       if (
         typeof noteId !== "string" ||
@@ -1833,16 +1849,14 @@ function parseRpcFrameInternal(input: Uint8Array, allowBody: boolean): RpcFrameR
         hasControlCharacter(noteId)
       )
         throw rpcProtocolError("rpc protocol: request note id is invalid");
-      paramsObj = objectCreate(null) as Record<string, unknown>;
       paramsObj.id = noteId;
     } else {
-      const hasPath = keysAreExactly(paramKeys, ["path"]);
+      const hasPath = keysAreExactly(selectorKeys, ["path"]);
       const hasExplicitTitle =
-        keysAreExactly(paramKeys, ["noteTitle"]) ||
-        keysAreExactly(paramKeys, ["notebookPath", "noteTitle"]);
+        keysAreExactly(selectorKeys, ["noteTitle"]) ||
+        keysAreExactly(selectorKeys, ["notebookPath", "noteTitle"]);
       if (!hasPath && !hasExplicitTitle)
         throw rpcProtocolError("rpc protocol: get params have unexpected fields");
-      paramsObj = objectCreate(null) as Record<string, unknown>;
       if (hasPath) {
         const path = paramsRecord.path;
         if (
@@ -1864,7 +1878,7 @@ function parseRpcFrameInternal(input: Uint8Array, allowBody: boolean): RpcFrameR
           utf8ByteLength(title, STAGE5_RPC_LIMITS.maxTitleBytes) >
             STAGE5_RPC_LIMITS.maxTitleBytes ||
           hasControlCharacter(title) ||
-          (paramKeys.length === 2 &&
+          (selectorKeys.length === 2 &&
             (typeof notebookPath !== "string" ||
               notebookPath.length === 0 ||
               notebookPath.length > STAGE5_RPC_LIMITS.maxQueryBytes ||
@@ -1874,9 +1888,10 @@ function parseRpcFrameInternal(input: Uint8Array, allowBody: boolean): RpcFrameR
         )
           throw rpcProtocolError("rpc protocol: explicit path is invalid");
         paramsObj.noteTitle = title;
-        if (paramKeys.length === 2) paramsObj.notebookPath = notebookPath;
+        if (selectorKeys.length === 2) paramsObj.notebookPath = notebookPath;
       }
     }
+    if (metadataOnlyKey) paramsObj.metadataOnly = true;
   } else if (method === "notes.create") {
     // Closed surface params: exactly one of the three published
     // shapes.  Either { title, content }, { title, content,
@@ -2516,7 +2531,12 @@ function parseRpcFrameInternal(input: Uint8Array, allowBody: boolean): RpcFrameR
   requestTarget.method = method;
   requestTarget.params = paramsObj;
   if (body !== undefined) requestTarget.body = body;
-  if (accept !== undefined) requestTarget.accept = accept;
+  if (accept !== undefined) {
+    if (method === "notes.get" && (paramsObj as { metadataOnly?: unknown }).metadataOnly === true) {
+      throw rpcProtocolError("rpc protocol: metadataOnly read does not accept a response body");
+    }
+    requestTarget.accept = accept;
+  }
   objectFreeze(requestTarget);
   return requestTarget as unknown as RpcFrameRequest;
 }
@@ -2821,7 +2841,8 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
         contentStatus !== "ok" &&
         contentStatus !== "locked" &&
         contentStatus !== "oversize" &&
-        contentStatus !== "unavailable"
+        contentStatus !== "unavailable" &&
+        contentStatus !== "metadata"
       ) {
         throw rpcProtocolError("rpc protocol: note result has an invalid contentStatus");
       }
@@ -2851,7 +2872,7 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
       const resultPayload = objectCreate(null) as {
         kind: "note";
         note: Record<string, JsonValue>;
-        contentStatus: "ok" | "locked" | "oversize" | "unavailable";
+        contentStatus: "ok" | "locked" | "oversize" | "unavailable" | "metadata";
         contentReason?: "reader_unavailable" | "read_failed";
         markdown?: string;
         markdownBytes?: number;

@@ -128,6 +128,7 @@ describe("NotesnookReadOnlyAdapter", () => {
       "sync",
       "listNotebooks",
       "listNotes",
+      "readNoteLockState",
       "noteMetadata",
       "readNoteBody",
       "readOperatorNoteContent",

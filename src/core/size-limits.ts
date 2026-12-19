@@ -244,6 +244,13 @@ export const MCP_PREPARING_POLL_AFTER_MS = 2_000;
 export const MCP_PREPARING_MAX_CONCURRENT_FETCHES = 2;
 
 /**
+ * Largest number of distinct-selector fetches that may wait behind the running
+ * ones. A new selector beyond this answers categorically instead of growing
+ * the queue without bound.
+ */
+export const MCP_PREPARING_MAX_QUEUED_FETCHES = 16;
+
+/**
  * Largest search query the MCP layer will forward.
  *
  * Mirrors `RPC_QUERY_BYTES` so the MCP layer cannot accept a query the daemon
@@ -840,6 +847,7 @@ export const SIZE_LIMITS = Object.freeze({
   MCP_OUTLINE_ENTRY_CHARGE_BYTES,
   MCP_PREPARING_POLL_AFTER_MS,
   MCP_PREPARING_MAX_CONCURRENT_FETCHES,
+  MCP_PREPARING_MAX_QUEUED_FETCHES,
   MCP_PREPARING_HANDLE_TTL_MS,
   STORED_CONTENT_BYTES,
   STORED_CONTENT_READ_BYTES,
