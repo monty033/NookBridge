@@ -39,6 +39,7 @@ import { parseExactNotePath } from "../service/exact-note-path-resolver.js";
 import {} from "../service/rpc-protocol.js";
 import { toMcpErrorResult, type NookMcpErrorCode } from "./errors.js";
 import { NookdSocketClient, type NookdSocketFailure } from "./socket-client.js";
+import { NoteReadService, type NoteReadAnswer } from "./note-read-service.js";
 import {
   MCP_QUERY_BYTES,
   RPC_CONTENT_BYTES,
@@ -241,7 +242,12 @@ const LIST_NOTEBOOKS_TOOL_DEFINITION = Object.freeze({
 const GET_NOTE_TOOL_DEFINITION = Object.freeze({
   name: NOOK_MCP_GET_NOTE_TOOL_NAME,
   description:
-    "Return note metadata and bounded Markdown when contentStatus is 'ok'; locked, oversize, and unavailable notes include no content.",
+    "Return note metadata and Markdown. Notes at or below the paging threshold return the whole note exactly as before. " +
+    "Larger notes return an outline plus one page: pass `page` (global index) or `section` (outline entry) to navigate, " +
+    "and pass back `integrityToken` to prove which revision you are reading. " +
+    "When the answer is `status: preparing`, call this tool again with the same `handle` until it is ready; do not treat preparing as a result. " +
+    "A `status: expired` handle means the fetch is gone: call again with the note selector. " +
+    "locked, oversize, and unavailable notes include no content.",
   inputSchema: Object.freeze({
     type: "object",
     properties: Object.freeze({
@@ -260,6 +266,28 @@ const GET_NOTE_TOOL_DEFINITION = Object.freeze({
         type: "string",
         minLength: 1,
         maxLength: NOOK_MCP_MAX_TITLE_BYTES,
+      }),
+      page: Object.freeze({
+        type: "integer",
+        minimum: 0,
+        description: "Global page index for a note above the paging threshold.",
+      }),
+      section: Object.freeze({
+        type: "integer",
+        minimum: 0,
+        description: "Outline entry index; returns the first page of that section.",
+      }),
+      integrityToken: Object.freeze({
+        type: "string",
+        minLength: 32,
+        maxLength: 32,
+        description: "Token from an earlier paged answer; a mismatch answers status 'stale'.",
+      }),
+      handle: Object.freeze({
+        type: "string",
+        minLength: 1,
+        maxLength: 64,
+        description: "Opaque handle from a 'preparing' answer; poll with it until ready.",
       }),
     }),
     required: Object.freeze([]),
@@ -521,6 +549,25 @@ const getNoteInputSchema = {
     .describe("Exact notebook hierarchy/note path, or a bare root-note title."),
   notebookPath: z.string().min(1).max(NOOK_MCP_MAX_NOTE_PATH_BYTES).optional(),
   noteTitle: z.string().min(1).max(NOOK_MCP_MAX_TITLE_BYTES).optional(),
+  page: z.number().int().min(0).optional().describe("Global page index (paged notes only)."),
+  section: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe("Outline entry index; returns that section's first page."),
+  integrityToken: z
+    .string()
+    .length(32)
+    .regex(/^[0-9a-f]{32}$/)
+    .optional()
+    .describe("Token from an earlier paged answer."),
+  handle: z
+    .string()
+    .min(1)
+    .max(64)
+    .optional()
+    .describe("Opaque preparing handle; exclusive with every selector."),
 };
 const createNoteInputSchema = {
   title: z.string().min(1).max(NOOK_MCP_MAX_TITLE_BYTES),
@@ -653,6 +700,9 @@ export function buildNookMcpServer(options: BuildNookMcpServerOptions): NookMcpS
   if (!(options.client instanceof NookdSocketClient)) {
     throw new TypeError("nook-mcp: client must be a NookdSocketClient");
   }
+  // One paging cache / preparing registry per proxy server instance: the
+  // registered tool callbacks and the direct test surface must share it.
+  const noteReads = new NoteReadService({ client: options.client });
   const server = new McpServer(
     {
       name: "nook-mcp",
@@ -714,7 +764,7 @@ export function buildNookMcpServer(options: BuildNookMcpServerOptions): NookMcpS
         inputSchema: getNoteInputSchema,
         annotations: SEARCH_TOOL_ANNOTATIONS,
       },
-      async (input) => invokeGetNote(options.client, input as GetNoteInput),
+      async (input) => invokeGetNote(noteReads, input as GetNoteInput),
     ),
   });
   registered.push({
@@ -728,7 +778,7 @@ export function buildNookMcpServer(options: BuildNookMcpServerOptions): NookMcpS
         inputSchema: createNoteInputSchema,
         annotations: CREATE_NOTE_TOOL_DEFINITION.annotations as ToolAnnotations,
       },
-      async (input) => invokeCreateNote(options.client, input as CreateNoteInput),
+      async (input) => invokeCreateNote(options.client, noteReads, input as CreateNoteInput),
     ),
   });
   registered.push({
@@ -741,7 +791,7 @@ export function buildNookMcpServer(options: BuildNookMcpServerOptions): NookMcpS
         inputSchema: appendNoteInputSchema,
         annotations: APPEND_NOTE_TOOL_DEFINITION.annotations as ToolAnnotations,
       },
-      async (input) => invokeAppendNote(options.client, input as AppendNoteInput),
+      async (input) => invokeAppendNote(options.client, noteReads, input as AppendNoteInput),
     ),
   });
   registered.push({
@@ -754,7 +804,7 @@ export function buildNookMcpServer(options: BuildNookMcpServerOptions): NookMcpS
         inputSchema: updateNoteInputSchema,
         annotations: UPDATE_NOTE_TOOL_DEFINITION.annotations as ToolAnnotations,
       },
-      async (input) => invokeUpdateNote(options.client, input as UpdateNoteInput),
+      async (input) => invokeUpdateNote(options.client, noteReads, input as UpdateNoteInput),
     ),
   });
   registered.push({
@@ -767,7 +817,7 @@ export function buildNookMcpServer(options: BuildNookMcpServerOptions): NookMcpS
         inputSchema: deleteNoteInputSchema,
         annotations: DELETE_NOTE_TOOL_DEFINITION.annotations as ToolAnnotations,
       },
-      async (input) => invokeDeleteNote(options.client, input as DeleteNoteInput),
+      async (input) => invokeDeleteNote(options.client, noteReads, input as DeleteNoteInput),
     ),
   });
   registered.push({
@@ -821,15 +871,15 @@ export function buildNookMcpServer(options: BuildNookMcpServerOptions): NookMcpS
       if (name === NOOK_MCP_LIST_NOTEBOOKS_TOOL_NAME)
         return invokeListNotebooks(options.client, args as Record<string, unknown>);
       if (name === NOOK_MCP_GET_NOTE_TOOL_NAME)
-        return invokeGetNote(options.client, args as GetNoteInput);
+        return invokeGetNote(noteReads, args as GetNoteInput);
       if (name === NOOK_MCP_CREATE_NOTE_TOOL_NAME)
-        return invokeCreateNote(options.client, args as CreateNoteInput);
+        return invokeCreateNote(options.client, noteReads, args as CreateNoteInput);
       if (name === NOOK_MCP_APPEND_NOTE_TOOL_NAME)
-        return invokeAppendNote(options.client, args as AppendNoteInput);
+        return invokeAppendNote(options.client, noteReads, args as AppendNoteInput);
       if (name === NOOK_MCP_UPDATE_NOTE_TOOL_NAME)
-        return invokeUpdateNote(options.client, args as UpdateNoteInput);
+        return invokeUpdateNote(options.client, noteReads, args as UpdateNoteInput);
       if (name === NOOK_MCP_DELETE_NOTE_TOOL_NAME)
-        return invokeDeleteNote(options.client, args as DeleteNoteInput);
+        return invokeDeleteNote(options.client, noteReads, args as DeleteNoteInput);
       return invokeRequestSync(options.client, args as Record<string, unknown>);
     } catch {
       return toMcpErrorResult("invalid_request");
@@ -863,7 +913,7 @@ export function buildNookMcpServer(options: BuildNookMcpServerOptions): NookMcpS
     prompts: Object.freeze([]) as ReadonlyArray<unknown>,
     resources: Object.freeze([]) as ReadonlyArray<unknown>,
     callTool: (name: string, args: Record<string, unknown>) =>
-      callToolDirectly(options.client, name, args),
+      callToolDirectly(options.client, noteReads, name, args),
   });
   return handle;
 }
@@ -877,6 +927,10 @@ interface GetNoteInput {
   path?: unknown;
   notebookPath?: unknown;
   noteTitle?: unknown;
+  page?: unknown;
+  section?: unknown;
+  handle?: unknown;
+  integrityToken?: unknown;
 }
 interface CreateNoteInput {
   title?: unknown;
@@ -905,6 +959,7 @@ type BoundedWriteResult = Awaited<ReturnType<NookdSocketClient["appendNote"]>>;
 
 async function invokeCreateNote(
   client: NookdSocketClient,
+  noteReads: NoteReadService,
   input: CreateNoteInput,
 ): Promise<CallToolResult> {
   let params: {
@@ -937,11 +992,20 @@ async function invokeCreateNote(
   } catch {
     return toMcpErrorResult("service_unavailable");
   }
+  try {
+    if (result.ok && result.envelope.result.kind === "create") {
+      const created = result.envelope.result as unknown as Record<string, unknown>;
+      if (typeof created.id === "string") noteReads.invalidate(created.id);
+    }
+  } catch {
+    // A malformed result is refused categorically by the projection below.
+  }
   return projectCreateResult(result);
 }
 
 async function invokeAppendNote(
   client: NookdSocketClient,
+  noteReads: NoteReadService,
   input: AppendNoteInput,
 ): Promise<CallToolResult> {
   let params: {
@@ -983,11 +1047,17 @@ async function invokeAppendNote(
   } catch {
     return toMcpErrorResult("service_unavailable");
   }
+  try {
+    if (result.ok) noteReads.invalidate(params.id);
+  } catch {
+    // A malformed result is refused categorically by the projection below.
+  }
   return projectAppendResult(result);
 }
 
 async function invokeDeleteNote(
   client: NookdSocketClient,
+  noteReads: NoteReadService,
   input: DeleteNoteInput,
 ): Promise<CallToolResult> {
   try {
@@ -998,6 +1068,7 @@ async function invokeDeleteNote(
       const value = result.envelope.result as unknown as Record<string, unknown>;
       if (value.kind !== "delete" || typeof value.id !== "string")
         return toMcpErrorResult("service_unavailable");
+      noteReads.invalidate(value.id);
       return {
         content: [{ type: "text", text: JSON.stringify({ path: input.path, deleted: true }) }],
       };
@@ -1021,6 +1092,7 @@ async function invokeDeleteNote(
     const value = result.envelope.result as unknown as Record<string, unknown>;
     if (value.kind !== "delete" || typeof value.id !== "string")
       return toMcpErrorResult("service_unavailable");
+    noteReads.invalidate(value.id);
     return {
       content: [{ type: "text", text: JSON.stringify({ ...params, deleted: true }) }],
     };
@@ -1031,6 +1103,7 @@ async function invokeDeleteNote(
 
 async function invokeUpdateNote(
   client: NookdSocketClient,
+  noteReads: NoteReadService,
   input: UpdateNoteInput,
 ): Promise<CallToolResult> {
   let params: {
@@ -1059,6 +1132,11 @@ async function invokeUpdateNote(
     result = await client.updateNote(params as Parameters<NookdSocketClient["updateNote"]>[0]);
   } catch {
     return toMcpErrorResult("service_unavailable");
+  }
+  try {
+    if (result.ok) noteReads.invalidate(params.id);
+  } catch {
+    // A malformed result is refused categorically by the projection below.
   }
   return projectUpdateResult(result);
 }
@@ -1332,15 +1410,43 @@ async function invokeListNotebooks(
 }
 
 async function invokeGetNote(
-  client: NookdSocketClient,
+  noteReads: NoteReadService,
   input: GetNoteInput,
 ): Promise<CallToolResult> {
   const keys = Object.keys(input);
-  let params:
+  if (keys.length === 1 && keys[0] === "handle") {
+    const handle = input.handle;
+    if (typeof handle !== "string" || !/^[0-9a-f]{32}$/.test(handle))
+      return toMcpErrorResult("invalid_request");
+    return projectNoteRead(await noteReads.getNote({ handle }));
+  }
+  const selectorKeys = keys.filter((key) =>
+    ["id", "path", "notebookPath", "noteTitle"].includes(key),
+  );
+  const extraKeys = keys.filter((key) => !selectorKeys.includes(key));
+  if (extraKeys.some((key) => !["page", "section", "integrityToken"].includes(key)))
+    return toMcpErrorResult("invalid_request");
+  const page = input.page;
+  if (page !== undefined && (typeof page !== "number" || !Number.isInteger(page) || page < 0))
+    return toMcpErrorResult("invalid_request");
+  const section = input.section;
+  if (
+    section !== undefined &&
+    (typeof section !== "number" || !Number.isInteger(section) || section < 0)
+  )
+    return toMcpErrorResult("invalid_request");
+  if (page !== undefined && section !== undefined) return toMcpErrorResult("invalid_request");
+  const integrityToken = input.integrityToken;
+  if (
+    integrityToken !== undefined &&
+    (typeof integrityToken !== "string" || !/^[0-9a-f]{32}$/.test(integrityToken))
+  )
+    return toMcpErrorResult("invalid_request");
+  let selector:
     | { readonly id: string }
     | { readonly path: string }
     | { readonly notebookPath?: string; readonly noteTitle: string };
-  if (keys.length === 1 && keys[0] === "id") {
+  if (selectorKeys.length === 1 && selectorKeys[0] === "id") {
     const id = input.id;
     if (
       typeof id !== "string" ||
@@ -1349,8 +1455,8 @@ async function invokeGetNote(
       Buffer.byteLength(id, "utf8") > NOOK_MCP_MAX_IDENTIFIER_BYTES
     )
       return toMcpErrorResult("invalid_request");
-    params = { id };
-  } else if (keys.length === 1 && keys[0] === "path") {
+    selector = { id };
+  } else if (selectorKeys.length === 1 && selectorKeys[0] === "path") {
     const path = input.path;
     if (
       typeof path !== "string" ||
@@ -1365,10 +1471,12 @@ async function invokeGetNote(
     } catch {
       return toMcpErrorResult("invalid_request");
     }
-    params = { path };
+    selector = { path };
   } else if (
-    (keys.length === 1 && keys[0] === "noteTitle") ||
-    (keys.length === 2 && keys.includes("noteTitle") && keys.includes("notebookPath"))
+    (selectorKeys.length === 1 && selectorKeys[0] === "noteTitle") ||
+    (selectorKeys.length === 2 &&
+      selectorKeys.includes("noteTitle") &&
+      selectorKeys.includes("notebookPath"))
   ) {
     const noteTitle = input.noteTitle;
     const notebookPath = input.notebookPath;
@@ -1377,31 +1485,31 @@ async function invokeGetNote(
       noteTitle.length === 0 ||
       Buffer.byteLength(noteTitle, "utf8") > NOOK_MCP_MAX_TITLE_BYTES ||
       hasControlCharacter(noteTitle) ||
-      (keys.length === 2 &&
+      (selectorKeys.length === 2 &&
         (typeof notebookPath !== "string" ||
           notebookPath.length === 0 ||
           Buffer.byteLength(notebookPath, "utf8") > NOOK_MCP_MAX_NOTE_PATH_BYTES ||
           hasControlCharacter(notebookPath)))
     )
       return toMcpErrorResult("invalid_request");
-    params =
-      keys.length === 1 ? { noteTitle } : { notebookPath: notebookPath as string, noteTitle };
+    selector =
+      selectorKeys.length === 1
+        ? { noteTitle }
+        : { notebookPath: notebookPath as string, noteTitle };
   } else return toMcpErrorResult("invalid_request");
-  const result = await client.getNote(params);
-  if (!result.ok) return toMcpErrorResult(socketFailureToCode(result.code));
-  try {
-    if (result.envelope.result.kind !== "note") return toMcpErrorResult("service_unavailable");
-    const { note, contentStatus, contentReason, markdown, markdownBytes } = result.envelope.result;
-    return textResult(
-      contentStatus === "ok"
-        ? { kind: "note", note, contentStatus, markdown, markdownBytes }
-        : contentReason === undefined
-          ? { kind: "note", note, contentStatus }
-          : { kind: "note", note, contentStatus, contentReason },
-    );
-  } catch {
-    return toMcpErrorResult("service_unavailable");
-  }
+  return projectNoteRead(
+    await noteReads.getNote({
+      ...selector,
+      ...(page === undefined ? {} : { page }),
+      ...(section === undefined ? {} : { section }),
+      ...(integrityToken === undefined ? {} : { integrityToken }),
+    }),
+  );
+}
+
+function projectNoteRead(answer: NoteReadAnswer): CallToolResult {
+  if (answer.kind === "error") return toMcpErrorResult(answer.code);
+  return textResult(answer.payload);
 }
 
 async function invokeRequestSync(
@@ -1500,21 +1608,22 @@ async function invokeSearch(
  */
 async function callToolDirectly(
   client: NookdSocketClient,
+  noteReads: NoteReadService,
   name: string,
   args: Record<string, unknown>,
 ): Promise<CallToolResult> {
   if (name === NOOK_MCP_ALLOWED_TOOL_NAME) return invokeSearch(client, args as SearchInput);
   if (name === NOOK_MCP_STATUS_TOOL_NAME) return invokeStatus(client, args);
   if (name === NOOK_MCP_LIST_NOTEBOOKS_TOOL_NAME) return invokeListNotebooks(client, args);
-  if (name === NOOK_MCP_GET_NOTE_TOOL_NAME) return invokeGetNote(client, args as GetNoteInput);
+  if (name === NOOK_MCP_GET_NOTE_TOOL_NAME) return invokeGetNote(noteReads, args as GetNoteInput);
   if (name === NOOK_MCP_CREATE_NOTE_TOOL_NAME)
-    return invokeCreateNote(client, args as CreateNoteInput);
+    return invokeCreateNote(client, noteReads, args as CreateNoteInput);
   if (name === NOOK_MCP_APPEND_NOTE_TOOL_NAME)
-    return invokeAppendNote(client, args as AppendNoteInput);
+    return invokeAppendNote(client, noteReads, args as AppendNoteInput);
   if (name === NOOK_MCP_UPDATE_NOTE_TOOL_NAME)
-    return invokeUpdateNote(client, args as UpdateNoteInput);
+    return invokeUpdateNote(client, noteReads, args as UpdateNoteInput);
   if (name === NOOK_MCP_DELETE_NOTE_TOOL_NAME)
-    return invokeDeleteNote(client, args as DeleteNoteInput);
+    return invokeDeleteNote(client, noteReads, args as DeleteNoteInput);
   if (name === NOOK_MCP_SYNC_TOOL_NAME) return invokeRequestSync(client, args);
   return toMcpErrorResult("unknown_tool");
 }

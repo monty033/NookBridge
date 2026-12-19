@@ -461,6 +461,34 @@ export class NotesnookReadOnlyAdapter {
   }
 
   /**
+   * Decided lock state for one note from metadata-only readers. Forwards the
+   * projection's pure rule (note record, content row by id, vault relations);
+   * throws categorically when the projection cannot decide.
+   */
+  async readNoteLockState(id: string): Promise<"locked" | "unlocked"> {
+    if (typeof id !== "string" || id.length === 0) {
+      throw readOnlyAdapterError("Notesnook read-only adapter: note id must be a non-empty string");
+    }
+    let reader: ((id: string) => Promise<"locked" | "unlocked">) | undefined;
+    try {
+      reader = this.#database.readNoteLockState;
+    } catch {
+      throw readOnlyAdapterError("Notesnook read-only adapter: lock state unavailable");
+    }
+    if (reader === undefined) {
+      throw readOnlyAdapterError("Notesnook read-only adapter: lock state unavailable");
+    }
+    try {
+      return await this.#safeCall("readNoteLockState", () => reader(id));
+    } catch (error) {
+      if (isNotesnookAdapterError(error) || isReadOnlyAdapterError(error)) {
+        throw error;
+      }
+      throw readOnlyAdapterError("Notesnook read-only adapter: failed to read note lock state");
+    }
+  }
+
+  /**
    * Retrieve note metadata by id.  Returns `undefined` when the note
    * is absent.  Never returns note body / encrypted content — a
    * future Stage 3 content slice can add that as a dedicated

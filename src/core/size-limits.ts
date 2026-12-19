@@ -158,13 +158,97 @@ export const RPC_REVISION_BYTES = 64;
  * Largest MCP stdio message the bounded JSON-RPC decoder accepts.
  *
  * Scoped honestly: the decoder it bounds is the diagnostics and test path. The
- * production MCP transport is the SDK's `StdioServerTransport`, whose own
- * message bound is outside this repository and is not controlled here.
+ * production MCP transport is the SDK's `StdioServerTransport`, whose read
+ * buffer is configured from {@link MCP_STDIO_MAX_BUFFER_BYTES} by `nook-mcp`.
  *
  * One entry bounds both a buffer holding N newline-delimited messages and a
  * single message within it, because the decoder applies it to each.
  */
 export const MCP_MESSAGE_BYTES = 65_536;
+
+/**
+ * Read-buffer bound for the proxy's stdio transport (OD9).
+ *
+ * The SDK's `StdioServerTransport` defaults to 10 MiB and, on overflow, emits an
+ * error and closes the session rather than refusing one call. The proxy is a
+ * local stdio process, so the allocation is bounded by this named cap, and
+ * raising it above the largest request the write surface can assemble keeps a
+ * legal call from killing the session. It does not bound the MCP client's own
+ * buffer, which is outside this repository.
+ */
+export const MCP_STDIO_MAX_BUFFER_BYTES = 33_554_432;
+
+/**
+ * Markdown size at or below which `notesnook_get_note` keeps its historical
+ * whole-note answer (OD6).
+ *
+ * Above it the answer is paged. This is a result-shape threshold, not a read
+ * bound: the daemon's read bound is {@link STORED_CONTENT_READ_BYTES}.
+ */
+export const MCP_PAGING_THRESHOLD_BYTES = 65_536;
+
+/**
+ * Largest Markdown payload one page carries, in UTF-8 bytes (OD6).
+ *
+ * Pages are cut at Markdown block boundaries and packed greedily under this
+ * bound; a single block larger than it is split by lines and then by UTF-8-safe
+ * character slices.
+ */
+export const MCP_PAGE_BYTES = 32_768;
+
+/**
+ * Largest number of outline entries one paged answer returns (OD6).
+ *
+ * Headings past it stay reachable by global page number; the answer carries the
+ * total and a truncation flag.
+ */
+export const MCP_OUTLINE_MAX_ENTRIES = 256;
+
+/**
+ * Total Markdown bytes the proxy's in-memory note cache may hold.
+ *
+ * OD7 bound: 64 MiB across entries, with the outline and page indexes charged
+ * inside the same budget.
+ */
+export const MCP_CACHE_TOTAL_BYTES = 67_108_864;
+
+/** Largest number of notes the proxy's in-memory cache may hold (OD7). */
+export const MCP_CACHE_MAX_ENTRIES = 8;
+
+/** Idle lifetime of one cache entry, refreshed on access, in milliseconds (OD7). */
+export const MCP_CACHE_IDLE_TTL_MS = 600_000;
+
+/** Absolute lifetime of one cache entry from fetch, regardless of access (OD7). */
+export const MCP_CACHE_ABSOLUTE_TTL_MS = 3_600_000;
+
+/**
+ * Byte charged per stored page-index entry in the MCP note cache.
+ *
+ * Accounting, not a cap: a page span holds two offsets, and the charge keeps the
+ * index inside the cache's byte budget rather than pretending it is free.
+ */
+export const MCP_PAGE_INDEX_ENTRY_CHARGE_BYTES = 16;
+
+/**
+ * Byte charged per stored outline entry in the MCP note cache.
+ *
+ * Accounting, not a cap: the entry's numbers plus its slice of heading title,
+ * charged inside the same 64 MiB budget as the Markdown.
+ */
+export const MCP_OUTLINE_ENTRY_CHARGE_BYTES = 48;
+
+/** Server-suggested interval between `preparing` polls, in milliseconds (N10). */
+export const MCP_PREPARING_POLL_AFTER_MS = 2_000;
+
+/** Largest number of background note fetches the proxy runs at once. */
+export const MCP_PREPARING_MAX_CONCURRENT_FETCHES = 2;
+
+/**
+ * Largest number of distinct-selector fetches that may wait behind the running
+ * ones. A new selector beyond this answers categorically instead of growing
+ * the queue without bound.
+ */
+export const MCP_PREPARING_MAX_QUEUED_FETCHES = 16;
 
 /**
  * Largest search query the MCP layer will forward.
@@ -532,6 +616,27 @@ export const CHUNKED_READ_DEADLINE_MS = 30_000;
 export const NEGOTIATED_READ_REQUEST_TIMEOUT_MS = 42_000;
 
 /**
+ * Whole-request deadline the proxy's socket client uses, in milliseconds.
+ *
+ * A negotiated `notes.get` may legitimately run for
+ * {@link NEGOTIATED_READ_REQUEST_TIMEOUT_MS} daemon-side, so a shorter client
+ * deadline would abandon reads the daemon is still answering. Two seconds of
+ * margin keep the client from racing the daemon's own reply.
+ */
+export const MCP_SOCKET_IO_TIMEOUT_MS = NEGOTIATED_READ_REQUEST_TIMEOUT_MS + 2_000;
+
+/**
+ * Lifetime of one preparing handle, in milliseconds, anchored at fetch start
+ * (enqueue time for a queued fetch).
+ *
+ * It covers the longest internal fetch envelope plus the life of the cache entry
+ * a ready handle serves from: once that entry is evicted or expires, the handle
+ * answers `expired`.
+ */
+export const MCP_PREPARING_HANDLE_TTL_MS =
+  NEGOTIATED_READ_REQUEST_TIMEOUT_MS + MCP_CACHE_ABSOLUTE_TTL_MS;
+
+/**
  * Stored-row size above which a read that did **not** offer to accept a
  * body answers `oversize` without projecting, in bytes.
  *
@@ -798,6 +903,21 @@ export const SIZE_LIMITS = Object.freeze({
   RPC_REVISION_BYTES,
   MCP_MESSAGE_BYTES,
   MCP_QUERY_BYTES,
+  MCP_STDIO_MAX_BUFFER_BYTES,
+  MCP_SOCKET_IO_TIMEOUT_MS,
+  MCP_PAGING_THRESHOLD_BYTES,
+  MCP_PAGE_BYTES,
+  MCP_OUTLINE_MAX_ENTRIES,
+  MCP_CACHE_TOTAL_BYTES,
+  MCP_CACHE_MAX_ENTRIES,
+  MCP_CACHE_IDLE_TTL_MS,
+  MCP_CACHE_ABSOLUTE_TTL_MS,
+  MCP_PAGE_INDEX_ENTRY_CHARGE_BYTES,
+  MCP_OUTLINE_ENTRY_CHARGE_BYTES,
+  MCP_PREPARING_POLL_AFTER_MS,
+  MCP_PREPARING_MAX_CONCURRENT_FETCHES,
+  MCP_PREPARING_MAX_QUEUED_FETCHES,
+  MCP_PREPARING_HANDLE_TTL_MS,
   STORED_CONTENT_BYTES,
   STORED_CONTENT_READ_BYTES,
   STAGING_READ_ROW_BYTES,

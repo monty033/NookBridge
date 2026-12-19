@@ -92,6 +92,63 @@ under the remaining request budget (up to ~38 s); while it runs it occupies
 the single worker, so other reads wait behind it. That fallback is bounded by
 the request deadline, not the 8 s per-job timeout.
 
+### Paging
+
+Markdown at or below 65,536 bytes is returned whole, exactly as before. Above
+it, `notesnook_get_note` returns:
+
+```json
+{
+  "kind": "note",
+  "note": { "id": "...", "title": "...", "revision": "..." },
+  "contentStatus": "ok",
+  "markdownBytes": 123456,
+  "integrityToken": "0123456789abcdef0123456789abcdef",
+  "outline": {
+    "entries": [{ "index": 0, "level": 1, "title": "...", "byteOffset": 0, "page": 0 }],
+    "totalHeadings": 42,
+    "truncated": false
+  },
+  "page": { "index": 0, "pageCount": 4, "bytes": 32000, "markdown": "..." }
+}
+```
+
+- `page: <n>` addresses a global page; an out-of-range page is
+  `invalid_request`, never clamped.
+- `section: <n>` addresses the first page of outline entry `n`. Only the first
+  256 headings are addressable this way; later headings are reached by `page`.
+- `integrityToken` is optional. Pass the token from your fetch: a token that
+  does not match the cached revision answers `{ "status": "stale" }`. Omitting
+  it is allowed and returns the cached entry's token.
+- Pages are cut at Markdown block boundaries and packed to 32,768 UTF-8 bytes.
+  A single oversize block is split by lines and then by UTF-8-safe character
+  slices. The pages always concatenate back to the exact Markdown.
+
+The proxy caches the projected note in process memory only: at most 64 MiB of
+Markdown across 8 notes, with a 10-minute idle lifetime and a 60-minute
+absolute lifetime. It never writes note bodies to disk or logs. Before serving
+any cached page it re-checks the note with the daemon; a note that was locked,
+moved under a read-denied policy, or deleted answers that categorical result
+and the cache entry is dropped. A revision change drops the entry and starts a
+fresh fetch.
+
+When a note needs the negotiated large read, the first answer is:
+
+```json
+{ "kind": "note", "status": "preparing", "handle": "...", "phase": "running", "pollAfterMs": 2000 }
+```
+
+Call the tool again with `{ "handle": "..." }` until it is ready. Do not treat
+`preparing` as a result. A handle answers `{ "kind": "note", "status":
+"expired" }` when it is unknown, too old, or the proxy restarted: call again
+with the note selector. An aborted poll does not cancel the background fetch.
+The proxy runs at most two fetches at once; further requests queue behind them.
+
+Until the daemon's own ceiling-scale read wall is shortened, a fetch near the
+top of the current bound can exhaust the daemon's 42 s negotiated read race and
+answer `service_unavailable`: the paging mechanics are unchanged, and the wall
+arrives with the daemon's ceiling step.
+
 ## Operator CLI
 
 `nookctl` is an administrative CLI, not an MCP replacement. A production

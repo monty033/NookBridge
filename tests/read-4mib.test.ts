@@ -819,6 +819,30 @@ function memoryOperationStore(): OperatorOperationStore {
 }
 
 describe("real core: the read chain classifies by content id", () => {
+  it("never calls core findByNoteId on the read path once a by-id reader exists", async () => {
+    const core = await bootCore();
+    const noteId = (await core.db.notes.add({
+      title: "raw only",
+      content: { type: "tiptap", data: "<p>raw only</p>" },
+    })) as unknown as string;
+    const content = core.db.content as unknown as {
+      findByNoteId: (...args: unknown[]) => unknown;
+    };
+    const original = content.findByNoteId;
+    let calls = 0;
+    content.findByNoteId = (...args: unknown[]) => {
+      calls += 1;
+      return original.apply(content, args);
+    };
+    const projection = flattenLiveDatabaseToReadOnly(core.db as never);
+    await projection.readNoteLockState!(noteId);
+    await projection.noteMetadata(noteId);
+    await projection.listNotes();
+    await projection.noteContentDiagnostic?.(noteId);
+    await projection.readOperatorNoteContent!(noteId);
+    expect(calls).toBe(0);
+  }, 120_000);
+
   it("covers lock state, metadata, listing, diagnostic, content and the snapshot chain", async () => {
     const core = await bootCore();
     const noteId = (await core.db.notes.add({

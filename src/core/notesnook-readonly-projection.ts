@@ -267,7 +267,8 @@ export function flattenLiveDatabaseToReadOnly(
   // `findByNoteId` whenever the note names its content row. `findByNoteId`
   // runs core's `preProcess`, which on an id-less row rewrites the HTML and
   // persists it (issue #366) on this thread; `collection.get` is a plain
-  // select and never rewrites. See readContentRecord below.
+  // select and never rewrites. The metadata-only read never comes here at all
+  // (the handler answers it before any snapshot). See readContentRecord below.
   const contentByIdFn = readOptionalContentById(source);
   const relationsFromFn = readOptionalRelationsFrom(source);
   const relationsToFn = readOptionalRelationsTo(source);
@@ -2058,7 +2059,7 @@ type LockedStateRead =
   | { readonly record: "present"; readonly locked: boolean | undefined };
 
 async function readLockedStateDetailed(
-  findByNoteId: ((...args: unknown[]) => unknown) | undefined,
+  findByNoteId: ((id: string) => unknown) | undefined,
   id: string,
   failureMessage = "Notesnook read-only projection: content.findByNoteId rejected",
 ): Promise<LockedStateRead> {

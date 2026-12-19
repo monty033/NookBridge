@@ -309,12 +309,15 @@ describe("notes.get exact path", () => {
     const server = buildNookMcpServer({ client });
     const result = await server.callTool("notesnook_get_note", { path: "Private/Memo" });
     expect(result.isError).toBe(true);
-    expect(getNote).toHaveBeenCalledWith({ path: "Private/Memo" });
+    expect(getNote).toHaveBeenCalledWith({ path: "Private/Memo" }, { negotiate: false });
     expect(
       (await server.callTool("notesnook_get_note", { notebookPath: "Private", noteTitle: "Memo" }))
         .isError,
     ).toBe(true);
-    expect(getNote).toHaveBeenLastCalledWith({ notebookPath: "Private", noteTitle: "Memo" });
+    expect(getNote).toHaveBeenLastCalledWith(
+      { notebookPath: "Private", noteTitle: "Memo" },
+      { negotiate: false },
+    );
     const callsBeforeMixed = getNote.mock.calls.length;
     expect(
       (await server.callTool("notesnook_get_note", { id: "x", path: "Private/Memo" })).isError,

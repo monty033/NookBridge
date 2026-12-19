@@ -195,6 +195,18 @@ describe("client fallback", () => {
     expect(Object.keys(parseFrame(written[0] as Buffer))).toEqual(["id", "method", "params"]);
   });
 
+  it("returns an oversize answer untouched when the caller asked for metadata only", async () => {
+    const daemon = fakeDaemon((connection, request) =>
+      connection.send(frame(ok(request.id, OVERSIZE))),
+    );
+    const result = await client(daemon.connect).getNote("note-1", { negotiate: false });
+    expect(result).toMatchObject({ ok: true, envelope: { result: OVERSIZE } });
+    // No protocol probe and no accept retry: one connection, one frame.
+    expect(daemon.connections).toHaveLength(1);
+    expect((daemon.connections[0] as FakeConnection).writes).toHaveLength(1);
+    expect(daemon.connections.some(hasAccept)).toBe(false);
+  });
+
   it("never sends accept to a protocol-1 daemon, and a large read still returns oversize", async () => {
     const daemon = fakeDaemon(protocol1);
     const c = client(daemon.connect);
