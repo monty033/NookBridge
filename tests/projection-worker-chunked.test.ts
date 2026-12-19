@@ -537,6 +537,48 @@ describe("the giant-span guard boundaries", () => {
       await host.shutdown();
     }
   }, 120_000);
+  it("counts list items the way the decoder accepts them", async () => {
+    // Uppercase tag names and whitespace after `<li` are accepted by the HTML
+    // parser, so the guard counts them too. A form feed is HTML whitespace but
+    // the decoder refuses it as a control character before any span, so there
+    // the guard's tolerance is defensive and the read refuses at the scan.
+    const listOf = (items: number, item: string): string =>
+      `${WRAP_OPEN}<ul>${item.repeat(items)}</ul>${WRAP_CLOSE}`;
+    const spellings: ReadonlyArray<readonly [string, string, "guard" | "scan"]> = [
+      ["uppercase", "<LI><p>x</p></LI>", "guard"],
+      ["space", "<li ><p>x</p></li>", "guard"],
+      ["tab", "<li\t><p>x</p></li>", "guard"],
+      ["form feed", "<li\f><p>x</p></li>", "scan"],
+    ];
+    const { posted, createWorker } = recordingWorker();
+    const host = built.createProjectionWorkerHost({
+      keyBytes: KEY,
+      jobTimeoutMs: 60_000,
+      createWorker,
+    });
+    try {
+      for (const [label, item, route] of spellings) {
+        const before = posted.filter((message) => message.kind === "span").length;
+        if (route === "guard") {
+          await expect(
+            host.projectChunked(input(listOf(CHUNKED_MAX_LIST_ITEMS + 1, item)), {
+              spanTokens: 128,
+            }),
+            label,
+          ).rejects.toThrow(/projection worker unavailable/);
+        } else {
+          const outcome = await host.projectChunked(
+            input(listOf(CHUNKED_MAX_LIST_ITEMS + 1, item)),
+            { spanTokens: 128 },
+          );
+          expect(outcome.ok, label).toBe(false);
+        }
+        expect(posted.filter((message) => message.kind === "span").length, label).toBe(before);
+      }
+    } finally {
+      await host.shutdown();
+    }
+  }, 120_000);
 });
 
 describe("dead-span fingerprints in the chunked host", () => {
@@ -611,6 +653,63 @@ describe("dead-span fingerprints in the chunked host", () => {
       await host.shutdown();
     }
   }, 180_000);
+
+  it("a late byte change gets a fresh attempt", async () => {
+    const audits: unknown[] = [];
+    const { createWorker } = recordingWorker();
+    const host = built.createProjectionWorkerHost({
+      keyBytes: KEY,
+      resourceLimits: limits,
+      jobTimeoutMs: 8_000,
+      audit: (event) => audits.push(event),
+      createWorker,
+    });
+    try {
+      await expect(
+        host.projectChunked(input(giantBlockquote4), { spanTokens: 128 }),
+      ).rejects.toThrow(/projection worker unavailable/);
+      expect(audits).toHaveLength(1);
+      // Only the last paragraph differs, near the end of a multi-MiB span: a
+      // fingerprint that hashed a prefix would refuse this as the same dead
+      // span. It must be attempted again instead.
+      const changed = giantBlockquote4.replace(/<p>x<\/p>(<\/blockquote><\/div>)$/, "<p>z</p>$1");
+      expect(changed).not.toBe(giantBlockquote4);
+      expect(changed.slice(0, 64)).toBe(giantBlockquote4.slice(0, 64));
+      await expect(host.projectChunked(input(changed), { spanTokens: 128 })).rejects.toThrow(
+        /projection worker unavailable/,
+      );
+      expect(audits).toHaveLength(2);
+    } finally {
+      await host.shutdown();
+    }
+  }, 120_000);
+
+  it("a concurrent burst of one dying note produces exactly one death", async () => {
+    for (const burst of [3, 5]) {
+      const audits: unknown[] = [];
+      const { createWorker } = recordingWorker();
+      const host = built.createProjectionWorkerHost({
+        keyBytes: KEY,
+        resourceLimits: limits,
+        jobTimeoutMs: 8_000,
+        audit: (event) => audits.push(event),
+        createWorker,
+      });
+      try {
+        const results = await Promise.allSettled(
+          Array.from({ length: burst }, () =>
+            host.projectChunked(input(giantBlockquote4), { spanTokens: 128 }),
+          ),
+        );
+        expect(results.every((result) => result.status === "rejected")).toBe(true);
+        expect(audits, `burst of ${burst}`).toHaveLength(1);
+        const small = await host.projectChunked(input("<p>small</p>"), { spanTokens: 128 });
+        expect(small.ok).toBe(true);
+      } finally {
+        await host.shutdown();
+      }
+    }
+  }, 240_000);
 
   it("a changed note gets a fresh attempt", async () => {
     const audits: unknown[] = [];
