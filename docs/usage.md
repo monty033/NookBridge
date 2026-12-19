@@ -55,28 +55,42 @@ the currently compiled surface and its safety constraints.
 
 ## Note read size
 
-`notesnook_get_note` can return Markdown for a stored row up to 1 MiB
-(1,048,576 bytes): the proxy's first single-frame read answers `oversize`
-for rows over 256 KiB, and the retry with `accept` returns the Markdown as
-a protocol-2 body (bounded by 2,097,152 bytes of Markdown). A stored row
-over 1 MiB answers `unavailable`, as before. Edits to such a note are
-refused before any decode (`unsupported_content`, or `too_large` for a
-versioned body), exactly as they were before the bound moved: MCP tool
-content is capped at 27,000 bytes, the write admission bound is
-unchanged at 262,144 bytes, and the write path gates the stored row at
-that bound. Rows the bridge writes carry Notesnook block ids, and admission
-measures that stored form; rows stored without ids by other writers are
-still rewritten once by core on first read (issue #366). The operator surface (`nookctl notes get`, the operator
-view and edit preimage) still refuses stored rows over 256 KiB.
+`notesnook_get_note` can return Markdown for a stored row up to
+`STAGING_READ_ROW_BYTES` (4,198,400 bytes of P, the serialized row as
+Notesnook syncs it): the proxy's first single-frame read answers `oversize`
+for rows over 256 KiB, and the retry with `accept` returns the Markdown as a
+protocol-2 body (bounded by 8 MiB of Markdown). A stored row over that bound
+answers `unavailable`, as before. The bound is on P, not on `data` bytes, so a
+row dense in quotes or newlines can answer `unavailable` while its HTML is
+under 4 MiB. Edits to such a note are refused before any decode
+(`unsupported_content`, or `too_large` for a versioned body), exactly as they
+were before the bound moved: MCP tool content is capped at 27,000 bytes, the
+write admission bound is unchanged at 262,144 bytes, and the write path gates
+the stored row at that bound. Rows the bridge writes carry Notesnook block
+ids, and admission measures that stored form; a row stored without ids by
+another writer is read through the pure by-id content reader when the note
+names its content row, so core's first-read rewrite (issue #366) is no longer
+triggered on the read path. The operator surface (`nookctl notes get`, the
+operator view and edit preimage) still refuses stored rows over 256 KiB.
 
-Known limit: a note that is a single top-level block of ~1 MiB (for
-example one blockquote around thousands of paragraphs) is projected as
-one span under the worker's 8 s per-job budget. If that one span takes
-longer, the read answers `unavailable` with no fallback, where a
-multi-block note of the same size succeeds within the 30 s read
-deadline. The binding budget there is the worker's 8 s per-job
-timeout, not the span size: a one-block note is one span at any
-`CHUNKED_SPAN_TOKENS` value.
+Known limits at 4 MiB (all categorical `unavailable`, never a partial note):
+the chunked projection of a tiny-paragraph note takes tens of seconds, past
+the 30 s read deadline; a giant single block (one list, table or paragraph
+holding most of the row) can exhaust the worker heap. Both are the shapes the
+later ceiling steps (container descent and span batching) exist for. A note
+that is a single top-level block (for example one blockquote around thousands
+of paragraphs) is projected as one span under the worker's 8 s per-job budget;
+if that one span takes longer, the read answers `unavailable` with no
+fallback. A span that killed the worker is remembered by a one-way
+fingerprint (daemon memory only, bounded and expiring): repeating it answers
+`unavailable` at once, without a worker job or another death, while a changed
+note gets a fresh attempt. Plain `<div>` and table-bearing spans over 2 MiB,
+and list spans over 150,000 items, are refused before they are handed to the
+worker by deterministic bounds. When the strict
+chunked projection refuses for another reason, one whole-job fallback runs
+under the remaining request budget (up to ~38 s); while it runs it occupies
+the single worker, so other reads wait behind it. That fallback is bounded by
+the request deadline, not the 8 s per-job timeout.
 
 ### Paging
 

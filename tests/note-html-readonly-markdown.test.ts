@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { PROJECTION_HTML_BYTES } from "../src/core/size-limits.js";
 import {
   noteHtmlReadonlyMarkdown,
   scanHtmlForTest,
@@ -51,8 +52,10 @@ describe("read-only Notesnook HTML Markdown projection", () => {
     expect(result).not.toMatch(/<\/?[a-z]/i);
   });
   it("bounds input and nesting with a failure signal", () => {
-    // Byte bound is the derived 1 MiB read threshold (#337 first step).
-    expect(() => noteHtmlReadonlyMarkdown("<" + "p>" + "x".repeat(1_048_577))).toThrow();
+    // Byte bound is the derived read threshold (#337 second step).
+    expect(() =>
+      noteHtmlReadonlyMarkdown("<" + "p>" + "x".repeat(PROJECTION_HTML_BYTES)),
+    ).toThrow();
     expect(() =>
       noteHtmlReadonlyMarkdown("<div>".repeat(66) + "x" + "</div>".repeat(66)),
     ).toThrow();
@@ -231,9 +234,11 @@ describe("read-only Notesnook HTML Markdown projection", () => {
   // fast instead of burning minutes of CI on an uninterruptible scan.
   it("stays fast at the production caps", () => {
     const started = Date.now();
-    // 300k comment tokens are 1.2 MB: the derived byte cap refuses them
-    // before the (raised, 1M) token cap is reached.
-    expect(() => scanHtmlForTest("<!--".repeat(300_000))).toThrow("bounded HTML projection failed");
+    // Comment tokens are 4 bytes each: enough of them to cross the byte cap
+    // stays under the (raised, 4M) token cap, so the byte cap refuses first.
+    expect(() =>
+      scanHtmlForTest("<!--".repeat(Math.ceil((PROJECTION_HTML_BYTES + 1) / 4))),
+    ).toThrow("bounded HTML projection failed");
     expect(Date.now() - started).toBeLessThan(500);
   });
 

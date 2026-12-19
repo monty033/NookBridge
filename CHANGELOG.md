@@ -7,6 +7,33 @@ release entries describe the supported boundary at the time of the release.
 
 ### Added
 
+- The second #337 read-bound step: a negotiated read may now return a stored
+  row up to `STAGING_READ_ROW_BYTES` (4,198,400 bytes of P, the serialized row
+  as Notesnook syncs it), projected span by span in the worker under the same
+  30 s deadline; the wire body bound is 8 MiB of Markdown. The snapshot gate
+  now judges P rather than `data` bytes, so an escape-dense row under 4 MiB of
+  HTML can answer `unavailable`; a plain row of exactly 4 MiB still reads.
+  Rows over the bound answer `unavailable`, as before; a read that does not
+  negotiate still answers `oversize` over 256 KiB without projecting. Reads of
+  a note that names its content row go through the pure by-id content reader,
+  so core's first-read block-id rewrite (issue #366) is no longer triggered on
+  the read path (lock classification, metadata, listing, diagnostics and body
+  reads alike), and write pre-reads read the raw row first too: an over-bound
+  id-less row is refused in milliseconds without the rewrite or its persist.
+  A span that killed the worker is remembered by a SHA-256 fingerprint (held
+  in daemon memory only, bounded and expiring), so a repeat of the same span
+  answers `unavailable` immediately without posting a job or counting another
+  death; a changed note gets a fresh attempt. Plain `<div>` and table-bearing
+  spans over 2 MiB, and list spans over 150,000 items, are refused before
+  posting by deterministic bounds. A tiny-type row
+  already over the read threshold is refused without core's conversion. The
+  decoder, parser and fallback caps are raised to fit the
+  4 MiB step (decode and per-block/inline caps 8 MiB, structural counts
+  2,097,152, parser tokens 8,000,000, fallback tokens 4,000,000); they remain
+  staging values issue #337 replaces with Notesnook's own limits. Writes and
+  admission bounds are unchanged. At 4 MiB, dense tiny-paragraph notes still
+  exceed the 30 s read deadline and a giant single block can still exhaust the
+  worker heap; both answer `unavailable` categorically, never a partial note.
 - Paged MCP reads (step S1m). `notesnook_get_note` keeps its historical
   whole-note answer for Markdown at or below 65,536 bytes. Above that it returns
   an outline (first 256 headings, with the total and a truncation flag) plus one

@@ -32,6 +32,12 @@ import type {
   NoteDocumentErrorCode,
   NoteDocumentSerializationStage,
 } from "../core/note-document.js";
+import {
+  CHUNKED_MAX_LIST_ITEMS,
+  CHUNKED_SINGLE_DIV_SPAN_BYTES,
+  CHUNKED_SINGLE_TABLE_SPAN_BYTES,
+} from "../core/size-limits.js";
+import { createDeadSpanStore, fingerprintSpanBytes } from "./dead-span-store.js";
 import type {
   ProjectStoredContentInput,
   StoredContentProjection,
@@ -304,6 +310,11 @@ interface ParkedJob {
   deadline: number;
   /** Per-call job timeout for a project job; absent means the host default. */
   readonly jobTimeoutMs?: number;
+  /**
+   * Dead-span fingerprint of a span job's bytes.  Carried so dispatch can
+   * refuse a span already known dead, or park it behind an identical one.
+   */
+  readonly fingerprint?: string;
   settle(reply: ProjectionJobReply | undefined): void;
 }
 
@@ -330,6 +341,52 @@ function storedBody(envelope: unknown): string {
   const descriptor = Object.getOwnPropertyDescriptor(envelope, "data");
   if (descriptor === undefined || !("value" in descriptor)) return "";
   return typeof descriptor.value === "string" ? descriptor.value : "";
+}
+
+/**
+ * First occurrence of `tag` (lowercase, e.g. `"<table"`) in
+ * `html[start, end)`, compared case-insensitively. HTML tag names are
+ * case-insensitive and a stored body may carry any case.
+ */
+function indexOfTagIgnoreCase(html: string, tag: string, start: number, end: number): number {
+  let at = html.indexOf("<", start);
+  while (at !== -1 && at < end) {
+    const candidate = html.slice(at, Math.min(at + tag.length, end)).toLowerCase();
+    if (candidate === tag) return at;
+    at = html.indexOf("<", at + 1);
+  }
+  return -1;
+}
+
+/**
+ * Count `<li` element opens in `html[start, end)`.  Matching mirrors what the
+ * decoder accepts: HTML tag names are case-insensitive, and a tag name ends
+ * at `>`, `/`, whitespace (space, tab, LF, CR) or a form feed.  `<link` is not
+ * a list item.
+ */
+function countListItems(html: string, start: number, end: number): number {
+  const asciiLower = (at: number): number => html.charCodeAt(at) | 0x20;
+  let count = 0;
+  let at = html.indexOf("<", start);
+  while (at !== -1 && at < end) {
+    if (at + 3 <= end && asciiLower(at + 1) === 0x6c && asciiLower(at + 2) === 0x69) {
+      const next = html.charCodeAt(at + 3);
+      if (
+        Number.isNaN(next) ||
+        next === 0x3e || // >
+        next === 0x2f || // /
+        next === 0x20 || // space
+        next === 0x09 || // tab
+        next === 0x0a || // LF
+        next === 0x0d || // CR
+        next === 0x0c // form feed
+      ) {
+        count += 1;
+      }
+    }
+    at = html.indexOf("<", at + 1);
+  }
+  return count;
 }
 
 export function createProjectionWorkerHost(
@@ -361,6 +418,9 @@ export function createProjectionWorkerHost(
   let unavailableUntil = 0;
   let closed = false;
   const queue: ParkedJob[] = [];
+  // Fingerprints of spans that killed the worker. Bounded, expiring, memory
+  // only; see dead-span-store.ts for the design and the security note.
+  const deadSpans = createDeadSpanStore();
 
   const emit = (reason: ProjectionWorkerExitReason): void => {
     try {
@@ -414,6 +474,13 @@ export function createProjectionWorkerHost(
    * all three and no path leaves a job unsettled.
    */
   const noteDeath = (reason: ProjectionWorkerExitReason): void => {
+    // Remember a span that died here, synchronously, before any queued
+    // duplicate can be dispatched: the read loop's own record would run a
+    // microtask too late and let the next duplicate kill the worker again.
+    const dying = inFlight;
+    if (dying !== undefined && dying.kind === "span" && dying.fingerprint !== undefined) {
+      deadSpans.record(dying.fingerprint);
+    }
     settleCurrent(undefined);
     stopWorker();
     emit(reason);
@@ -481,50 +548,62 @@ export function createProjectionWorkerHost(
 
   function dispatch(): void {
     if (closed || inFlight !== undefined) return;
-    const job = queue.shift();
-    if (job === undefined) return;
-    if (now() < unavailableUntil) {
-      job.settle(undefined);
-      dispatch();
-      return;
-    }
-    // The clock starts here. A job that waited behind another one did not spend
-    // its budget waiting, and a queue must not turn into a death that punishes
-    // the worker the queued jobs are about to use.
-    job.deadline = now() + (job.jobTimeoutMs ?? jobTimeoutMs);
-    // In flight before the worker starts: a start failure settles this job
-    // through noteDeath instead of leaving a promise nobody can resolve, which
-    // would hold the body slot until the daemon restarted.
-    inFlight = job;
-    jobDone = new Promise<void>((resolve) => {
-      releaseJobDone = resolve;
-    });
-    if (worker === undefined) {
+    for (;;) {
+      const job = queue.shift();
+      if (job === undefined) return;
+      if (now() < unavailableUntil) {
+        job.settle(undefined);
+        continue;
+      }
+      if (job.kind === "span" && job.fingerprint !== undefined) {
+        // The one choke point before a span job is posted.  The same bytes may
+        // already be dead: a concurrent read recorded the death while this job
+        // waited, or an earlier read of the same note died.  Refuse here so a
+        // burst of identical reads costs one worker death, not one per read.
+        if (deadSpans.has(job.fingerprint)) {
+          job.settle(undefined);
+          continue;
+        }
+      }
+      // The clock starts here. A job that waited behind another one did not spend
+      // its budget waiting, and a queue must not turn into a death that punishes
+      // the worker the queued jobs are about to use.
+      job.deadline = now() + (job.jobTimeoutMs ?? jobTimeoutMs);
+      // In flight before the worker starts: a start failure settles this job
+      // through noteDeath instead of leaving a promise nobody can resolve, which
+      // would hold the body slot until the daemon restarted.
+      inFlight = job;
+      jobDone = new Promise<void>((resolve) => {
+        releaseJobDone = resolve;
+      });
+      if (worker === undefined) {
+        try {
+          worker = startWorker();
+        } catch {
+          noteDeath("crash");
+          return;
+        }
+      }
+      const started = worker;
+      timer = setTimer(
+        () => {
+          if (inFlight !== job) return;
+          noteDeath("timeout");
+        },
+        Math.max(1, job.deadline - now()),
+      );
       try {
-        worker = startWorker();
+        // The project job keeps its original shape: no discriminant, so a host
+        // and a worker from different commits still agree.
+        started.postMessage(
+          job.kind === "project"
+            ? { id: job.id, input: job.input }
+            : { kind: job.kind, id: job.id, input: job.input },
+        );
       } catch {
         noteDeath("crash");
-        return;
       }
-    }
-    const started = worker;
-    timer = setTimer(
-      () => {
-        if (inFlight !== job) return;
-        noteDeath("timeout");
-      },
-      Math.max(1, job.deadline - now()),
-    );
-    try {
-      // The project job keeps its original shape: no discriminant, so a host
-      // and a worker from different commits still agree.
-      started.postMessage(
-        job.kind === "project"
-          ? { id: job.id, input: job.input }
-          : { kind: job.kind, id: job.id, input: job.input },
-      );
-    } catch {
-      noteDeath("crash");
+      return;
     }
   }
 
@@ -557,8 +636,13 @@ export function createProjectionWorkerHost(
     kind: "scan" | "span",
     input: ScanJobInput | SpanJobInput,
     read: ReadCancellation,
+    fingerprint?: string,
   ): Promise<R | undefined> => {
     if (closed || read.cancelled || now() < unavailableUntil) return Promise.resolve(undefined);
+    if (kind === "span" && fingerprint !== undefined) {
+      // Known dead: refuse without a job.
+      if (deadSpans.has(fingerprint)) return Promise.resolve(undefined);
+    }
     return new Promise((resolve) => {
       queue.push({
         id: nextId++,
@@ -566,6 +650,7 @@ export function createProjectionWorkerHost(
         input,
         read,
         deadline: 0,
+        ...(fingerprint === undefined ? {} : { fingerprint }),
         settle: (reply) => resolve(reply as R | undefined),
       });
       dispatch();
@@ -671,6 +756,35 @@ export function createProjectionWorkerHost(
 
       const scan: NativeSpanScanResult = scanReply.scan;
       const body = storedBody(input.envelope);
+      // A single giant container span folds a whole container into memory at
+      // once.  The worker heap and the 8 s span budget are not sized for it at
+      // this read bound (measured: containers over 256 KiB time out or die by
+      // heap, tables over 2 MiB die by heap), and either death counts against
+      // the breaker for every read, so refuse before posting any span job.
+      // Container descent (S3) is what lifts this.
+      const refusedSpan = scan.spans.find((span) => {
+        const spanBytes = span.end - span.start;
+        if (spanBytes > CHUNKED_SINGLE_TABLE_SPAN_BYTES) {
+          // Stored text cannot contain a literal `<table` (it is escaped), so
+          // the substring is a real table tag.
+          if (indexOfTagIgnoreCase(body, "<table", span.start, span.end) !== -1) return true;
+        }
+        const head = body
+          .slice(span.start, span.start + 128)
+          .trimStart()
+          .toLowerCase();
+        const tagEnd = head.indexOf(">");
+        const tag = tagEnd === -1 ? head : head.slice(0, tagEnd + 1);
+        if (tag.startsWith("<ul") || tag.startsWith("<ol")) {
+          // Allocation is per item, not per byte: a list of hundreds of
+          // thousands of items dies even when its bytes are under the row
+          // threshold. Refuse pre-posting above the measured completing count.
+          return countListItems(body, span.start, span.end) > CHUNKED_MAX_LIST_ITEMS;
+        }
+        if (tag.startsWith("<div")) return spanBytes > CHUNKED_SINGLE_DIV_SPAN_BYTES;
+        return false;
+      });
+      if (refusedSpan !== undefined) throw new ProjectionWorkerUnavailableError();
       const open =
         scan.container === undefined
           ? ""
@@ -701,6 +815,12 @@ export function createProjectionWorkerHost(
         };
         // `postMessage` clones the record (and the body slice); the worker gets
         // its own copy and this read never sees a mutation.
+        //
+        // A span whose bytes already killed the worker is refused here, before
+        // the job: the first attempt behaved exactly as base would at this
+        // load, and a repeat must not cost another death or a breaker count.
+        const fingerprint = fingerprintSpanBytes(localBody);
+        if (deadSpans.has(fingerprint)) throw new ProjectionWorkerUnavailableError();
         const reply = await runJob<SpanJobReply | JobRefusalReply>(
           "span",
           {
@@ -711,6 +831,7 @@ export function createProjectionWorkerHost(
             fold: record,
           },
           read,
+          fingerprint,
         );
         if (read.cancelled) throw new ProjectionWorkerUnavailableError();
         if (reply === undefined) throw new ProjectionWorkerUnavailableError();

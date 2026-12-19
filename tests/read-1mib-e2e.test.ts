@@ -1,12 +1,13 @@
 /**
- * #337 first step — end-to-end through the real daemon and the real proxy.
+ * #337 read-bound steps (1 MiB and 4 MiB) end-to-end through the real daemon
+ * and the real proxy.
  *
- * A ~1 MiB stored note is read by `NookdSocketClient.getNote` exactly as
- * nook-mcp reads it: single frame first (`oversize` from the row-size early
- * exit), then one retry with `accept` through the chunked worker path.
- * The worker is the built production entry (private dist build, as in
- * projection-worker-chunked.test.ts); the daemon, server timeout race,
- * body slot and proxy are the real source modules.
+ * A stored note is read by `NookdSocketClient.getNote` exactly as nook-mcp
+ * reads it: single frame first (`oversize` from the row-size early exit), then
+ * one retry with `accept` through the chunked worker path. The worker is the
+ * built production entry (private dist build, as in
+ * projection-worker-chunked.test.ts); the daemon, server timeout race, body
+ * slot and proxy are the real source modules.
  */
 
 import { Buffer } from "node:buffer";
@@ -73,6 +74,10 @@ const REVISION = `rev_${"a".repeat(32)}`;
 const FLAT_PARA = `<p>${"lorem ipsum dolor sit amet ".repeat(4)}</p>`;
 const BIG_DATA = `<div data-type="document">${FLAT_PARA.repeat(8_800)}</div>`;
 const BIG_ENVELOPE = { type: "tiptap" as const, data: BIG_DATA };
+// ~4.09 MB of the same paragraphs: over the 1 MiB first bound, under the
+// 4 MiB P gate (4,198,400 bytes including the row overhead).
+const BIG4_DATA = `<div data-type="document">${FLAT_PARA.repeat(35_600)}</div>`;
+const BIG4_ENVELOPE = { type: "tiptap" as const, data: BIG4_DATA };
 const encoder = new TextEncoder();
 const delay = (ms: number) =>
   new Promise<void>((resolveDelay) => {
@@ -295,6 +300,199 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
     if (!big.ok || big.envelope.result.kind !== "note") throw new Error("expected a note");
     expect(big.envelope.result.contentStatus).toBe("ok");
   }, 60_000);
+});
+
+describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
+  it("returns the full markdown for a ~4 MiB note via the oversize→accept retry", async () => {
+    expect(Buffer.byteLength(BIG4_DATA, "utf8")).toBeGreaterThan(1_048_576);
+    expect(Buffer.byteLength(BIG4_DATA, "utf8")).toBeLessThanOrEqual(4_194_304);
+    const counts = { project: 0, chunked: 0 };
+    const { socketPath } = await fixture({
+      snapshot: async (id: string) => ({ metadata: metadata(id), content: BIG4_ENVELOPE }),
+      projectionWorker: realWorkerPort(counts),
+    });
+    const client = new NookdSocketClient({ socketPath });
+    const result = await client.getNote("big4");
+    expect(result.ok).toBe(true);
+    if (!result.ok || result.envelope.result.kind !== "note") throw new Error("expected a note");
+    expect(result.envelope.result.contentStatus).toBe("ok");
+    const oracle = projectStoredContent({
+      envelope: BIG4_ENVELOPE,
+      binding: { noteId: "big4", revision: REVISION },
+      bodyMarkdownBytes: RESPONSE_BODY_BYTES,
+    });
+    expect(result.envelope.result.markdown).toBe(oracle.markdown);
+    expect(Buffer.byteLength(result.envelope.result.markdown ?? "", "utf8")).toBeGreaterThan(
+      3_500_000,
+    );
+    expect(counts.chunked).toBeGreaterThanOrEqual(1);
+    // The strict span path carried it; no whole-job fallback was needed.
+    expect(counts.project).toBe(0);
+  }, 180_000);
+
+  it("contains a giant single span: repeated reads refuse without killing the worker", async () => {
+    // A 3 MiB single-table block is one span over the 2 MiB single-span guard.
+    // Without the guard each attempt heap-dies in the worker, three deaths open
+    // the breaker for 30 s, and the small read below fails.
+    const table = `<div data-type="document"><table>${"<tr><td>xxxxxxxxxxxxxxxxxxxx</td></tr>".repeat(
+      3_000_000 / "<tr><td>xxxxxxxxxxxxxxxxxxxx</td></tr>".length,
+    )}</table></div>`;
+    expect(Buffer.byteLength(table, "utf8")).toBeGreaterThan(2_097_152);
+    const audits: unknown[] = [];
+    const host = built.createProjectionWorkerHost({
+      keyBytes: KEY,
+      resourceLimits: { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 32, stackSizeMb: 8 },
+      jobTimeoutMs: 8_000,
+      audit: (event) => audits.push(event),
+    });
+    hosts.push(host);
+    const binding = { noteId: "giant", revision: REVISION };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await expect(
+        host.projectChunked(
+          { envelope: { type: "tiptap", data: table }, binding },
+          { spanTokens: 128 },
+        ),
+      ).rejects.toThrow(/projection worker unavailable/);
+    }
+    // The worker never died, so the breaker is closed and a small read works.
+    const small = await host.projectChunked(
+      { envelope: { type: "tiptap", data: "<p>still here</p>" }, binding },
+      { spanTokens: 128 },
+    );
+    expect(small.ok).toBe(true);
+    expect(audits).toEqual([]);
+  }, 120_000);
+
+  describe("container-span containment", () => {
+    const containerOf = (kind: string, target: number): string => {
+      const inner = "<p>x</p>".repeat(Math.floor((target - 50) / "<p>x</p>".length));
+      if (kind === "blockquote")
+        return `<div data-type="document"><blockquote>${inner}</blockquote></div>`;
+      if (kind === "callout")
+        return `<div data-type="document"><div data-type="callout" data-variant="info">${inner}</div></div>`;
+      if (kind === "div") return `<div data-type="document"><div>${inner}</div></div>`;
+      const row = "<tr><td>x</td></tr>";
+      return `<div data-type="document"><table>${row.repeat(
+        Math.floor(target / row.length),
+      )}</table></div>`;
+    };
+    const readThrough = (host: ReturnType<typeof built.createProjectionWorkerHost>, data: string) =>
+      host.projectChunked(
+        {
+          envelope: { type: "tiptap", data },
+          binding: { noteId: "contained", revision: REVISION },
+        },
+        { spanTokens: 128 },
+      );
+    const containerHost = (jobTimeoutMs = 8_000) => {
+      const host = built.createProjectionWorkerHost({
+        keyBytes: KEY,
+        resourceLimits: {
+          maxOldGenerationSizeMb: 256,
+          maxYoungGenerationSizeMb: 32,
+          stackSizeMb: 8,
+        },
+        jobTimeoutMs,
+      });
+      hosts.push(host);
+      return host;
+    };
+
+    for (const [kind, dying, deaths] of [
+      // No byte guard for these two any more: the first read runs exactly as
+      // base would (it dies), then the fingerprint refuses the repeats.
+      ["blockquote", 1_048_576, 1],
+      ["callout", 1_048_576, 1],
+      // These keep their deterministic heap guards: no death at all.
+      ["div", 3_145_728, 0],
+      ["table", 4_194_304, 0],
+    ] as const) {
+      it(`${kind}: repeated giant reads cost at most ${deaths} death and leave the breaker closed`, async () => {
+        const audits: unknown[] = [];
+        const host = built.createProjectionWorkerHost({
+          keyBytes: KEY,
+          resourceLimits: {
+            maxOldGenerationSizeMb: 256,
+            maxYoungGenerationSizeMb: 32,
+            stackSizeMb: 8,
+          },
+          jobTimeoutMs: 8_000,
+          audit: (event) => audits.push(event),
+        });
+        hosts.push(host);
+        const giant = containerOf(kind, dying);
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          await expect(readThrough(host, giant)).rejects.toThrow(/projection worker unavailable/);
+        }
+        const small = await readThrough(host, "<p>small</p>");
+        expect(small.ok).toBe(true);
+        expect(audits).toHaveLength(deaths);
+      }, 180_000);
+    }
+
+    it("completes a base-readable blockquote span", async () => {
+      // A 60 s job budget, so host load cannot turn a completing span into a
+      // timeout: this pins that nothing refuses the bytes any more.
+      const host = containerHost(60_000);
+      const blockquote = await readThrough(host, containerOf("blockquote", 393_216));
+      expect(blockquote.ok).toBe(true);
+    }, 180_000);
+
+    it("completes a base-readable callout span", async () => {
+      const host = containerHost(60_000);
+      const callout = await readThrough(host, containerOf("callout", 393_216));
+      expect(callout.ok).toBe(true);
+    }, 180_000);
+
+    it("completes a base-readable plain-div span", async () => {
+      const host = containerHost();
+      const div = await readThrough(host, containerOf("div", 1_048_576));
+      expect(div.ok).toBe(true);
+    }, 120_000);
+
+    it("completes a base-readable table span", async () => {
+      const host = containerHost();
+      const table = await readThrough(host, containerOf("table", 1_048_576));
+      expect(table.ok).toBe(true);
+    }, 120_000);
+  });
+
+  it("answers oversize without projecting for the same ~4 MiB note read without accept", async () => {
+    const counts = { project: 0, chunked: 0 };
+    const { runtime } = await fixture({
+      snapshot: async (id: string) => ({ metadata: metadata(id), content: BIG4_ENVELOPE }),
+      projectionWorker: realWorkerPort(counts),
+    });
+    const response = await handleRpcRequest(
+      { id: "direct-4", method: "notes.get", params: { id: "big4" } },
+      runtime,
+      createReadWriteNoDeleteServicePolicy(),
+    );
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("oversize");
+    expect(response.result.markdown).toBeUndefined();
+    expect(counts.project).toBe(0);
+    expect(counts.chunked).toBe(0);
+  });
+
+  it("keeps the unavailable answer when the snapshot refuses a row over the P gate", async () => {
+    let snapshotCalls = 0;
+    const { socketPath } = await fixture({
+      snapshot: async (id: string) => {
+        snapshotCalls += 1;
+        return { metadata: metadata(id), contentRefusal: "read_failed" as const };
+      },
+      projectionWorker: realWorkerPort({ project: 0, chunked: 0 }),
+    });
+    const client = new NookdSocketClient({ socketPath });
+    const result = await client.getNote("over4");
+    expect(result.ok).toBe(true);
+    if (!result.ok || result.envelope.result.kind !== "note") throw new Error("expected a note");
+    expect(result.envelope.result.contentStatus).toBe("unavailable");
+    expect(result.envelope.result.contentReason).toBe("read_failed");
+    expect(snapshotCalls).toBe(1);
+  });
 });
 
 describe("negotiated timeout derivation", () => {

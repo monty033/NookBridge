@@ -494,7 +494,7 @@ describe("native span scan", () => {
     // The decoder refuses more severely on the list block's serialized
     // size (over the block cap at the 1 MiB first-step constants), which
     // the scan never builds.
-    const longList = `<ul>${"<li>x</li>".repeat(100_000)}</ul>`;
+    const longList = `<ul>${"<li>x</li>".repeat(360_000)}</ul>`;
     const rows: readonly (readonly [string, string])[] = [
       [`<p>a</p>${longList}\r\n`, "crlf_line_ending"],
       [`<p data-x="1" foo="1">a</p>${longList}`, "attr_unrecognised"],

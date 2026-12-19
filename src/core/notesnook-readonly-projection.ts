@@ -78,8 +78,8 @@
  * no `__context__`, no upstream message bytes are forwarded.
  */
 
-import { Buffer } from "node:buffer";
-import { STORED_CONTENT_READ_BYTES } from "./size-limits.js";
+import { STAGING_READ_ROW_BYTES } from "./size-limits.js";
+import { syncRowBytes } from "./sync-row-bytes.js";
 
 import {
   createReadOnlyRevisionToken,
@@ -263,7 +263,13 @@ export function flattenLiveDatabaseToReadOnly(
     "Notesnook read-only projection: notes.note is unavailable",
   );
   const contentFindByNoteIdFn = readOptionalContentFindByNoteId(source);
-  const pureContentGetFn = readOptionalPureContentGet(source);
+  // Pure by-id content read (`content.collection.get`), used instead of
+  // `findByNoteId` whenever the note names its content row. `findByNoteId`
+  // runs core's `preProcess`, which on an id-less row rewrites the HTML and
+  // persists it (issue #366) on this thread; `collection.get` is a plain
+  // select and never rewrites. The metadata-only read never comes here at all
+  // (the handler answers it before any snapshot). See readContentRecord below.
+  const contentByIdFn = readOptionalContentById(source);
   const relationsFromFn = readOptionalRelationsFrom(source);
   const relationsToFn = readOptionalRelationsTo(source);
   /**
@@ -338,17 +344,110 @@ export function flattenLiveDatabaseToReadOnly(
   };
 
   /**
-   * The content half of the lock rule.  The pure by-id read is preferred
-   * because it cannot rewrite the row; the legacy note-id lookup stays the
-   * fallback for a source without `content.collection.get`, or a note that
-   * names no content id.
+   * The content row id a note record names, or undefined when it names none
+   * (or names something that is not a usable id).  A hostile getter is a
+   * categorical error, never a silent "no content".
    */
-  const readContentLockState = async (id: string, note: unknown): Promise<LockedStateRead> => {
-    if (pureContentGetFn !== undefined) {
-      const contentId = readNoteContentId(note);
-      if (contentId !== undefined) return readLockedStateDetailed(pureContentGetFn, contentId);
+  const noteContentId = (note: unknown): string | undefined => {
+    if (note === undefined || note === null || typeof note !== "object") return undefined;
+    try {
+      const contentId = (note as Record<string, unknown>).contentId;
+      return typeof contentId === "string" && contentId.length > 0 ? contentId : undefined;
+    } catch {
+      throw projectionError("Notesnook read-only projection: note contentId getter threw");
     }
-    return readLockedStateDetailed(contentFindByNoteIdFn, id);
+  };
+
+  /**
+   * Read one note's content record.  `content.findByNoteId` runs
+   * `preProcess`, which on an id-less row inserts block ids and persists the
+   * enlarged row on this thread (issue #366) before any size gate sees it.
+   * When the note record names its content row (`contentId`), the pure by-id
+   * `content.collection.get` is used instead: a plain select with no rewrite.
+   * When it names none, the by-note lookup is restored exactly as main had it
+   * (see below).  The raw database is never returned: callers get the content
+   * record or undefined, exactly as before.
+   */
+  const readContentRecord = async (id: string, note: unknown): Promise<unknown> => {
+    const contentId = noteContentId(note);
+    if (contentByIdFn !== undefined && contentId !== undefined) {
+      const row = await callThrough(
+        contentByIdFn,
+        [contentId],
+        "Notesnook read-only projection: content.collection.get rejected",
+      );
+      // Legacy `tiny` rows are converted to tiptap by core's `preProcess`; the
+      // bridge does not reimplement that conversion, so they keep the by-note
+      // path (the app migrated this format long ago, and reimplementing the
+      // conversion would be exactly the simulation drift the block-id strategy
+      // rejects). Every tiptap/html row takes the raw path.
+      if (
+        row !== null &&
+        typeof row === "object" &&
+        (row as { type?: unknown }).type === "tiny" &&
+        contentFindByNoteIdFn !== undefined
+      ) {
+        // Core's tiny -> tiptap conversion runs inside findByNoteId and
+        // persists its result.  A tiny row already over the read threshold
+        // can only be refused downstream, so measure its raw P first and
+        // return it unconverted: no conversion and no persist.
+        let rawBytes: number;
+        try {
+          rawBytes = syncRowBytes(row as Record<string, unknown>);
+        } catch {
+          throw projectionError("unsupported_content");
+        }
+        if (rawBytes > STAGING_READ_ROW_BYTES) return row;
+        return callThrough(
+          contentFindByNoteIdFn,
+          [id],
+          "Notesnook read-only projection: content.findByNoteId rejected",
+        );
+      }
+      return row;
+    }
+    // No content id (or no by-id reader): main's by-note lookup, unchanged.
+    // A record that names no content row has no by-id address, so this is the
+    // only way to see a row that is nevertheless stored for its noteId, and a
+    // lock answer may never fail open by skipping it.
+    //
+    // Residual, documented: this class still pays core's preProcess rewrite
+    // for id-less rows over 1 MiB.  It has not been observed in real core
+    // databases (core mints contentId for every content-bearing note), and
+    // lock correctness takes precedence over the rewrite-avoidance residual
+    // for it.  A pure by-noteId SELECT would need new raw SQL plumbing, which
+    // this step deliberately does not add.
+    if (contentFindByNoteIdFn === undefined) return undefined;
+    return callThrough(
+      contentFindByNoteIdFn,
+      [id],
+      "Notesnook read-only projection: content.findByNoteId rejected",
+    );
+  };
+
+  /**
+   * The lock probe over {@link readContentRecord}.  With neither reader
+   * available the record is unprobed, not absent: a missing probe must never
+   * read as "no content".
+   */
+  const readLockedState = async (id: string, note: unknown): Promise<LockedStateRead> => {
+    const contentId = noteContentId(note);
+    if (contentByIdFn !== undefined && contentId !== undefined) {
+      // The by-id reader is keyed by CONTENT id; the note id passed to the
+      // probe would miss the row and read as "absent".
+      return readLockedStateDetailed(
+        () => contentByIdFn(contentId),
+        id,
+        "Notesnook read-only projection: content.collection.get rejected",
+      );
+    }
+    // No content id (or no by-id reader): main's by-note lookup.  For a note
+    // whose contentId is NULL but whose row exists (and may be locked) this is
+    // the only address, and answering "unlocked" without it would fail open.
+    if (contentFindByNoteIdFn !== undefined) {
+      return readLockedStateDetailed(contentFindByNoteIdFn, id);
+    }
+    return { record: "unprobed" };
   };
 
   /**
@@ -366,7 +465,7 @@ export function flattenLiveDatabaseToReadOnly(
     // reading `contentId` off it would silently look like "no content".  That
     // is "cannot decide", the same verdict `readNoteBodyPresence` gives.
     if (note === undefined || note === null || typeof note !== "object") return "undecidable";
-    const read = await readContentLockState(id, note);
+    const read = await readLockedState(id, note);
     // Core marks `Note.locked` deprecated and never stores it (there is no such
     // column), so a marker can only come from a fake or an old record shape.
     // It may only make the answer stricter, never looser: `true` beats even a
@@ -989,13 +1088,15 @@ export function flattenLiveDatabaseToReadOnly(
       if (typeof id !== "string" || id.length === 0) {
         throw projectionError("Notesnook read-only projection: note id must be a non-empty string");
       }
-      const read = await readLockedStateDetailed(contentFindByNoteIdFn, id);
-      if (read.record !== "absent") return "content";
+      // The note record is read first: it names the content row, so the
+      // content probe below can use the pure by-id reader.
       const note = await callThrough(
         noteFn,
         [id],
         "Notesnook read-only projection: notes.note rejected",
       );
+      const read = await readLockedState(id, note);
+      if (read.record !== "absent") return "content";
       if (note === undefined || note === null || typeof note !== "object") return "content";
       // A `locked` marker can only make the answer stricter, never looser.
       if (readOptionalNoteLockedMarker(note) === true) return "content";
@@ -1022,34 +1123,42 @@ export function flattenLiveDatabaseToReadOnly(
       if (lockState === "undecidable") throw projectionError("lock_state_unavailable");
       // Unreachable once the gate above refuses an unprobed lock; kept because
       // the content lookup is optional and the narrowing has to hold here.
-      if (contentFindByNoteIdFn === undefined) return unavailableContentDiagnostic();
-      const content = await callThrough(
-        contentFindByNoteIdFn,
-        [id],
-        "Notesnook read-only projection: content.findByNoteId rejected",
-      );
+      if (contentFindByNoteIdFn === undefined && contentByIdFn === undefined)
+        return unavailableContentDiagnostic();
+      const content = await readContentRecord(id, note);
       return classifyContentDiagnostic(content);
     },
 
     readOperatorNoteContent: async (id: string) => {
       if (typeof id !== "string" || id.length === 0)
         throw projectionError("Notesnook read-only projection: note id must be a non-empty string");
-      if (contentFindByNoteIdFn === undefined) throw projectionError("unsupported_content");
-      const value = await callThrough(
-        contentFindByNoteIdFn,
+      if (contentFindByNoteIdFn === undefined && contentByIdFn === undefined)
+        throw projectionError("unsupported_content");
+      // The note record names the content row, so reading it first keeps the
+      // content read on the pure by-id path (no `preProcess` rewrite).
+      const note = await callThrough(
+        noteFn,
         [id],
-        "Notesnook read-only projection: content.findByNoteId rejected",
+        "Notesnook read-only projection: notes.note rejected",
       );
+      const value = await readContentRecord(id, note);
       if (value === undefined || value === null || typeof value !== "object")
         throw projectionError("unsupported_content");
       const record = value as Record<string, unknown>;
       if (record.locked === true || isCipherRecord(record)) throw projectionError("vault_locked");
       if ((record.type !== "html" && record.type !== "tiptap") || typeof record.data !== "string")
         throw projectionError("unsupported_content");
-      if (
-        record.data.length === 0 ||
-        Buffer.byteLength(record.data, "utf8") > STORED_CONTENT_READ_BYTES
-      )
+      // The gate is on P, the exact serialized row the sync server would
+      // judge, not on `data` bytes: an escape-dense row can sit under 4 MiB of
+      // data and still serialize past the read threshold, and it is refused
+      // here rather than decoded and refused downstream.
+      let rowBytes: number;
+      try {
+        rowBytes = syncRowBytes(record);
+      } catch {
+        throw projectionError("unsupported_content");
+      }
+      if (record.data.length === 0 || rowBytes > STAGING_READ_ROW_BYTES)
         throw projectionError("unsupported_content");
       return Object.freeze({ type: record.type, data: record.data });
     },
@@ -1865,51 +1974,35 @@ function readOptionalContentFindByNoteId(
 }
 
 /**
- * Read `content.collection.get` as a detached, pure by-id reader.
- * `content.get` and `content.findByNoteId` are deliberately NOT read, because
- * they run core's `preProcess` and persist the rewritten row.  Absent when the
- * source is not shaped that way; the caller then falls back to the lookup it
- * already had.
+ * `content.collection.get` as a pure by-id reader.  The collection's `get`
+ * is a plain select; `content.get` and `content.findByNoteId` are deliberately
+ * NOT read here, because they run `preProcess` and persist the rewritten row
+ * (issue #366).  Optional: a source without it keeps the old by-note lookup.
  */
-function readOptionalPureContentGet(
+function readOptionalContentById(
   source: NotesnookReadOnlyProjectionSource,
-): ((contentId: string) => Promise<unknown>) | undefined {
+): ((...args: unknown[]) => unknown) | undefined {
   let content: unknown;
   try {
     content = (source as unknown as Record<string, unknown>).content;
   } catch {
-    return undefined;
+    throw projectionError("Notesnook read-only projection: content slot getter threw");
   }
-  if (content === undefined || content === null || typeof content !== "object") return undefined;
+  if (content === undefined || content === null) return undefined;
+  if (typeof content !== "object") {
+    throw projectionError("Notesnook read-only projection: content slot is not an object");
+  }
   let collection: unknown;
   try {
     collection = (content as Record<string, unknown>).collection;
   } catch {
-    return undefined;
+    throw projectionError("Notesnook read-only projection: content collection getter threw");
   }
-  if (collection === undefined || collection === null || typeof collection !== "object") {
-    return undefined;
+  if (collection === undefined || collection === null) return undefined;
+  if (typeof collection !== "object") {
+    throw projectionError("Notesnook read-only projection: content collection is not an object");
   }
-  let get: unknown;
-  try {
-    get = (collection as Record<string, unknown>).get;
-  } catch {
-    return undefined;
-  }
-  if (typeof get !== "function") return undefined;
-  return async (contentId: string): Promise<unknown> =>
-    Reflect.apply(get as (...args: unknown[]) => unknown, collection, [contentId]);
-}
-
-/** The note's content row id, or `undefined` when it names none. */
-function readNoteContentId(note: unknown): string | undefined {
-  if (note === null || typeof note !== "object") return undefined;
-  try {
-    const contentId = (note as Record<string, unknown>).contentId;
-    return typeof contentId === "string" && contentId.length > 0 ? contentId : undefined;
-  } catch {
-    throw projectionError("Notesnook read-only projection: note contentId getter threw");
-  }
+  return readOptionalManagerMethod(collection as Record<string, unknown>, "get");
 }
 
 function unavailableContentDiagnostic(): NotesnookReadOnlyContentDiagnostic {
@@ -1970,6 +2063,7 @@ type LockedStateRead =
 async function readLockedStateDetailed(
   findByNoteId: ((id: string) => unknown) | undefined,
   id: string,
+  failureMessage = "Notesnook read-only projection: content.findByNoteId rejected",
 ): Promise<LockedStateRead> {
   if (findByNoteId === undefined) return { record: "unprobed" };
   let content: unknown;
@@ -1980,7 +2074,7 @@ async function readLockedStateDetailed(
     // returns the metadata marker.  That refusal is still useful metadata:
     // preserve the closed lock state without exposing the upstream error.
     if (isVaultLockedRefusal(error)) return { record: "present", locked: true };
-    throw projectionError("Notesnook read-only projection: content.findByNoteId rejected");
+    throw projectionError(failureMessage);
   }
   if (content === undefined || content === null) return { record: "absent" };
   if (typeof content !== "object") {

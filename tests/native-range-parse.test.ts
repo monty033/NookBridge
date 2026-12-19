@@ -17,6 +17,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  MAX_NATIVE_PARSE_TOKENS,
   NoteDocumentNativeError,
   decodeNoteDocumentNative,
   nativeFailureClass,
@@ -292,38 +293,46 @@ describe("native range parse", () => {
   });
 
   it("refuses the token past the cap, even when it crosses a span boundary", () => {
-    // Exactly 2,000,000 tokens is parsed; the cap is not off by one. The
-    // decoder's separate bounds are a different limit (this body is over
-    // the decode JSON bound), so what is pinned here is that the token
-    // counter itself does not refuse at the cap.
-    const exact = "<br>".repeat(2_000_000);
-    const scan = scanOf(exact, Number.POSITIVE_INFINITY);
+    // A modest body pins the counter's ordinary behaviour. The exact-cap body
+    // is not decoded whole here: at the 4 MiB second-step cap it is 32 MB of
+    // `<br>` and a whole decode of it is minutes of validator work.
+    const modest = "<br>".repeat(100_000);
+    const scan = scanOf(modest, Number.POSITIVE_INFINITY);
     expect(scan.spans).toHaveLength(1);
-    expect(scan.spans[0]!.tokens).toBe(2_000_000);
-    expect(parseNativeRanges(exact, scan, { from: 0, to: 1 }).count).toBe(2_000_000);
-    expect(reasonOf(() => decodeNoteDocumentNative(envelope(exact), BINDING))).not.toBe(
+    expect(scan.spans[0]!.tokens).toBe(100_000);
+    expect(parseNativeRanges(modest, scan, { from: 0, to: 1 }).count).toBe(100_000);
+    expect(reasonOf(() => decodeNoteDocumentNative(envelope(modest), BINDING))).toBeUndefined();
+
+    // The scan itself is not off by one: the body at the cap scans, one more
+    // token refuses. One span budget for both keeps 2M span jobs out of it;
+    // the counter is independent of the span split.
+    const atCap = "<br>".repeat(MAX_NATIVE_PARSE_TOKENS);
+    const capScan = scanOf(atCap, Number.POSITIVE_INFINITY);
+    expect(capScan.spans).toHaveLength(1);
+    expect(capScan.spans[0]!.tokens).toBe(MAX_NATIVE_PARSE_TOKENS);
+    expect(reasonOf(() => scanNativeSpans(`${atCap}<br>`, Number.POSITIVE_INFINITY))).toBe(
       "document_too_complex",
     );
-    // One token more, and the scan refuses at that token, so a range parse is
-    // never handed a body the scan refused.
-    expect(reasonOf(() => scanNativeSpans(`${exact}<br>`, 4))).toBe("document_too_complex");
-    // The crossing case is therefore a hand-built scan result: the scan would
-    // have refused the body before finishing, so no real result can hold a span
-    // whose count is near the cap. What it pins is that the range parse seeds
-    // its counter from the scan instead of starting at zero, so the cap holds
-    // across a boundary exactly as it does inside one parse.
+
+    // The crossing case is a hand-built scan result: the scan would have
+    // refused a body carrying more than the cap, so no real result can hold
+    // spans whose counts sum past it. What it pins is that the range parse
+    // seeds its counter from the scan instead of starting at zero, so the cap
+    // holds across a boundary exactly as it does inside one parse.
     const crossing: NativeSpanScanResult = {
       container: undefined,
       spans: [
-        { start: 0, end: 8, tokens: 3, count: 1_999_996 },
-        { start: 8, end: 15, tokens: 2, count: 1_999_999 },
+        { start: 0, end: 8, tokens: 3, count: MAX_NATIVE_PARSE_TOKENS - 4 },
+        { start: 8, end: 15, tokens: 2, count: MAX_NATIVE_PARSE_TOKENS - 1 },
       ],
       deferred: undefined,
     };
     const html = "<p>a</p><p></p>";
-    // The span before the boundary finishes at 1,999,999.
-    expect(parseNativeRanges(html, crossing, { from: 0, to: 1 }).count).toBe(1_999_999);
-    // The two-token span takes the count to 2,000,000 and then 2,000,001.
+    // The span before the boundary finishes four short of the cap.
+    expect(parseNativeRanges(html, crossing, { from: 0, to: 1 }).count).toBe(
+      MAX_NATIVE_PARSE_TOKENS - 1,
+    );
+    // The two-token span takes the count to the cap and then one past it.
     expect(reasonOf(() => parseNativeRanges(html, crossing, { from: 1, to: 2 }))).toBe(
       "document_too_complex",
     );
@@ -379,7 +388,7 @@ describe("native range parse", () => {
     // The decoder refuses more severely on the list block's serialized
     // size (over the block cap at the 1 MiB first-step constants), which
     // the scan never builds.
-    const longList = `<ul>${"<li>x</li>".repeat(100_000)}</ul>`;
+    const longList = `<ul>${"<li>x</li>".repeat(360_000)}</ul>`;
     const rows: readonly (readonly [string, string])[] = [
       [`<p>a</p>${longList}\r\n`, "crlf_line_ending"],
       [`<p data-x="1" foo="1">a</p>${longList}`, "attr_unrecognised"],

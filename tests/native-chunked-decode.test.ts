@@ -526,14 +526,15 @@ describe("per-block mintText retry", () => {
 
   it("drops text only from a container that trips its bound, at every budget", () => {
     // Review round 1 proved the retry reachable at the raised caps with a
-    // tuned fixture: a callout holding a 77,500-item list (serialized form
-    // just at its block cap once its three preserved headings carry text,
-    // ~787–795 KB stored). The first fold trips the callout's own bound,
+    // tuned fixture, rescaled for the 8 MiB block cap of the 4 MiB second
+    // step: a callout holding a 310,500-item list (serialized form just at
+    // its block cap once its three preserved headings carry text, ~3.1 MB
+    // stored). The first fold trips the callout's own bound,
     // the per-block retry re-folds it alone with text dropped, and every
     // budget agrees with the whole decode — tokens unshifted, echo exact.
     const listCallout =
       `<div data-type="callout" data-variant="info">` +
-      `<ul>${"<li>x</li>".repeat(77_500)}</ul>${tallPreserved().repeat(3)}</div>`;
+      `<ul>${"<li>x</li>".repeat(310_500)}</ul>${tallPreserved().repeat(3)}</div>`;
     const source = `<p>before</p>${tallPreserved()}<p>between</p>${listCallout}<p>after</p>${tallPreserved()}`;
     const env = envelope(source);
     const reference = whole(env);
@@ -564,7 +565,7 @@ describe("per-block mintText retry", () => {
     );
     // No echo/edit assertions here: serializing this document back runs the
     // emitter's snapshot walk, whose value-count cap (100,000) this
-    // 77,500-item list exceeds on a bound unrelated to the retry. Print
+    // 310,500-item list exceeds on a bound unrelated to the retry. Print
     // and token parity across budgets is the property under test.
     for (const spanTokens of [128, Number.POSITIVE_INFINITY]) {
       const label = `@${spanTokens}`;

@@ -947,7 +947,10 @@ describe("production precondition — native contexts come from findByNoteId sna
     const adapter = readSource("src/core/notesnook-write-adapter.ts");
     const updateStart = adapter.indexOf("async updateNote");
     expect(updateStart).toBeGreaterThan(-1);
-    const readAt = adapter.indexOf("this.#database.contentFindByNoteId(plan.id)", updateStart);
+    const readAt = adapter.indexOf(
+      "const stored = await this.#readStoredContentForWrite(observed);",
+      updateStart,
+    );
     const decodeAt = adapter.indexOf("const trusted = decodeNoteDocumentNative(", updateStart);
     expect(readAt).toBeGreaterThan(-1);
     expect(decodeAt).toBeGreaterThan(readAt);

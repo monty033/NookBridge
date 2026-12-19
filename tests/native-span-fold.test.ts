@@ -382,7 +382,7 @@ describe("span-by-span decode", () => {
     // block cap only with its minted text included.
     const listCallout =
       `<div data-type="callout" data-variant="info">` +
-      `<ul>${"<li>x</li>".repeat(77_500)}</ul>${tallPreserved().repeat(3)}</div>`;
+      `<ul>${"<li>x</li>".repeat(310_500)}</ul>${tallPreserved().repeat(3)}</div>`;
     const source = `<p>before</p>${tallPreserved()}<p>between</p>${listCallout}<p>after</p>${tallPreserved()}`;
     const env = envelope(source);
     const reference = whole(env).document;

@@ -18,6 +18,7 @@ import {
   DEFAULT_NOTE_CACHE_LIMITS,
   type NoteCacheInsert,
 } from "../src/mcp/note-cache.js";
+import { RESPONSE_BODY_BYTES } from "../src/core/size-limits.js";
 import { cutPages, extractOutline, sha256Hex } from "../src/mcp/paging.js";
 
 const ROOT = join(import.meta.dirname, "..");
@@ -138,7 +139,7 @@ describe("NoteContentCache", () => {
       maxEntries: 8,
       idleTtlMs: 600_000,
       absoluteTtlMs: 3_600_000,
-      maxEntryBytes: 2_097_152,
+      maxEntryBytes: RESPONSE_BODY_BYTES,
     });
   });
 });
