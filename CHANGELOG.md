@@ -7,6 +7,21 @@ release entries describe the supported boundary at the time of the release.
 
 ### Added
 
+- Paged MCP reads (step S1m). `notesnook_get_note` keeps its historical
+  whole-note answer for Markdown at or below 65,536 bytes. Above that it returns
+  an outline (first 256 headings, with the total and a truncation flag) plus one
+  page of at most 32,768 bytes: pass `page` for a global page, `section` for an
+  outline entry's first page, and return `integrityToken` to prove which
+  revision you are reading. Pages are cut at Markdown block boundaries, never
+  inside a fence that fits, and concatenate back to the exact note. The proxy
+  caches projected notes in memory only (64 MiB / 8 entries, 10-minute idle and
+  60-minute absolute lifetimes) and re-checks the note's metadata before every
+  cached page, so a lock, a policy denial or a deletion stops the very next
+  page call instead of serving stale plaintext. A note that needs the
+  negotiated large read answers `status: "preparing"` with a handle: call again
+  with that handle until it is ready; do not treat preparing as a result. The
+  proxy's stdio read buffer is now the registry's 32 MiB bound instead of the
+  SDK's 10 MiB default.
 - The batch-jam guard (step S1j): bridge writes are now admitted on the
   serialized row size (P) as well as the data size, and the pending-sync
   queue carries each row's P so a write that would leave too many large

@@ -332,8 +332,16 @@ export class NookdSocketClient {
     return this.#request("notes.list_notebooks", {});
   }
 
-  async getNote(params: string | RpcNotesGetParams): Promise<NookdSocketResult> {
-    return this.#request("notes.get", typeof params === "string" ? { id: params } : params);
+  async getNote(
+    params: string | RpcNotesGetParams,
+    options: { readonly negotiate?: boolean } = {},
+  ): Promise<NookdSocketResult> {
+    return this.#request(
+      "notes.get",
+      typeof params === "string" ? { id: params } : params,
+      undefined,
+      options.negotiate !== false,
+    );
   }
 
   async createNote(params: RpcNotesCreateParams): Promise<NookdSocketResult> {
@@ -377,11 +385,12 @@ export class NookdSocketClient {
     method: SocketMethod,
     params: SocketParams,
     suppliedId?: string,
+    negotiate = true,
   ): Promise<NookdSocketResult> {
     // The one deadline for this call: the probes and every exchange run under it.
     const deadline = new RequestDeadline(this.#ioTimeoutMs);
     try {
-      const result = await this.#dispatch(method, params, deadline, suppliedId);
+      const result = await this.#dispatch(method, params, deadline, suppliedId, negotiate);
       if (!result.ok && result.code === "service_unavailable") this.#protocol = undefined;
       return result;
     } finally {
@@ -394,12 +403,15 @@ export class NookdSocketClient {
     params: SocketParams,
     deadline: RequestDeadline,
     suppliedId?: string,
+    negotiate = true,
   ): Promise<NookdSocketResult> {
     const id = suppliedId ?? generateRequestId();
     const plan = planRequest(id, method, params);
     if (plan.kind === "refused") return { ok: false, code: plan.code };
     if (plan.kind === "frame") {
-      if (plan.acceptFrame === undefined) return this.#exchange(id, method, plan.frame, deadline);
+      if (plan.acceptFrame === undefined || !negotiate) {
+        return this.#exchange(id, method, plan.frame, deadline);
+      }
       return this.#readNote(id, method, plan.frame, plan.acceptFrame, deadline);
     }
     let protocol: NookdProtocolVersion | undefined;

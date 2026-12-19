@@ -52,6 +52,28 @@
         "type": "string",
         "minLength": 1,
         "maxLength": 256
+      },
+      "page": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Global page index for a note above the paging threshold."
+      },
+      "section": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Outline entry index; returns the first page of that section."
+      },
+      "integrityToken": {
+        "type": "string",
+        "minLength": 32,
+        "maxLength": 32,
+        "description": "Token from an earlier paged answer; a mismatch answers status 'stale'."
+      },
+      "handle": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 64,
+        "description": "Opaque handle from a 'preparing' answer; poll with it until ready."
       }
     },
     "required": [],

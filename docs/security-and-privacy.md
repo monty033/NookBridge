@@ -14,7 +14,14 @@ and talks to Notesnook through the pinned upstream client core.
 `nook-mcp` and the MCP client are less trusted. They may connect only to the
 permission-controlled Unix socket and must not read the daemon's state,
 credentials, service configuration, or process material. The normal deployment
-does not expose a TCP or HTTP listener.
+does not expose a TCP or HTTP listener. The proxy retains note content it has
+already been given only in a bounded, memory-only cache: 64 MiB of Markdown
+across 8 notes, with a 10-minute idle and a 60-minute absolute lifetime, never
+written to disk or logs, and revalidated against the daemon before any cached
+page is served. That discipline is the compensating control for keeping
+plaintext in the less-trusted process beyond one tool call; the OS may still
+swap or dump the process, so "never disk" is an application property, not an OS
+guarantee.
 
 ## Operator rules
 
@@ -42,7 +49,7 @@ self-hosted deployments: access is managed via Notesnook's own per-note Vault
 lock and the deployment's permission settings, not by withholding content
 from every caller.
 
-The content bound is the response budget (`maxResponseBytes`, 65,536 bytes) less a fixed 1,024-byte envelope allowance, the echoed request id, and the note's charged metadata (id, title, revision and notebook id), measured as exact JSON-encoded UTF-8 size; text dense in control characters costs up to six bytes per character. That is the bound for a read that does not offer to accept a response body; a protocol-2 body read is bounded as described below.
+The content bound is the response budget (`maxResponseBytes`, 65,536 bytes) less a fixed 1,024-byte envelope allowance, the echoed request id, and the note's charged metadata (id, title, revision and notebook id), measured as exact JSON-encoded UTF-8 size; text dense in control characters costs up to six bytes per character. That is the bound for a read that does not offer to accept a response body; a protocol-2 body read is bounded as described below. The MCP proxy's paging cache is part of this bound's statement: it holds at most 64 MiB of Markdown across 8 notes in process memory, charges the outline and page indexes inside the same budget, and keeps each note only for a 10-minute idle or 60-minute absolute lifetime.
 
 The intended content limit is Notesnook's, not this project's: NookBridge must
 not withhold note content that Notesnook itself accepts. That limit is not in

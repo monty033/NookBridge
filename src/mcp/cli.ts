@@ -5,6 +5,11 @@
  * The proxy is deliberately explicit: a socket path must be supplied with
  * `--socket`; there is no implicit default and no Notesnook credential path.
  * MCP protocol bytes use stdout. Fixed diagnostics use stderr only.
+ *
+ * Deployment invariant: one proxy process serves one model session. The paged
+ * read cache, integrity tokens and preparing handles are keyed by daemon note
+ * id with no per-caller keying, so sharing one process across sessions would
+ * cross them. Launch one stdio proxy per session.
  */
 
 import { pathToFileURL } from "node:url";
@@ -16,7 +21,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 
 import { buildNookMcpServer } from "./nook-mcp-server.js";
 import { NookdSocketClient } from "./socket-client.js";
-import { MCP_MESSAGE_BYTES } from "../core/size-limits.js";
+import {
+  MCP_MESSAGE_BYTES,
+  MCP_SOCKET_IO_TIMEOUT_MS,
+  MCP_STDIO_MAX_BUFFER_BYTES,
+} from "../core/size-limits.js";
 
 // Re-exported for callers that reach the MCP surface through the CLI module; the
 // value itself is defined once, in `nook-mcp-server.ts`, from the registry.
@@ -123,9 +132,16 @@ export async function runNookMcpCli(
   }
 
   try {
-    const client = new NookdSocketClient({ socketPath: parsed.socketPath });
+    const client = new NookdSocketClient({
+      socketPath: parsed.socketPath,
+      ioTimeoutMs: MCP_SOCKET_IO_TIMEOUT_MS,
+    });
     const handle = buildNookMcpServer({ client });
-    const transport = new StdioServerTransport();
+    // OD9: the SDK default is 10 MiB and an overflow closes the session; the
+    // proxy's bound is the registry's named 32 MiB.
+    const transport = new StdioServerTransport(process.stdin, process.stdout, {
+      maxBufferSize: MCP_STDIO_MAX_BUFFER_BYTES,
+    });
     await handle.server.connect(transport);
     return 0;
   } catch {
