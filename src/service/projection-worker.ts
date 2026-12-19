@@ -421,9 +421,6 @@ export function createProjectionWorkerHost(
   // Fingerprints of spans that killed the worker. Bounded, expiring, memory
   // only; see dead-span-store.ts for the design and the security note.
   const deadSpans = createDeadSpanStore();
-  // Identical span fingerprints currently in flight, and the jobs waiting on
-  // them: one worker decode, not one per concurrent duplicate.
-  const inFlightSpans = new Map<string, ParkedJob[]>();
 
   const emit = (reason: ProjectionWorkerExitReason): void => {
     try {
@@ -457,21 +454,6 @@ export function createProjectionWorkerHost(
     clearTimer();
     const release = releaseJobDone;
     releaseJobDone = undefined;
-    if (job !== undefined && job.kind === "span" && job.fingerprint !== undefined) {
-      const waiters = inFlightSpans.get(job.fingerprint);
-      inFlightSpans.delete(job.fingerprint);
-      for (const waiter of waiters ?? []) {
-        if (reply === undefined || waiter.read?.cancelled === true) {
-          // The shared span died (so the bytes are now dead and must not be
-          // posted again), or this waiter was abandoned while it waited.
-          waiter.settle(undefined);
-        } else {
-          // The shared span completed.  The waiter proceeds with its own job:
-          // its carried fold record may differ, so the reply is not shared.
-          queue.unshift(waiter);
-        }
-      }
-    }
     job?.settle(reply);
     release?.();
   };
@@ -575,19 +557,13 @@ export function createProjectionWorkerHost(
       }
       if (job.kind === "span" && job.fingerprint !== undefined) {
         // The one choke point before a span job is posted.  The same bytes may
-        // already be dead (a concurrent read recorded the death while this job
-        // waited) or still in flight; both are decided here, so a burst of
-        // identical reads costs one worker decode, not one per read.
+        // already be dead: a concurrent read recorded the death while this job
+        // waited, or an earlier read of the same note died.  Refuse here so a
+        // burst of identical reads costs one worker death, not one per read.
         if (deadSpans.has(job.fingerprint)) {
           job.settle(undefined);
           continue;
         }
-        const waiters = inFlightSpans.get(job.fingerprint);
-        if (waiters !== undefined) {
-          waiters.push(job);
-          continue;
-        }
-        inFlightSpans.set(job.fingerprint, []);
       }
       // The clock starts here. A job that waited behind another one did not spend
       // its budget waiting, and a queue must not turn into a death that punishes
@@ -666,23 +642,6 @@ export function createProjectionWorkerHost(
     if (kind === "span" && fingerprint !== undefined) {
       // Known dead: refuse without a job.
       if (deadSpans.has(fingerprint)) return Promise.resolve(undefined);
-      // Already being decoded: wait for that job instead of posting a second
-      // identical one.  A death refuses every waiter; a completion lets each
-      // post its own job (their carried fold records may differ).
-      const waiters = inFlightSpans.get(fingerprint);
-      if (waiters !== undefined) {
-        return new Promise((resolve) => {
-          waiters.push({
-            id: nextId++,
-            kind,
-            input,
-            read,
-            deadline: 0,
-            fingerprint,
-            settle: (reply) => resolve(reply as R | undefined),
-          });
-        });
-      }
     }
     return new Promise((resolve) => {
       queue.push({
