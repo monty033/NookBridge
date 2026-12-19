@@ -254,17 +254,18 @@ describe("the lock probe is keyed by CONTENT id", () => {
     expect(metadata).not.toHaveProperty("locked");
   });
 
-  it("never calls the by-note reader for a note that names no content row", async () => {
+  it("falls back to the by-note reader for a note that names no content row", async () => {
     const { source, read } = makeSource("<p>plain</p>");
-    // Hide the content id: the by-id reader exists, so the rewriting by-note
-    // lookup must not be used.
+    // Hide the content id: there is no by-id address, so main's by-note lookup
+    // is the only way to see a stored row (and its lock flag). A lock answer
+    // must never fail open by skipping it.
     (source as { notes: { note: unknown } }).notes.note = async (id: string) => ({
       id,
       title: "t",
     });
     const projection = flattenLiveDatabaseToReadOnly(source as never);
     await expect(projection.readNoteLockState!(NOTE_ID)).resolves.toBe("unlocked");
-    expect(read.byNoteIdCalls).toEqual([]);
+    expect(read.byNoteIdCalls).toEqual([NOTE_ID]);
   });
 });
 
@@ -998,6 +999,114 @@ describe("real core: the read chain classifies by content id", () => {
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(response.result.contentStatus).toBe("unavailable");
     expect(calls).toEqual({ chunked: 0, whole: 0 });
+  }, 120_000);
+});
+
+/**
+ * An id-less 4 MiB tiny-paragraph row: the shape whose first core read costs
+ * seconds (measured 2.4 s at 4 MiB) and rewrites the row to ~16.7 MB.
+ */
+/**
+ * The metadata-only `notes.get` answer over a real projection: the same
+ * content-free path the daemon runs (no snapshot, no projection).
+ */
+async function metadataOnlyAnswer(
+  projection: ReturnType<typeof flattenLiveDatabaseToReadOnly>,
+  noteId: string,
+): Promise<string | undefined> {
+  const response = await handleRpcRequest(
+    { id: "m-1", method: "notes.get", params: { id: noteId, metadataOnly: true } },
+    {
+      search: async () => [],
+      noteMetadata: (id: string) => projection.noteMetadata(id),
+      readNoteLockState: (id: string) => projection.readNoteLockState!(id),
+    } as unknown as RpcHandlerRuntimeLike,
+    createReadWriteNoDeleteServicePolicy(),
+  );
+  if (!response.ok || response.result.kind !== "note") return undefined;
+  return response.result.contentStatus;
+}
+
+/** Null a note's contentId, as a legacy or partial record would carry it. */
+async function nullContentId(core: Awaited<ReturnType<typeof bootCore>>, noteId: string) {
+  await core.db
+    .sql()
+    .updateTable("notes")
+    .set({ contentId: null } as never)
+    .where("id", "==", noteId)
+    .execute();
+}
+
+describe("real core: contentId-less notes keep main's lock and body answers", () => {
+  it("a locked content row still answers locked everywhere", async () => {
+    const core = await bootCore();
+    const noteId = (await core.db.notes.add({
+      title: "legacy locked",
+      content: { type: "tiptap", data: "<p>secret</p>" },
+    })) as unknown as string;
+    const note = (await core.db.notes.note(noteId)) as unknown as { contentId: string };
+    // A locked row is stored encrypted: the plugin parses its data as the
+    // Cipher object, so the fixture must be cipher-shaped JSON.
+    const cipher = JSON.stringify({ cipher: "ciphertext", iv: "iv", salt: "salt" });
+    await core.db.content.collection.update(
+      [note.contentId],
+      { locked: true, data: cipher } as never,
+      {
+        modify: false,
+      },
+    );
+    await nullContentId(core, noteId);
+
+    const projection = flattenLiveDatabaseToReadOnly(core.db as never);
+    // Main answered locked here (by-note fallback); failing open is not allowed.
+    await expect(projection.readNoteLockState!(noteId)).resolves.toBe("locked");
+    expect((await projection.noteMetadata(noteId))?.locked).toBe(true);
+    const listed = await projection.listNotes();
+    expect(listed.find((entry) => entry.id === noteId)?.locked).toBe(true);
+    await expect(projection.readOperatorNoteContent!(noteId)).rejects.toThrow(/vault_locked/);
+    const snapshot = await composedSnapshot(projection, noteId);
+    expect(snapshot?.contentRefusal).toBe("locked");
+    expect(snapshot?.content).toBeUndefined();
+    await expect(metadataOnlyAnswer(projection, noteId)).resolves.toBe("locked");
+  }, 120_000);
+
+  it("an unlocked content row reads as at main (by-note lookup, rewrite included)", async () => {
+    const core = await bootCore();
+    const noteId = (await core.db.notes.add({
+      title: "legacy unlocked",
+      content: { type: "tiptap", data: "<p>plain legacy</p>" },
+    })) as unknown as string;
+    await nullContentId(core, noteId);
+
+    const projection = flattenLiveDatabaseToReadOnly(core.db as never);
+    await expect(projection.readNoteLockState!(noteId)).resolves.toBe("unlocked");
+    expect(await projection.noteMetadata(noteId)).not.toHaveProperty("locked");
+    const content = await projection.readOperatorNoteContent!(noteId);
+    // Main's answer came from findByNoteId after preProcess; the restored
+    // fallback gives the same bytes (the documented residual).
+    const mainAnswer = await core.db.content.findByNoteId(noteId);
+    expect(content.data).toBe(mainAnswer?.data);
+    await expect(metadataOnlyAnswer(projection, noteId)).resolves.toBe("metadata");
+  }, 120_000);
+
+  it("no content row reads as at main (unlocked, empty body)", async () => {
+    const core = await bootCore();
+    const noteId = (await core.db.notes.add({
+      title: "legacy empty",
+      content: { type: "tiptap", data: "<p>x</p>" },
+    })) as unknown as string;
+    await core.db.sql().deleteFrom("content").where("noteId", "==", noteId).execute();
+    await nullContentId(core, noteId);
+
+    const projection = flattenLiveDatabaseToReadOnly(core.db as never);
+    await expect(projection.readNoteLockState!(noteId)).resolves.toBe("unlocked");
+    expect(await projection.noteMetadata(noteId)).not.toHaveProperty("locked");
+    await expect(projection.readOperatorNoteContent!(noteId)).rejects.toThrow(
+      /unsupported_content/,
+    );
+    const snapshot = await composedSnapshot(projection, noteId);
+    expect(snapshot?.contentRefusal).toBe("read_failed");
+    await expect(metadataOnlyAnswer(projection, noteId)).resolves.toBe("metadata");
   }, 120_000);
 });
 

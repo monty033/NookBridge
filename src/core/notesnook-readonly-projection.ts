@@ -359,27 +359,18 @@ export function flattenLiveDatabaseToReadOnly(
   };
 
   /**
-   * Read one note's content record without triggering core's first-read
-   * rewrite.  `content.findByNoteId` runs `preProcess`, which on an id-less
-   * row inserts block ids and persists the enlarged row on this thread
-   * (issue #366) before any size gate sees it.  When the note record names
-   * its content row (`contentId`), the pure by-id `content.collection.get`
-   * is used instead: a plain select with no rewrite.  `findByNoteId` stays
-   * the fallback only when no content id is named, preserving the old
-   * lookup for records that predate the column or for sources that expose
-   * only that reader.  The raw database is never returned: callers get the
-   * content record or undefined, exactly as before.
+   * Read one note's content record.  `content.findByNoteId` runs
+   * `preProcess`, which on an id-less row inserts block ids and persists the
+   * enlarged row on this thread (issue #366) before any size gate sees it.
+   * When the note record names its content row (`contentId`), the pure by-id
+   * `content.collection.get` is used instead: a plain select with no rewrite.
+   * When it names none, the by-note lookup is restored exactly as main had it
+   * (see below).  The raw database is never returned: callers get the content
+   * record or undefined, exactly as before.
    */
   const readContentRecord = async (id: string, note: unknown): Promise<unknown> => {
     const contentId = noteContentId(note);
-    if (contentByIdFn !== undefined) {
-      // The note names its content row.  Never fall back to findByNoteId here:
-      // it rewrites and persists id-less rows before the P gate can refuse
-      // them.  A note that names no content row has nothing to read by id;
-      // real core always sets contentId on a content-bearing note (pinned by
-      // tests/read-4mib.test.ts), so the remaining case is a legacy or
-      // partial record and answering "no content" is the fail-closed choice.
-      if (contentId === undefined) return undefined;
+    if (contentByIdFn !== undefined && contentId !== undefined) {
       const row = await callThrough(
         contentByIdFn,
         [contentId],
@@ -415,6 +406,17 @@ export function flattenLiveDatabaseToReadOnly(
       }
       return row;
     }
+    // No content id (or no by-id reader): main's by-note lookup, unchanged.
+    // A record that names no content row has no by-id address, so this is the
+    // only way to see a row that is nevertheless stored for its noteId, and a
+    // lock answer may never fail open by skipping it.
+    //
+    // Residual, documented: this class still pays core's preProcess rewrite
+    // for id-less rows over 1 MiB.  It has not been observed in real core
+    // databases (core mints contentId for every content-bearing note), and
+    // lock correctness takes precedence over the rewrite-avoidance residual
+    // for it.  A pure by-noteId SELECT would need new raw SQL plumbing, which
+    // this step deliberately does not add.
     if (contentFindByNoteIdFn === undefined) return undefined;
     return callThrough(
       contentFindByNoteIdFn,
@@ -425,15 +427,12 @@ export function flattenLiveDatabaseToReadOnly(
 
   /**
    * The lock probe over {@link readContentRecord}.  With neither reader
-   * available, or with no content id and no by-note reader, the record is
-   * unprobed, not absent: a missing probe must never read as "no content".
+   * available the record is unprobed, not absent: a missing probe must never
+   * read as "no content".
    */
   const readLockedState = async (id: string, note: unknown): Promise<LockedStateRead> => {
     const contentId = noteContentId(note);
-    if (contentByIdFn !== undefined) {
-      // Same rule as readContentRecord: by id only, never the rewriting
-      // by-note lookup.  No named row reads as absent, not unprobed.
-      if (contentId === undefined) return { record: "absent" };
+    if (contentByIdFn !== undefined && contentId !== undefined) {
       // The by-id reader is keyed by CONTENT id; the note id passed to the
       // probe would miss the row and read as "absent".
       return readLockedStateDetailed(
@@ -442,6 +441,9 @@ export function flattenLiveDatabaseToReadOnly(
         "Notesnook read-only projection: content.collection.get rejected",
       );
     }
+    // No content id (or no by-id reader): main's by-note lookup.  For a note
+    // whose contentId is NULL but whose row exists (and may be locked) this is
+    // the only address, and answering "unlocked" without it would fail open.
     if (contentFindByNoteIdFn !== undefined) {
       return readLockedStateDetailed(contentFindByNoteIdFn, id);
     }
