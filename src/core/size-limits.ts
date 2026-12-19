@@ -452,43 +452,33 @@ export const WORKER_ROUTING_CHARS = 32_768;
 export const CHUNKED_SPAN_TOKENS = 128;
 
 /**
- * Largest single container span (`<blockquote>` or callout `<div>`) that a
- * chunked read will hand to a worker span job, in stored bytes.  A span over
- * it whose first tag is one of those containers is refused `unavailable`
- * before any span job is posted.
- *
- * Measured end to end through the real handler and worker host at base
- * 3c1769a and at the 4 MiB branch (256/32/8 MiB worker, 8 s per-job budget,
- * load 1.4-3.3, one fresh host per run).  `ok` is the final answer; the base
- * column is what may not be refused:
- *
- *   - 256 KiB: base ok 4.1-4.2 s, branch ok 4.1-4.3 s;
- *   - 320 KiB: base ok 6.7-6.8 s;
- *   - 352 KiB: base ok 6.8-6.9 s (span 360,443 blockquote / 360,469 callout);
- *   - 360 KiB: base unavailable by 8 s timeout (span ~368,635);
- *   - 368 KiB, 384 KiB: base unavailable by 8 s timeout;
- *   - 512 KiB, 768 KiB, 1 MiB: timeout death; 4 MiB: heap death.
- *
- * The largest measured base-readable span is 360,469, so the bound sits just
- * above it and refuses only sizes base already fails at.  A timeout or heap
- * death counts against the breaker for every read, which is what this
- * contains; the note answers `unavailable` immediately instead.  Container
- * descent (S3) lifts this.
- */
-export const CHUNKED_SINGLE_CONTAINER_SPAN_BYTES = 360_500;
-
-/**
- * Largest single plain-`<div>` span (not a callout) that a chunked read will
- * hand to a worker span job, in stored bytes; over it, the span is refused
+ * Largest number of list items (`<li` opens) in one `<ul>`/`<ol>` span that a
+ * chunked read will hand to a worker span job; over it, the span is refused
  * `unavailable` before posting.
  *
- * A plain div is much cheaper to fold than a callout or blockquote, so it is
- * not lumped in with them.  Measured through the real worker host (guard
- * disabled, 256/32/8, 8 s budget, load ~2): 1 MiB completes in 1.8 s, 2 MiB
- * in 2.6 s, 3 MiB heap-dies in 2.6 s, 4 MiB heap-dies in 2.5 s.  Base can read
- * a div only up to its 1 MiB read bound (ok 0.8 s; above it the base decode and
- * renderer caps refuse), so a 2 MiB bound refuses nothing base can read while
- * keeping the measured-dead sizes away from the worker.
+ * Allocation in a list fold is per item, not per byte, so item count
+ * discriminates where a byte bound cannot: the repo-shape item
+ * (`<li><p>list item word</p></li>`, 29 B) completes at 139,810 items /
+ * 4,194,341 B, while a 17 B item heap-dies at 243,000 items / 4,131,041 B,
+ * under the P row threshold. Measured on the real worker host (256/32/8,
+ * 8 s budget, load ~2): 139,810 items completes (3.6 s), 150,000 completes
+ * (4.1 s), 155,000 heap-dies (4.8 s), 160,000 heap-dies (5.0 s). 150,000 is
+ * the largest measured completing count, 10k above the repo-shape maximum
+ * the P gate can admit and 5k below the first measured death.
+ */
+export const CHUNKED_MAX_LIST_ITEMS = 150_000;
+
+/**
+ * Largest single plain-`<div>` span that a chunked read will hand to a worker
+ * span job, in stored bytes; over it, the span is refused `unavailable`
+ * before posting.
+ *
+ * Measured through the real worker host (256/32/8, 8 s budget, load ~2):
+ * 1 MiB completes in 1.8 s, 2 MiB in 2.6 s, 3 MiB heap-dies in 2.6 s,
+ * 4 MiB heap-dies in 2.5 s.  Base can read a div only up to its 1 MiB read
+ * bound (ok 0.8 s; above it the base decode and renderer caps refuse), so a
+ * 2 MiB bound refuses nothing base can read while keeping the measured-dead
+ * sizes away from the worker.
  */
 export const CHUNKED_SINGLE_DIV_SPAN_BYTES = 2_097_152;
 
@@ -822,7 +812,7 @@ export const SIZE_LIMITS = Object.freeze({
   MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
   CHUNKED_SPAN_TOKENS,
-  CHUNKED_SINGLE_CONTAINER_SPAN_BYTES,
+  CHUNKED_MAX_LIST_ITEMS,
   CHUNKED_SINGLE_DIV_SPAN_BYTES,
   CHUNKED_SINGLE_TABLE_SPAN_BYTES,
   CHUNKED_READ_DEADLINE_MS,

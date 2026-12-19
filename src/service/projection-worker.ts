@@ -33,10 +33,11 @@ import type {
   NoteDocumentSerializationStage,
 } from "../core/note-document.js";
 import {
-  CHUNKED_SINGLE_CONTAINER_SPAN_BYTES,
+  CHUNKED_MAX_LIST_ITEMS,
   CHUNKED_SINGLE_DIV_SPAN_BYTES,
   CHUNKED_SINGLE_TABLE_SPAN_BYTES,
 } from "../core/size-limits.js";
+import { createDeadSpanStore, fingerprintSpanBytes } from "./dead-span-store.js";
 import type {
   ProjectStoredContentInput,
   StoredContentProjection,
@@ -337,6 +338,46 @@ function storedBody(envelope: unknown): string {
   return typeof descriptor.value === "string" ? descriptor.value : "";
 }
 
+/**
+ * First occurrence of `tag` (lowercase, e.g. `"<table"`) in
+ * `html[start, end)`, compared case-insensitively. HTML tag names are
+ * case-insensitive and a stored body may carry any case.
+ */
+function indexOfTagIgnoreCase(html: string, tag: string, start: number, end: number): number {
+  let at = html.indexOf("<", start);
+  while (at !== -1 && at < end) {
+    const candidate = html.slice(at, Math.min(at + tag.length, end)).toLowerCase();
+    if (candidate === tag) return at;
+    at = html.indexOf("<", at + 1);
+  }
+  return -1;
+}
+
+/**
+ * Count `<li` element opens in `html[start, end)`.  `<link` is not a list
+ * item, so the name must end at `>`, whitespace or `/`.
+ */
+function countListItems(html: string, start: number, end: number): number {
+  let count = 0;
+  let at = html.indexOf("<li", start);
+  while (at !== -1 && at < end) {
+    const next = html.charCodeAt(at + 3);
+    if (
+      Number.isNaN(next) ||
+      next === 0x3e || // >
+      next === 0x2f || // /
+      next === 0x20 || // space
+      next === 0x09 ||
+      next === 0x0a ||
+      next === 0x0d
+    ) {
+      count += 1;
+    }
+    at = html.indexOf("<li", at + 3);
+  }
+  return count;
+}
+
 export function createProjectionWorkerHost(
   options: ProjectionWorkerHostOptions = {},
 ): ProjectionWorkerHost {
@@ -363,9 +404,13 @@ export function createProjectionWorkerHost(
   let jobDone: Promise<void> | undefined;
   let releaseJobDone: (() => void) | undefined;
   let deaths: number[] = [];
+  let deathCount = 0;
   let unavailableUntil = 0;
   let closed = false;
   const queue: ParkedJob[] = [];
+  // Fingerprints of spans that killed the worker. Bounded, expiring, memory
+  // only; see dead-span-store.ts for the design and the security note.
+  const deadSpans = createDeadSpanStore();
 
   const emit = (reason: ProjectionWorkerExitReason): void => {
     try {
@@ -404,6 +449,7 @@ export function createProjectionWorkerHost(
   };
 
   const recordDeath = (): void => {
+    deathCount += 1;
     const at = now();
     deaths = deaths.filter((when) => at - when < deathWindowMs);
     deaths.push(at);
@@ -687,23 +733,21 @@ export function createProjectionWorkerHost(
         if (spanBytes > CHUNKED_SINGLE_TABLE_SPAN_BYTES) {
           // Stored text cannot contain a literal `<table` (it is escaped), so
           // the substring is a real table tag.
-          const tableAt = body.indexOf("<table", span.start);
-          if (tableAt !== -1 && tableAt < span.end) return true;
+          if (indexOfTagIgnoreCase(body, "<table", span.start, span.end) !== -1) return true;
         }
-        const head = body.slice(span.start, span.start + 128).trimStart();
+        const head = body
+          .slice(span.start, span.start + 128)
+          .trimStart()
+          .toLowerCase();
         const tagEnd = head.indexOf(">");
         const tag = tagEnd === -1 ? head : head.slice(0, tagEnd + 1);
-        if (tag.startsWith("<blockquote")) {
-          return spanBytes > CHUNKED_SINGLE_CONTAINER_SPAN_BYTES;
+        if (tag.startsWith("<ul") || tag.startsWith("<ol")) {
+          // Allocation is per item, not per byte: a list of hundreds of
+          // thousands of items dies even when its bytes are under the row
+          // threshold. Refuse pre-posting above the measured completing count.
+          return countListItems(body, span.start, span.end) > CHUNKED_MAX_LIST_ITEMS;
         }
-        if (tag.startsWith("<div")) {
-          // The callout marker is the one the decoder and serializer use:
-          // `data-type="callout"` on a div (note-document-native.ts).
-          const bound = tag.includes('data-type="callout"')
-            ? CHUNKED_SINGLE_CONTAINER_SPAN_BYTES
-            : CHUNKED_SINGLE_DIV_SPAN_BYTES;
-          return spanBytes > bound;
-        }
+        if (tag.startsWith("<div")) return spanBytes > CHUNKED_SINGLE_DIV_SPAN_BYTES;
         return false;
       });
       if (refusedSpan !== undefined) throw new ProjectionWorkerUnavailableError();
@@ -737,6 +781,13 @@ export function createProjectionWorkerHost(
         };
         // `postMessage` clones the record (and the body slice); the worker gets
         // its own copy and this read never sees a mutation.
+        //
+        // A span whose bytes already killed the worker is refused here, before
+        // the job: the first attempt behaved exactly as base would at this
+        // load, and a repeat must not cost another death or a breaker count.
+        const fingerprint = fingerprintSpanBytes(localBody);
+        if (deadSpans.has(fingerprint)) throw new ProjectionWorkerUnavailableError();
+        const deathsBefore = deathCount;
         const reply = await runJob<SpanJobReply | JobRefusalReply>(
           "span",
           {
@@ -749,7 +800,13 @@ export function createProjectionWorkerHost(
           read,
         );
         if (read.cancelled) throw new ProjectionWorkerUnavailableError();
-        if (reply === undefined) throw new ProjectionWorkerUnavailableError();
+        if (reply === undefined) {
+          // Remember only a span that actually killed the worker. A job
+          // settled undefined because the breaker was already open, or because
+          // the read was abandoned, is not this span's fault.
+          if (deathCount > deathsBefore) deadSpans.record(fingerprint);
+          throw new ProjectionWorkerUnavailableError();
+        }
         if (reply.ok !== true) {
           if (reply.reason !== undefined) return { ok: false, reason: reply.reason };
           throw new ProjectionWorkerUnavailableError();

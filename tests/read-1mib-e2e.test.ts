@@ -385,7 +385,7 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
         },
         { spanTokens: 128 },
       );
-    const containerHost = () => {
+    const containerHost = (jobTimeoutMs = 8_000) => {
       const host = built.createProjectionWorkerHost({
         keyBytes: KEY,
         resourceLimits: {
@@ -393,19 +393,22 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
           maxYoungGenerationSizeMb: 32,
           stackSizeMb: 8,
         },
-        jobTimeoutMs: 8_000,
+        jobTimeoutMs,
       });
       hosts.push(host);
       return host;
     };
 
-    for (const [kind, dying] of [
-      ["blockquote", 524_288],
-      ["callout", 524_288],
-      ["div", 3_145_728],
-      ["table", 4_194_304],
+    for (const [kind, dying, deaths] of [
+      // No byte guard for these two any more: the first read runs exactly as
+      // base would (it dies), then the fingerprint refuses the repeats.
+      ["blockquote", 1_048_576, 1],
+      ["callout", 1_048_576, 1],
+      // These keep their deterministic heap guards: no death at all.
+      ["div", 3_145_728, 0],
+      ["table", 4_194_304, 0],
     ] as const) {
-      it(`${kind}: three giant reads refuse without a worker death, then a small read succeeds`, async () => {
+      it(`${kind}: repeated giant reads cost at most ${deaths} death and leave the breaker closed`, async () => {
         const audits: unknown[] = [];
         const host = built.createProjectionWorkerHost({
           keyBytes: KEY,
@@ -424,21 +427,23 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
         }
         const small = await readThrough(host, "<p>small</p>");
         expect(small.ok).toBe(true);
-        expect(audits).toEqual([]);
-      }, 120_000);
+        expect(audits).toHaveLength(deaths);
+      }, 180_000);
     }
 
     it("completes a base-readable blockquote span", async () => {
-      const host = containerHost();
-      const blockquote = await readThrough(host, containerOf("blockquote", 262_144));
+      // A 60 s job budget, so host load cannot turn a completing span into a
+      // timeout: this pins that nothing refuses the bytes any more.
+      const host = containerHost(60_000);
+      const blockquote = await readThrough(host, containerOf("blockquote", 393_216));
       expect(blockquote.ok).toBe(true);
-    }, 120_000);
+    }, 180_000);
 
     it("completes a base-readable callout span", async () => {
-      const host = containerHost();
-      const callout = await readThrough(host, containerOf("callout", 262_144));
+      const host = containerHost(60_000);
+      const callout = await readThrough(host, containerOf("callout", 393_216));
       expect(callout.ok).toBe(true);
-    }, 120_000);
+    }, 180_000);
 
     it("completes a base-readable plain-div span", async () => {
       const host = containerHost();

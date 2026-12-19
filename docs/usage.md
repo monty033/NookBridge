@@ -81,11 +81,12 @@ later ceiling steps (container descent and span batching) exist for. A note
 that is a single top-level block (for example one blockquote around thousands
 of paragraphs) is projected as one span under the worker's 8 s per-job budget;
 if that one span takes longer, the read answers `unavailable` with no
-fallback. A `<blockquote>` or callout span over 352 KiB, or a plain `<div>` or
-table-bearing span over 2 MiB, is refused before it is handed to the worker
-(the worker heap and the 8 s span budget are not sized for one whole giant
-container at this bound), so such a note answers `unavailable` without a
-worker death. When the strict
+fallback. A span that killed the worker is remembered by a one-way
+fingerprint (daemon memory only, bounded and expiring): repeating it answers
+`unavailable` at once, without a worker job or another death, while a changed
+note gets a fresh attempt. Plain `<div>` and table-bearing spans over 2 MiB,
+and list spans over 150,000 items, are refused before they are handed to the
+worker by deterministic bounds. When the strict
 chunked projection refuses for another reason, one whole-job fallback runs
 under the remaining request budget (up to ~38 s); while it runs it occupies
 the single worker, so other reads wait behind it. That fallback is bounded by
