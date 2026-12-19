@@ -34,6 +34,7 @@ import type {
 } from "../core/note-document.js";
 import {
   CHUNKED_SINGLE_CONTAINER_SPAN_BYTES,
+  CHUNKED_SINGLE_DIV_SPAN_BYTES,
   CHUNKED_SINGLE_TABLE_SPAN_BYTES,
 } from "../core/size-limits.js";
 import type {
@@ -689,9 +690,19 @@ export function createProjectionWorkerHost(
           const tableAt = body.indexOf("<table", span.start);
           if (tableAt !== -1 && tableAt < span.end) return true;
         }
-        if (spanBytes > CHUNKED_SINGLE_CONTAINER_SPAN_BYTES) {
-          const head = body.slice(span.start, span.start + 64).trimStart();
-          if (head.startsWith("<blockquote") || head.startsWith("<div")) return true;
+        const head = body.slice(span.start, span.start + 128).trimStart();
+        const tagEnd = head.indexOf(">");
+        const tag = tagEnd === -1 ? head : head.slice(0, tagEnd + 1);
+        if (tag.startsWith("<blockquote")) {
+          return spanBytes > CHUNKED_SINGLE_CONTAINER_SPAN_BYTES;
+        }
+        if (tag.startsWith("<div")) {
+          // The callout marker is the one the decoder and serializer use:
+          // `data-type="callout"` on a div (note-document-native.ts).
+          const bound = tag.includes('data-type="callout"')
+            ? CHUNKED_SINGLE_CONTAINER_SPAN_BYTES
+            : CHUNKED_SINGLE_DIV_SPAN_BYTES;
+          return spanBytes > bound;
         }
         return false;
       });

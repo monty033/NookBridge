@@ -35,6 +35,11 @@ import type { NoteDocumentErrorCode } from "../src/core/note-document.js";
 import type * as Markdown from "../src/core/note-document-markdown.js";
 import { NOTE_DOCUMENT_MARKDOWN_HEADER as HEADER } from "../src/core/note-document-markdown.js";
 import { serializeNoteDocumentMarkdown } from "../src/core/note-document-markdown.js";
+import {
+  CHUNKED_SINGLE_CONTAINER_SPAN_BYTES,
+  CHUNKED_SINGLE_DIV_SPAN_BYTES,
+  CHUNKED_SINGLE_TABLE_SPAN_BYTES,
+} from "../src/core/size-limits.js";
 import { projectStoredContent } from "../src/service/stored-content-projection.js";
 import type { ProjectionWorkerLike, RealWorkerOptions } from "../src/service/projection-worker.js";
 import { runScanJob, runSpanJob } from "../src/service/projection-worker-jobs.js";
@@ -427,28 +432,81 @@ describe("chunked projection through the real worker", () => {
   });
 });
 
-describe("the single-table-span guard", () => {
-  it("refuses a table-bearing span over the named bound without posting it", async () => {
-    const { posted, createWorker } = recordingWorker();
-    const host = built.createProjectionWorkerHost({
-      keyBytes: KEY,
-      jobTimeoutMs: 60_000,
-      createWorker,
-    });
-    try {
-      // One table is one span, over the 2 MiB single-table-span bound.
-      const giant = `<div data-type="document"><table>${"<tr><td>xxxxxxxxxxxxxxxxxxxx</td></tr>".repeat(
-        2_200_000 / "<tr><td>xxxxxxxxxxxxxxxxxxxx</td></tr>".length,
-      )}</table></div>`;
-      await expect(host.projectChunked(input(giant), { spanTokens: 128 })).rejects.toThrow(
-        /projection worker unavailable/,
-      );
-      expect(posted.filter((message) => message.kind === "span")).toHaveLength(0);
-      expect(posted.some((message) => message.kind === "scan")).toBe(true);
-    } finally {
-      await host.shutdown();
+describe("the giant-span guard boundaries", () => {
+  const WRAP_OPEN = '<div data-type="document">';
+  const WRAP_CLOSE = "</div>";
+  const tags: Record<string, readonly [string, string]> = {
+    blockquote: ["<blockquote>", "</blockquote>"],
+    callout: ['<div data-type="callout" data-variant="info">', "</div>"],
+    div: ["<div>", "</div>"],
+    table: ["<table>", "</table>"],
+  };
+  const bounds: Record<string, () => number> = {
+    blockquote: () => CHUNKED_SINGLE_CONTAINER_SPAN_BYTES,
+    callout: () => CHUNKED_SINGLE_CONTAINER_SPAN_BYTES,
+    div: () => CHUNKED_SINGLE_DIV_SPAN_BYTES,
+    table: () => CHUNKED_SINGLE_TABLE_SPAN_BYTES,
+  };
+  /**
+   * A note whose one top-level block is exactly `spanBytes` long. The span is
+   * the block between the wrapper tags, so its length is exact by construction.
+   */
+  const containerOfSpan = (kind: string, spanBytes: number): string => {
+    const [open, close] = tags[kind]!;
+    const innerLen = spanBytes - open.length - close.length;
+    if (kind === "table") {
+      const row = "<tr><td>x</td></tr>";
+      let rows = Math.floor(innerLen / row.length);
+      let rem = innerLen - rows * row.length;
+      let inner = row.repeat(rows);
+      if (rem > 0) {
+        if (rem < 18) {
+          rows -= 1;
+          rem += row.length;
+          inner = row.repeat(rows);
+        }
+        // `<tr><td>` + text + `</td></tr>` is 18 bytes plus the text.
+        inner += `<tr><td>${"y".repeat(rem - 18)}</td></tr>`;
+      }
+      return WRAP_OPEN + open + inner + close + WRAP_CLOSE;
     }
-  }, 60_000);
+    const unit = "<p>x</p>";
+    let units = Math.floor(innerLen / unit.length);
+    let rem = innerLen - units * unit.length;
+    if (rem > 0 && rem < 7) {
+      units -= 1;
+      rem += unit.length;
+    }
+    const inner = unit.repeat(units) + (rem > 0 ? `<p>${"y".repeat(rem - 7)}</p>` : "");
+    return WRAP_OPEN + open + inner + close + WRAP_CLOSE;
+  };
+
+  for (const kind of ["blockquote", "callout", "div", "table"] as const) {
+    it(`${kind}: reads at the bound and refuses one byte over without posting`, async () => {
+      const bound = bounds[kind]!();
+      const { posted, createWorker } = recordingWorker();
+      const host = built.createProjectionWorkerHost({
+        keyBytes: KEY,
+        jobTimeoutMs: 60_000,
+        createWorker,
+      });
+      try {
+        const at = await host.projectChunked(input(containerOfSpan(kind, bound)), {
+          spanTokens: 128,
+        });
+        expect(at.ok, `${kind} at the bound`).toBe(true);
+        expect(posted.filter((message) => message.kind === "span")).toHaveLength(1);
+
+        await expect(
+          host.projectChunked(input(containerOfSpan(kind, bound + 1)), { spanTokens: 128 }),
+        ).rejects.toThrow(/projection worker unavailable/);
+        // The refused span was never posted.
+        expect(posted.filter((message) => message.kind === "span")).toHaveLength(1);
+      } finally {
+        await host.shutdown();
+      }
+    }, 120_000);
+  }
 });
 
 describe("the scan half carries its fault instead of settling", () => {

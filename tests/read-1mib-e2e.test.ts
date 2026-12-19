@@ -385,11 +385,24 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
         },
         { spanTokens: 128 },
       );
+    const containerHost = () => {
+      const host = built.createProjectionWorkerHost({
+        keyBytes: KEY,
+        resourceLimits: {
+          maxOldGenerationSizeMb: 256,
+          maxYoungGenerationSizeMb: 32,
+          stackSizeMb: 8,
+        },
+        jobTimeoutMs: 8_000,
+      });
+      hosts.push(host);
+      return host;
+    };
 
     for (const [kind, dying] of [
       ["blockquote", 524_288],
       ["callout", 524_288],
-      ["div", 4_194_304],
+      ["div", 3_145_728],
       ["table", 4_194_304],
     ] as const) {
       it(`${kind}: three giant reads refuse without a worker death, then a small read succeeds`, async () => {
@@ -415,21 +428,26 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
       }, 120_000);
     }
 
-    it("completes container spans on the allowed side of each bound", async () => {
-      const host = built.createProjectionWorkerHost({
-        keyBytes: KEY,
-        resourceLimits: {
-          maxOldGenerationSizeMb: 256,
-          maxYoungGenerationSizeMb: 32,
-          stackSizeMb: 8,
-        },
-        jobTimeoutMs: 8_000,
-      });
-      hosts.push(host);
-      const blockquote = await readThrough(host, containerOf("blockquote", 131_072));
+    it("completes a base-readable blockquote span", async () => {
+      const host = containerHost();
+      const blockquote = await readThrough(host, containerOf("blockquote", 262_144));
       expect(blockquote.ok).toBe(true);
-      const div = await readThrough(host, containerOf("div", 131_072));
+    }, 120_000);
+
+    it("completes a base-readable callout span", async () => {
+      const host = containerHost();
+      const callout = await readThrough(host, containerOf("callout", 262_144));
+      expect(callout.ok).toBe(true);
+    }, 120_000);
+
+    it("completes a base-readable plain-div span", async () => {
+      const host = containerHost();
+      const div = await readThrough(host, containerOf("div", 1_048_576));
       expect(div.ok).toBe(true);
+    }, 120_000);
+
+    it("completes a base-readable table span", async () => {
+      const host = containerHost();
       const table = await readThrough(host, containerOf("table", 1_048_576));
       expect(table.ok).toBe(true);
     }, 120_000);

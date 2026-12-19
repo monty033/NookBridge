@@ -935,6 +935,46 @@ describe("real core: the read chain classifies by content id", () => {
     const snapshot = await composedSnapshot(projection, noteId);
     expect(snapshot?.contentRefusal).toBe("read_failed");
   }, 120_000);
+
+  it("refuses a dense list over the P row threshold before any span", async () => {
+    const core = await bootCore();
+    // ~5.1 MB of `<li><p>x</p></li>`: its P is over STAGING_READ_ROW_BYTES, so
+    // the row gate refuses it and no projection or worker job is reached.
+    const data = `<div data-type="document"><ul>${"<li><p>x</p></li>".repeat(
+      Math.floor(5_100_000 / "<li><p>x</p></li>".length),
+    )}</ul></div>`;
+    const noteId = (await core.db.notes.add({
+      title: "dense list",
+      content: { type: "tiptap", data },
+    })) as unknown as string;
+    const projection = flattenLiveDatabaseToReadOnly(core.db as never);
+    await expect(projection.readOperatorNoteContent!(noteId)).rejects.toThrow(
+      /unsupported_content/,
+    );
+    const calls = { chunked: 0, whole: 0 };
+    const response = await handleRpcRequest(
+      { id: "dense-1", method: "notes.get", params: { id: noteId } },
+      {
+        search: async () => [],
+        readOnly: { readNoteSnapshot: (id: string) => composedSnapshot(projection, id) },
+        projectionWorker: {
+          project: async () => {
+            calls.whole += 1;
+            return undefined;
+          },
+          projectChunked: async () => {
+            calls.chunked += 1;
+            return { ok: false, reason: "document_too_large" };
+          },
+        },
+      } as unknown as RpcHandlerRuntimeLike,
+      createReadWriteNoDeleteServicePolicy(),
+      { markdownBodyBytes: 8_000_000 },
+    );
+    if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
+    expect(response.result.contentStatus).toBe("unavailable");
+    expect(calls).toEqual({ chunked: 0, whole: 0 });
+  }, 120_000);
 });
 
 /**
