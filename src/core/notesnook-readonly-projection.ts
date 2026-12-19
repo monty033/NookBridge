@@ -371,12 +371,37 @@ export function flattenLiveDatabaseToReadOnly(
    */
   const readContentRecord = async (id: string, note: unknown): Promise<unknown> => {
     const contentId = noteContentId(note);
-    if (contentByIdFn !== undefined && contentId !== undefined) {
-      return callThrough(
+    if (contentByIdFn !== undefined) {
+      // The note names its content row.  Never fall back to findByNoteId here:
+      // it rewrites and persists id-less rows before the P gate can refuse
+      // them.  A note that names no content row has nothing to read by id;
+      // real core always sets contentId on a content-bearing note (pinned by
+      // tests/read-4mib.test.ts), so the remaining case is a legacy or
+      // partial record and answering "no content" is the fail-closed choice.
+      if (contentId === undefined) return undefined;
+      const row = await callThrough(
         contentByIdFn,
         [contentId],
         "Notesnook read-only projection: content.collection.get rejected",
       );
+      // Legacy `tiny` rows are converted to tiptap by core's `preProcess`; the
+      // bridge does not reimplement that conversion, so they keep the by-note
+      // path (the app migrated this format long ago, and reimplementing the
+      // conversion would be exactly the simulation drift the block-id strategy
+      // rejects). Every tiptap/html row takes the raw path.
+      if (
+        row !== null &&
+        typeof row === "object" &&
+        (row as { type?: unknown }).type === "tiny" &&
+        contentFindByNoteIdFn !== undefined
+      ) {
+        return callThrough(
+          contentFindByNoteIdFn,
+          [id],
+          "Notesnook read-only projection: content.findByNoteId rejected",
+        );
+      }
+      return row;
     }
     if (contentFindByNoteIdFn === undefined) return undefined;
     return callThrough(
@@ -393,20 +418,22 @@ export function flattenLiveDatabaseToReadOnly(
    */
   const readLockedState = async (id: string, note: unknown): Promise<LockedStateRead> => {
     const contentId = noteContentId(note);
-    if (
-      contentFindByNoteIdFn === undefined &&
-      (contentByIdFn === undefined || contentId === undefined)
-    ) {
-      return { record: "unprobed" };
-    }
-    if (contentByIdFn !== undefined && contentId !== undefined) {
+    if (contentByIdFn !== undefined) {
+      // Same rule as readContentRecord: by id only, never the rewriting
+      // by-note lookup.  No named row reads as absent, not unprobed.
+      if (contentId === undefined) return { record: "absent" };
+      // The by-id reader is keyed by CONTENT id; the note id passed to the
+      // probe would miss the row and read as "absent".
       return readLockedStateDetailed(
-        (...args: unknown[]) => contentByIdFn(...args),
+        () => contentByIdFn(contentId),
         id,
         "Notesnook read-only projection: content.collection.get rejected",
       );
     }
-    return readLockedStateDetailed(contentFindByNoteIdFn, id);
+    if (contentFindByNoteIdFn !== undefined) {
+      return readLockedStateDetailed(contentFindByNoteIdFn, id);
+    }
+    return { record: "unprobed" };
   };
 
   /**

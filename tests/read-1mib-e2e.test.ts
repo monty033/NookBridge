@@ -330,6 +330,40 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
     expect(counts.project).toBe(0);
   }, 180_000);
 
+  it("contains a giant single span: repeated reads refuse without killing the worker", async () => {
+    // A 3 MiB single-table block is one span over the 2 MiB single-span guard.
+    // Without the guard each attempt heap-dies in the worker, three deaths open
+    // the breaker for 30 s, and the small read below fails.
+    const table = `<div data-type="document"><table>${"<tr><td>xxxxxxxxxxxxxxxxxxxx</td></tr>".repeat(
+      3_000_000 / "<tr><td>xxxxxxxxxxxxxxxxxxxx</td></tr>".length,
+    )}</table></div>`;
+    expect(Buffer.byteLength(table, "utf8")).toBeGreaterThan(2_097_152);
+    const audits: unknown[] = [];
+    const host = built.createProjectionWorkerHost({
+      keyBytes: KEY,
+      resourceLimits: { maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 32, stackSizeMb: 8 },
+      jobTimeoutMs: 8_000,
+      audit: (event) => audits.push(event),
+    });
+    hosts.push(host);
+    const binding = { noteId: "giant", revision: REVISION };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await expect(
+        host.projectChunked(
+          { envelope: { type: "tiptap", data: table }, binding },
+          { spanTokens: 128 },
+        ),
+      ).rejects.toThrow(/projection worker unavailable/);
+    }
+    // The worker never died, so the breaker is closed and a small read works.
+    const small = await host.projectChunked(
+      { envelope: { type: "tiptap", data: "<p>still here</p>" }, binding },
+      { spanTokens: 128 },
+    );
+    expect(small.ok).toBe(true);
+    expect(audits).toEqual([]);
+  }, 120_000);
+
   it("answers oversize without projecting for the same ~4 MiB note read without accept", async () => {
     const counts = { project: 0, chunked: 0 };
     const { runtime } = await fixture({

@@ -452,6 +452,25 @@ export const WORKER_ROUTING_CHARS = 32_768;
 export const CHUNKED_SPAN_TOKENS = 128;
 
 /**
+ * Largest single table-bearing span, in stored bytes, that a chunked read
+ * will hand to a worker span job. A span over it that contains a table is
+ * refused `unavailable` before any span job is posted.
+ *
+ * A span this large is one giant top-level block (ordinary 128-token spans
+ * are tens of KiB), and decoding a whole table block materialises every row
+ * at once: measured at 4 MiB, a single-table span dies by heap on every
+ * attempt, and a repeated heap death counts against the breaker, taking every
+ * worker read down for the cooldown. The value is the previous read bound
+ * (and the old decode bound): the largest row the worker heap was proven
+ * against at the 1 MiB step. Other giant-block shapes measured alive at
+ * 4 MiB (list 122 MiB, paragraph 157 MiB of the 256 MiB cap) are left to
+ * their own bounds; refusing the measured-dead shape is categorical and
+ * contained. Container descent (S3) is what lifts this, after which this
+ * entry is removed.
+ */
+export const CHUNKED_SINGLE_TABLE_SPAN_BYTES = 2_097_152;
+
+/**
  * Wall-clock bound for one negotiated chunked read, in milliseconds. Staging.
  *
  * Provisional: chosen for the 1 MiB first step and kept at the 4 MiB second
@@ -767,6 +786,7 @@ export const SIZE_LIMITS = Object.freeze({
   MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
   CHUNKED_SPAN_TOKENS,
+  CHUNKED_SINGLE_TABLE_SPAN_BYTES,
   CHUNKED_READ_DEADLINE_MS,
   NEGOTIATED_READ_REQUEST_TIMEOUT_MS,
   NON_NEGOTIATED_ROW_BYTES,

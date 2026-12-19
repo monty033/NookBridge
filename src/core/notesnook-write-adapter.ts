@@ -378,6 +378,15 @@ export interface NotesnookWriteDatabase {
   readonly contentFindByNoteId: (
     noteId: string,
   ) => Promise<NotesnookWriteStoredContent | undefined>;
+  /**
+   * Pure by-id content read (`content.collection.get`): the raw stored row,
+   * without core's `preProcess`.  Optional; without it a write falls back to
+   * `contentFindByNoteId`, which rewrites id-less rows on read (issue #366).
+   */
+  readonly contentGetById?: (
+    contentId: string,
+    noteId: string,
+  ) => Promise<NotesnookWriteStoredContent | undefined>;
   readonly notesAdd: (input: {
     readonly title: string;
     readonly content: NotesnookStoredContent;
@@ -667,10 +676,9 @@ export class NotesnookWriteAdapter {
     // Read the current stored content.  The pinned runtime stores it
     // as either HTML or Tiptap; only HTML has a safe direct append
     // primitive in the injected codec, so we route every other case
-    // through the codec seam which may itself refuse.
-    const stored = await this.#safe("contentFindByNoteId", () =>
-      this.#database.contentFindByNoteId(plan.id),
-    );
+    // through the codec seam which may itself refuse.  Raw by id first:
+    // an over-bound id-less row is refused without core's rewrite.
+    const stored = await this.#readStoredContentForWrite(observed);
     if (stored === undefined) {
       throw adapterError(
         "unsupported_content",
@@ -872,9 +880,9 @@ export class NotesnookWriteAdapter {
     let preStoredContent: NotesnookStoredContent | undefined;
     let preparedContent: NotesnookStoredContent | undefined;
     if (plan.patchFields.includes("content")) {
-      const stored = await this.#safe("contentFindByNoteId", () =>
-        this.#database.contentFindByNoteId(plan.id),
-      );
+      // Raw by id first: an over-bound id-less row is refused below without
+      // core's rewrite-and-persist.
+      const stored = await this.#readStoredContentForWrite(observed);
       if (stored === undefined) {
         throw adapterError(
           "unsupported_content",
@@ -1788,6 +1796,37 @@ export class NotesnookWriteAdapter {
       throw adapterError("invalid_input", "Notesnook write adapter: note is not present");
     }
     return observed;
+  }
+
+  /**
+   * Read the stored content row for a write, raw by id first.
+   *
+   * `contentFindByNoteId` runs core's `preProcess`, which on an id-less row
+   * inserts block ids and PERSISTS the enlarged row on this thread before any
+   * size gate sees it (issue #366).  For a row over `ADMISSION_ROW_BYTES` that
+   * rewrite is a multi-second stall and a mutation of a row the write is about
+   * to refuse, so when the seam offers the pure by-id read and the note names
+   * its content row, the raw row is returned and the existing gates refuse it
+   * exactly as they refuse the rewritten one.  Within the bound (or with no
+   * content id) the lookup falls through to `contentFindByNoteId`, unchanged.
+   */
+  async #readStoredContentForWrite(
+    observed: NotesnookWriteNoteMetadata,
+  ): Promise<NotesnookWriteStoredContent | undefined> {
+    const contentId =
+      typeof observed.contentId === "string" && observed.contentId.length > 0
+        ? observed.contentId
+        : undefined;
+    const raw = this.#database.contentGetById;
+    if (raw !== undefined && contentId !== undefined) {
+      const row = await this.#safe("contentGetById", () => raw(contentId, observed.id));
+      if (row !== undefined) {
+        const overBound =
+          typeof row.data !== "string" || Buffer.byteLength(row.data, "utf8") > ADMISSION_ROW_BYTES;
+        if (overBound) return row;
+      }
+    }
+    return this.#safe("contentFindByNoteId", () => this.#database.contentFindByNoteId(observed.id));
   }
 
   #assertCanWrite(

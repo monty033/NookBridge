@@ -61,6 +61,13 @@ export interface NotesnookWriteRuntimeContentCollection {
   readonly add: (partial: Record<string, unknown>) => Promise<string>;
   readonly findByNoteId: (noteId: string) => Promise<NotesnookWriteRuntimeContent | undefined>;
   readonly updateByNoteId: (partial: Record<string, unknown>, ...ids: string[]) => Promise<void>;
+  /**
+   * Pure by-id read (`collection.get`).  Optional: a runtime without it keeps
+   * the by-note lookup, which rewrites id-less rows on read (issue #366).
+   */
+  readonly collection?: {
+    readonly get: (contentId: string) => Promise<NotesnookWriteRuntimeContent | undefined>;
+  };
 }
 
 export interface NotesnookWriteRuntimeNotebooks {
@@ -191,7 +198,7 @@ const FORBIDDEN_RUNTIME_NAMES: readonly string[] = [
 
 const RUNTIME_SLOTS = {
   notes: ["note", "add", "addToNotebook", "removeFromNotebook", "collection"],
-  content: ["add", "findByNoteId", "updateByNoteId"],
+  content: ["add", "findByNoteId", "updateByNoteId", "collection"],
   notebooks: ["exists", "notes"],
   tags: ["tag", "add"],
   relations: ["add", "unlink", "from", "to"],
@@ -222,6 +229,12 @@ interface RuntimeSnapshot {
     readonly add: NotesnookWriteRuntimeContentCollection["add"];
     readonly findByNoteId: NotesnookWriteRuntimeContentCollection["findByNoteId"];
     readonly updateByNoteId: NotesnookWriteRuntimeContentCollection["updateByNoteId"];
+    readonly collection:
+      | {
+          readonly owner: object;
+          readonly get: NonNullable<NotesnookWriteRuntimeContentCollection["collection"]>["get"];
+        }
+      | undefined;
   };
   readonly notebooks: {
     readonly owner: object;
@@ -297,6 +310,27 @@ export function bindNotesnookWriteRuntime(
     }
   };
 
+  /**
+   * Read a note's content record for the lock probe, raw by id first.
+   *
+   * The note record names its content row; reading it by note id runs core's
+   * `preProcess`, which rewrites and persists id-less rows on this thread
+   * (issue #366) before any bound applies.  The raw record carries the same
+   * lock and cipher markers, so classification is unchanged; the by-note
+   * lookup stays only when the note names no content row or the runtime
+   * offers no raw reader.
+   */
+  const readContentForLock = async (
+    noteId: string,
+    contentId: unknown,
+  ): Promise<NotesnookWriteRuntimeContent | undefined> => {
+    const collection = snapshot.content.collection;
+    if (collection !== undefined && typeof contentId === "string" && contentId.length > 0) {
+      return safeCall(() => collection.get(contentId));
+    }
+    return safeCall(() => snapshot.content.findByNoteId(noteId));
+  };
+
   const note = async (id: string): Promise<NotesnookWriteNoteMetadata | undefined> => {
     const safeId = requireIdentifier(id);
     const noteResult = await safeCall(() => snapshot.notes.note(safeId));
@@ -317,7 +351,7 @@ export function bindNotesnookWriteRuntime(
     let contentLocked: boolean | undefined;
     let contentUnavailable = false;
     try {
-      const contentResult = await safeCall(() => snapshot.content.findByNoteId(safeId));
+      const contentResult = await readContentForLock(safeId, contentIdProperty.value);
       if (contentResult === undefined || contentResult === null) {
         // No content row locally, which is normal for a title-only note.  A note
         // that still names a content row is waiting for content this database
@@ -419,6 +453,25 @@ export function bindNotesnookWriteRuntime(
     if (result === undefined) return undefined;
     return mapContent(result, safeNoteId);
   };
+
+  /**
+   * Pure by-id content read for writes: `collection.get`, no `preProcess`.
+   * The note id the record must belong to travels with the call so the same
+   * `mapContent` validation applies as on the by-note path.
+   */
+  const contentGetById =
+    snapshot.content.collection === undefined
+      ? undefined
+      : async (
+          contentId: string,
+          noteId: string,
+        ): Promise<NotesnookWriteStoredContent | undefined> => {
+          const safeContentId = requireIdentifier(contentId);
+          const safeNoteId = requireIdentifier(noteId);
+          const result = await safeCall(() => snapshot.content.collection!.get(safeContentId));
+          if (result === undefined) return undefined;
+          return mapContent(result, safeNoteId);
+        };
 
   const contentAdd = async (partial: Record<string, unknown>): Promise<string> => {
     const safePartial = mapContentPartial(partial);
@@ -526,6 +579,7 @@ export function bindNotesnookWriteRuntime(
   const seam = Object.create(null) as NotesnookWriteDatabase;
   defineSeamMethod(seam, "note", note);
   defineSeamMethod(seam, "contentFindByNoteId", contentFindByNoteId);
+  if (contentGetById !== undefined) defineSeamMethod(seam, "contentGetById", contentGetById);
   defineSeamMethod(seam, "notesAdd", notesAdd);
   defineSeamMethod(seam, "notesUpdate", notesUpdate);
   if (snapshot.notes.moveToTrash !== undefined) {
@@ -622,6 +676,17 @@ function validateRuntime(value: unknown): RuntimeSnapshot {
       readPropertyGuarded(contentOwner, RUNTIME_SLOTS.content[2]),
       contentOwner,
     ),
+    collection: (() => {
+      const owner = readPropertyGuarded(contentOwner, RUNTIME_SLOTS.content[3]);
+      if (owner === undefined || owner === null) return undefined;
+      const contentCollection = requireObject(owner, "invalid_input");
+      const get = readPropertyGuarded(contentCollection, "get");
+      if (typeof get !== "function") return undefined;
+      return frozenRecord({
+        owner: contentCollection,
+        get: bindMethod(get, contentCollection),
+      });
+    })(),
   }) as RuntimeSnapshot["content"];
 
   const notebooks = frozenRecord({

@@ -32,6 +32,7 @@ import type {
   NoteDocumentErrorCode,
   NoteDocumentSerializationStage,
 } from "../core/note-document.js";
+import { CHUNKED_SINGLE_TABLE_SPAN_BYTES } from "../core/size-limits.js";
 import type {
   ProjectStoredContentInput,
   StoredContentProjection,
@@ -671,6 +672,22 @@ export function createProjectionWorkerHost(
 
       const scan: NativeSpanScanResult = scanReply.scan;
       const body = storedBody(input.envelope);
+      // A single table-bearing span this large materialises a whole table
+      // block at once.  The worker heap is not sized for it at this read bound
+      // (measured: a 4 MiB single-table span dies by heap on every attempt),
+      // and a heap death counts against the breaker for every read, so refuse
+      // before posting any span job.  Stored text cannot contain a literal
+      // `<table` (it is escaped), so the substring is a real table tag.
+      // Container descent (S3) is what lifts this.
+      if (
+        scan.spans.some(
+          (span) =>
+            span.end - span.start > CHUNKED_SINGLE_TABLE_SPAN_BYTES &&
+            body.slice(span.start, span.end).includes("<table"),
+        )
+      ) {
+        throw new ProjectionWorkerUnavailableError();
+      }
       const open =
         scan.container === undefined
           ? ""

@@ -427,6 +427,30 @@ describe("chunked projection through the real worker", () => {
   });
 });
 
+describe("the single-table-span guard", () => {
+  it("refuses a table-bearing span over the named bound without posting it", async () => {
+    const { posted, createWorker } = recordingWorker();
+    const host = built.createProjectionWorkerHost({
+      keyBytes: KEY,
+      jobTimeoutMs: 60_000,
+      createWorker,
+    });
+    try {
+      // One table is one span, over the 2 MiB single-table-span bound.
+      const giant = `<div data-type="document"><table>${"<tr><td>xxxxxxxxxxxxxxxxxxxx</td></tr>".repeat(
+        2_200_000 / "<tr><td>xxxxxxxxxxxxxxxxxxxx</td></tr>".length,
+      )}</table></div>`;
+      await expect(host.projectChunked(input(giant), { spanTokens: 128 })).rejects.toThrow(
+        /projection worker unavailable/,
+      );
+      expect(posted.filter((message) => message.kind === "span")).toHaveLength(0);
+      expect(posted.some((message) => message.kind === "scan")).toBe(true);
+    } finally {
+      await host.shutdown();
+    }
+  }, 60_000);
+});
+
 describe("the scan half carries its fault instead of settling", () => {
   // A tolerated fault the scan can see but no span can fix, then a second span
   // whose own block bound is worse. The read must refuse with the span's
