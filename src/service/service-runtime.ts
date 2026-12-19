@@ -728,8 +728,9 @@ function buildServiceRuntime(core: ProductionRuntimeCore): ServiceRuntime {
           }
         };
 
+  const decidedReadNoteLockState = readOnly.readNoteLockState;
   const proofReadNoteLockState =
-    readOnly.readNoteLockState ??
+    decidedReadNoteLockState ??
     (async (id: string): Promise<"locked" | "unlocked"> => {
       const metadata = await noteMetadata(id);
       if (metadata === undefined) throw serviceRuntimeError("note lock state is unavailable");
@@ -774,6 +775,9 @@ function buildServiceRuntime(core: ProductionRuntimeCore): ServiceRuntime {
     ...(listNotebooksForSettings === undefined ? {} : { listNotebooksForSettings }),
     ...(resolveNotebookPath === undefined ? {} : { resolveNotebookPath }),
     noteMetadata,
+    ...(decidedReadNoteLockState === undefined
+      ? {}
+      : { readNoteLockState: (id: string) => decidedReadNoteLockState(id) }),
     ...(resolveNotePath === undefined ? {} : { resolveNotePath }),
     ...(lockedNoteProof === undefined ? {} : { lockedNoteProof }),
     ...(pathDiagnostic === undefined ? {} : { pathDiagnostic }),

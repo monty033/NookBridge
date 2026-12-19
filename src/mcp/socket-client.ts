@@ -332,8 +332,17 @@ export class NookdSocketClient {
     return this.#request("notes.list_notebooks", {});
   }
 
-  async getNote(params: string | RpcNotesGetParams): Promise<NookdSocketResult> {
-    return this.#request("notes.get", typeof params === "string" ? { id: params } : params);
+  async getNote(
+    params: string | RpcNotesGetParams,
+    options: { readonly negotiate?: boolean; readonly metadataOnly?: boolean } = {},
+  ): Promise<NookdSocketResult> {
+    return this.#request(
+      "notes.get",
+      typeof params === "string" ? { id: params } : params,
+      undefined,
+      options.negotiate !== false,
+      options.metadataOnly === true,
+    );
   }
 
   async createNote(params: RpcNotesCreateParams): Promise<NookdSocketResult> {
@@ -377,11 +386,20 @@ export class NookdSocketClient {
     method: SocketMethod,
     params: SocketParams,
     suppliedId?: string,
+    negotiate = true,
+    metadataOnly = false,
   ): Promise<NookdSocketResult> {
     // The one deadline for this call: the probes and every exchange run under it.
     const deadline = new RequestDeadline(this.#ioTimeoutMs);
     try {
-      const result = await this.#dispatch(method, params, deadline, suppliedId);
+      const result = await this.#dispatch(
+        method,
+        params,
+        deadline,
+        suppliedId,
+        negotiate,
+        metadataOnly,
+      );
       if (!result.ok && result.code === "service_unavailable") this.#protocol = undefined;
       return result;
     } finally {
@@ -394,12 +412,16 @@ export class NookdSocketClient {
     params: SocketParams,
     deadline: RequestDeadline,
     suppliedId?: string,
+    negotiate = true,
+    metadataOnly = false,
   ): Promise<NookdSocketResult> {
     const id = suppliedId ?? generateRequestId();
-    const plan = planRequest(id, method, params);
+    const plan = planRequest(id, method, params, metadataOnly);
     if (plan.kind === "refused") return { ok: false, code: plan.code };
     if (plan.kind === "frame") {
-      if (plan.acceptFrame === undefined) return this.#exchange(id, method, plan.frame, deadline);
+      if (plan.acceptFrame === undefined || !negotiate) {
+        return this.#exchange(id, method, plan.frame, deadline);
+      }
       return this.#readNote(id, method, plan.frame, plan.acceptFrame, deadline);
     }
     let protocol: NookdProtocolVersion | undefined;
@@ -638,11 +660,22 @@ export class RequestDeadline {
  * it, a body up to `REQUEST_BODY_BYTES` is a body-path candidate and anything
  * larger is `too_large` for any daemon.
  */
-function planRequest(id: string, method: SocketMethod, params: SocketParams): RequestPlan {
+function planRequest(
+  id: string,
+  method: SocketMethod,
+  params: SocketParams,
+  metadataOnly = false,
+): RequestPlan {
   let cleanParams: Record<string, unknown>;
   try {
     requireRequestId(id);
     cleanParams = projectRequestParams(method, params, Number.POSITIVE_INFINITY);
+    if (metadataOnly) {
+      if (method !== "notes.get") return { kind: "refused", code: "invalid_request" };
+      // Appended after the closed selector grammar has been projected, so the
+      // selector's own exact-key checks stay exactly as strict.
+      cleanParams = { ...cleanParams, metadataOnly: true };
+    }
   } catch {
     return { kind: "refused", code: "invalid_request" };
   }

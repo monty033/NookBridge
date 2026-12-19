@@ -36,6 +36,7 @@ import {
   type RpcNotesSearchRequest,
   type RpcNotesGetRequest,
   type RpcNotesGetParams,
+  type RpcNotesExplicitPathParams,
   type RpcErrorCode,
   type RpcNotesListNotebooksRequest,
   type RpcNotesStatusRequest,
@@ -182,6 +183,12 @@ export interface RpcHandlerRuntimeLike {
       }>
     | undefined
   >;
+  /**
+   * Decided lock state for one note, from metadata-only readers. Absent on
+   * runtimes that cannot answer without reading content; a metadata-only
+   * `notes.get` then fails closed rather than guessing.
+   */
+  readonly readNoteLockState?: (id: string) => Promise<"locked" | "unlocked">;
   /** Legacy injected runtimes only; the daemon never supplies a startup index. */
   readonly notebookIndex?: NotebookIndex;
   /** Fresh hierarchy used for authorization and authorized-note snapshot validation. */
@@ -427,6 +434,7 @@ export async function handleRpcRequest<T extends RpcRequest>(
             },
             markdownBodyBytes,
             options.requestDeadline,
+            notebookPaths,
           )) as unknown as RpcHandlerResponse<T>;
         }
         const target = exactNotePathInput(structural.request.params);
@@ -459,7 +467,13 @@ export async function handleRpcRequest<T extends RpcRequest>(
         const pathRequest = objectCreate(null) as Record<string, unknown>;
         pathRequest.id = id;
         pathRequest.method = "notes.get";
-        pathRequest.params = objectFreeze(Object.assign(objectCreate(null), { id: resolution.id }));
+        pathRequest.params = objectFreeze(
+          Object.assign(
+            objectCreate(null),
+            { id: resolution.id },
+            structural.request.params.metadataOnly === true ? { metadataOnly: true } : {},
+          ),
+        );
         return (await runNotesGet(
           objectFreeze(pathRequest) as unknown as RpcNotesGetRequest,
           runtime,
@@ -468,6 +482,7 @@ export async function handleRpcRequest<T extends RpcRequest>(
           { note: actual.note, basis: actual.basis, refusal: "not_found" },
           markdownBodyBytes,
           options.requestDeadline,
+          notebookPaths,
         )) as unknown as RpcHandlerResponse<T>;
       }
 
@@ -724,16 +739,23 @@ function validateRequestStructurally(input: unknown, maxContentBytes: number): S
     params = objectCreate(null) as Record<string, unknown>;
     params.query = rawQuery;
   } else if (rawMethod === "notes.get") {
-    if (hasExactKeys(paramKeys, ["id"])) {
+    const metadataOnlyKey = paramKeys.includes("metadataOnly");
+    const selectorKeys = metadataOnlyKey
+      ? paramKeys.filter((key) => key !== "metadataOnly")
+      : paramKeys;
+    if (metadataOnlyKey && rawParams.metadataOnly !== true) {
+      return { kind: "err", code: "invalid_request" };
+    }
+    if (hasExactKeys(selectorKeys, ["id"])) {
       const rawNoteId = readOwnStringField(rawParams, "id");
       if (!isBoundedRpcIdentifier(rawNoteId)) return { kind: "err", code: "invalid_request" };
       params = objectCreate(null) as Record<string, unknown>;
       params.id = rawNoteId;
     } else {
-      const hasPath = hasExactKeys(paramKeys, ["path"]);
+      const hasPath = hasExactKeys(selectorKeys, ["path"]);
       const hasExplicit =
-        hasExactKeys(paramKeys, ["noteTitle"]) ||
-        hasExactKeys(paramKeys, ["notebookPath", "noteTitle"]);
+        hasExactKeys(selectorKeys, ["noteTitle"]) ||
+        hasExactKeys(selectorKeys, ["notebookPath", "noteTitle"]);
       if (!hasPath && !hasExplicit) return { kind: "err", code: "invalid_request" };
       const candidate = rawParams as unknown as RpcNotesDeleteRequest["params"];
       try {
@@ -749,6 +771,7 @@ function validateRequestStructurally(input: unknown, maxContentBytes: number): S
         return { kind: "err", code: "invalid_request" };
       }
     }
+    if (metadataOnlyKey) params.metadataOnly = true;
   } else if (rawMethod === "notes.create") {
     const allowedCreateShapes: ReadonlyArray<ReadonlyArray<string>> = [
       ["title", "content"],
@@ -1760,8 +1783,16 @@ async function runNotesUpdate(
   return buildResultSuccessEnvelope(id, result);
 }
 
-function exactNotePathInput(params: RpcNotesDeleteRequest["params"]): ExactNotePathInput {
-  return "path" in params ? params.path : params;
+function exactNotePathInput(
+  params: RpcNotesDeleteRequest["params"] | RpcNotesGetRequest["params"],
+): ExactNotePathInput {
+  if ("path" in params) return params.path;
+  // `metadataOnly` is a read modifier, not part of the path address.
+  const explicit = params as RpcNotesExplicitPathParams;
+  return {
+    ...(explicit.notebookPath === undefined ? {} : { notebookPath: explicit.notebookPath }),
+    noteTitle: explicit.noteTitle,
+  };
 }
 
 async function runNotesDelete(
@@ -2227,6 +2258,7 @@ async function runNotesGet(
   authorised?: PreAuthorisedNote,
   markdownBodyBytes?: number,
   requestDeadline?: number,
+  notebookPaths?: NotebookPathSource,
 ): Promise<RpcAnyResponseEnvelope> {
   // Path-form requests reach here directly when no settings evaluator is
   // configured (the evaluator branch rewrites them to an id first). Resolve
@@ -2238,6 +2270,19 @@ async function runNotesGet(
     const resolved = await resolveNotesGetPath(request.params, runtime);
     if (!resolved.ok) return buildErrorEnvelope(id, resolved.code);
     noteId = resolved.id;
+  }
+  // Metadata-only read: same authorization basis, no content read and no
+  // projection. Answered before any snapshot so a legacy id-less row is never
+  // handed to core's preProcess.
+  if ((request.params as { metadataOnly?: unknown }).metadataOnly === true) {
+    return runNotesGetMetadataOnly(
+      runtime,
+      id,
+      noteId,
+      authorised,
+      authorised?.refusal ?? "not_found",
+      notebookPaths,
+    );
   }
   let note: Record<string, unknown>;
   let read: BoundedNoteRead;
@@ -2436,7 +2481,7 @@ function normaliseMarkdownBodyBytes(value: unknown): number | undefined {
 }
 
 type BoundedNoteRead = {
-  readonly contentStatus: "ok" | "locked" | "oversize" | "unavailable";
+  readonly contentStatus: "ok" | "locked" | "oversize" | "unavailable" | "metadata";
   readonly contentReason?: "reader_unavailable" | "read_failed";
   readonly markdown?: string;
   readonly markdownBytes?: number;
@@ -2810,6 +2855,74 @@ function readLargeRowSlot(runtime: RpcHandlerRuntimeLike): RpcHandlerRuntimeLike
  * answers `unavailable` without having projected anything, and both answers are
  * built the same way.
  */
+/**
+ * The metadata-only `notes.get` answer (OD7/S1m): the same authorisation and
+ * lock rules as a content read, but no content is read or projected.
+ *
+ * It re-reads the note metadata and re-checks the authorisation basis the
+ * caller was authorised on (when the caller went through note-level
+ * authorisation), then asks the decided lock rule. That rule reads the note,
+ * the content row by id and the vault relations only, so even a legacy id-less
+ * row is never handed to core's `preProcess`.
+ */
+async function runNotesGetMetadataOnly(
+  runtime: RpcHandlerRuntimeLike,
+  id: string,
+  noteId: string,
+  authorised: PreAuthorisedNote | undefined,
+  refusal: "permission_denied" | "not_found",
+  notebookPaths: NotebookPathSource | undefined,
+): Promise<RpcAnyResponseEnvelope> {
+  let note: Record<string, unknown> | undefined;
+  if (authorised !== undefined && notebookPaths !== undefined) {
+    // Same second look the content path takes: the authorisation decision must
+    // still describe the note being answered.
+    const rechecked = await resolveNoteSettingsContext(noteId, runtime, notebookPaths);
+    if (!rechecked.ok) {
+      return buildErrorEnvelope(
+        id,
+        rechecked.code === "service_unavailable" ? "service_unavailable" : refusal,
+      );
+    }
+    if (!sameAuthorisationBasis(authorised.basis, rechecked.basis)) {
+      return buildErrorEnvelope(id, refusal);
+    }
+    note = rechecked.note;
+  } else {
+    const metadataFn = readRuntimeMethod(runtime, "noteMetadata");
+    if (metadataFn === undefined) return buildErrorEnvelope(id, "service_unavailable");
+    let raw: unknown;
+    try {
+      raw = await reflectApply(metadataFn, runtime, [noteId]);
+    } catch {
+      return buildErrorEnvelope(id, refusal);
+    }
+    if (raw === undefined) return buildErrorEnvelope(id, refusal);
+    note = normaliseNoteMetadata(raw);
+    if (note === undefined) return buildErrorEnvelope(id, refusal);
+  }
+
+  const lockFn = readRuntimeMethod(runtime, "readNoteLockState");
+  if (lockFn === undefined) return buildErrorEnvelope(id, "service_unavailable");
+  let lockState: unknown;
+  try {
+    lockState = await reflectApply(lockFn, runtime, [noteId]);
+  } catch {
+    return noteReadEnvelope(id, note, {
+      contentStatus: "unavailable",
+      contentReason: "read_failed",
+    });
+  }
+  if (lockState === "locked") return noteReadEnvelope(id, note, { contentStatus: "locked" });
+  if (lockState !== "unlocked") {
+    return noteReadEnvelope(id, note, {
+      contentStatus: "unavailable",
+      contentReason: "read_failed",
+    });
+  }
+  return noteReadEnvelope(id, note, { contentStatus: "metadata" });
+}
+
 function noteReadEnvelope(
   id: string,
   note: Record<string, unknown>,
@@ -2871,6 +2984,7 @@ function readRuntimeMethod(
     | "status"
     | "listNotebooks"
     | "noteMetadata"
+    | "readNoteLockState"
     | "createNote"
     | "appendNote"
     | "updateNote"

@@ -41,6 +41,13 @@ export interface FakeCoreOptions {
   readonly relationsTo?: (reference: unknown, type: unknown) => unknown;
   /** Drop `content.findByNoteId`, modelling a projection that cannot probe. */
   readonly omitContentFind?: boolean;
+  /**
+   * Add `content.collection.get` (the pure by-id reader) and resolve a content
+   * id through it.  Absent means the projection keeps its legacy lookup.
+   */
+  readonly contentCollectionGet?: (contentId: string) => unknown;
+  /** Observes every `content.findByNoteId` call (the rewrite-triggering read). */
+  readonly onContentFindByNoteId?: (id: string) => void;
   /** Drop the whole `relations` slot, or only its `to` method. */
   readonly omitRelations?: boolean;
   readonly omitRelationsTo?: boolean;
@@ -109,11 +116,25 @@ export function makeFakeCore(options: FakeCoreOptions): object {
       notes: () => searchResults(options.notes.map((note) => note.id)),
       notebooks: () => searchResults([]),
     },
-    ...(options.omitContentFind
+    ...(options.omitContentFind && options.contentCollectionGet === undefined
       ? {}
       : {
           content: {
-            findByNoteId: async (id: string) => byId.get(id)?.content ?? undefined,
+            ...(options.omitContentFind
+              ? {}
+              : {
+                  findByNoteId: async (id: string) => {
+                    options.onContentFindByNoteId?.(id);
+                    return byId.get(id)?.content ?? undefined;
+                  },
+                }),
+            ...(options.contentCollectionGet === undefined
+              ? {}
+              : {
+                  collection: {
+                    get: async (contentId: string) => options.contentCollectionGet!(contentId),
+                  },
+                }),
           },
         }),
     ...(relations === undefined ? {} : { relations }),
