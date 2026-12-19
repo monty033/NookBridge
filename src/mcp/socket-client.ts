@@ -1700,10 +1700,15 @@ function decodeResponseEnvelope(
         resultRecord.contentStatus !== "ok" &&
         resultRecord.contentStatus !== "locked" &&
         resultRecord.contentStatus !== "oversize" &&
-        resultRecord.contentStatus !== "unavailable"
+        resultRecord.contentStatus !== "unavailable" &&
+        resultRecord.contentStatus !== "metadata"
       )
         throw new Error("invalid response");
       if (hasContent !== (resultRecord.contentStatus === "ok")) throw new Error("invalid response");
+      // `metadata` is the metadata-only answer: the daemon's validator allows
+      // it only in the no-content shape, with no Markdown and no reason.
+      if (resultRecord.contentStatus === "metadata" && !hasNoContent)
+        throw new Error("invalid response");
       if (
         hasUnavailableReason &&
         (resultRecord.contentStatus !== "unavailable" ||

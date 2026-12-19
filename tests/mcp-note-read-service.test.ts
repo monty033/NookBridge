@@ -17,6 +17,7 @@ import {
   ScriptedNoteClient,
   noteFailure,
   noteMetadata,
+  noteMetadataOnly,
   noteOk,
   noteStatus,
 } from "./helpers/scripted-note-client.js";
@@ -196,6 +197,17 @@ describe("per-page revalidation (OD7)", () => {
     await service.getNote({ id: ID });
     expect(codeOf(await service.getNote({ id: ID, page: 1 }))).toBe("service_unavailable");
     expect(service.cache.size).toBe(1);
+  });
+
+  it("accepts the daemon's metadata-only revalidation answer", async () => {
+    const note = noteMetadata(ID);
+    const markdown = bigMarkdown();
+    const client = new ScriptedNoteClient([noteOk(note, markdown), noteMetadataOnly(note)]);
+    const service = new NoteReadService({ client });
+    await service.getNote({ id: ID });
+    const payload = payloadOf(await service.getNote({ id: ID, page: 1 }));
+    expect((payload.page as { index: number }).index).toBe(1);
+    expect(client.reads.map((read) => read.metadataOnly)).toEqual([false, true]);
   });
 
   it("serves the next page when the revision is unchanged", async () => {
