@@ -295,6 +295,11 @@ export class NoteReadService {
     if (value.kind !== "note" || !isNoteMetadata(value.note)) {
       return { kind: "error", code: "service_unavailable" };
     }
+    // Only the per-page revalidation asks for a metadata-only answer. A
+    // content read that gets one has nothing to serve or measure.
+    if (value.contentStatus === "metadata") {
+      return { kind: "error", code: "service_unavailable" };
+    }
     if (value.contentStatus === "locked" || value.note.locked === true) {
       return {
         kind: "result",
@@ -367,6 +372,11 @@ export class NoteReadService {
     if (!result.ok) return { kind: "error", code: result.code };
     const value = result.envelope.result;
     if (value.kind !== "note" || !isNoteMetadata(value.note)) {
+      return { kind: "error", code: "service_unavailable" };
+    }
+    // Only the per-page revalidation asks for a metadata-only answer; a
+    // negotiated content fetch that gets one has no content to cache.
+    if (value.contentStatus === "metadata") {
       return { kind: "error", code: "service_unavailable" };
     }
     if (value.contentStatus === "locked" || value.note.locked === true) {

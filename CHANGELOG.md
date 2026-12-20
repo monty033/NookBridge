@@ -195,6 +195,15 @@ release entries describe the supported boundary at the time of the release.
 
 ### Fixed
 
+- A paged MCP read no longer fails after its per-page check. The daemon's
+  metadata-only `notes.get` answers `contentStatus: "metadata"` with no content
+  fields, and the MCP client's note decoder rejected that answer as an invalid
+  response, so every `notesnook_get_note` page of a note over 64 KiB answered
+  `service_unavailable` once the revalidation ran. The decoder now admits
+  `metadata` only in the no-content shape the daemon's own validator allows
+  (no Markdown, no content reason), and only the per-page revalidation path may
+  consume it: a content read that receives one fails closed instead of treating
+  it as a note.
 - A stale single-instance lock left by an unclean stop (SIGKILL, OOM kill,
   power loss, or a host restart) no longer blocks every later nookd start:
   the lock now records the holder's PID, kernel boot ID and process start
