@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { performance } from "node:perf_hooks";
 import process from "node:process";
-import { clearInterval, setInterval } from "node:timers";
+import { clearInterval, setInterval, setTimeout } from "node:timers";
 
 import { SqliteDialect } from "@streetwriters/kysely";
 import Database from "better-sqlite3-multiple-ciphers";
@@ -163,6 +163,9 @@ interface Sample {
   readonly wallMs: number;
   readonly maxLagMs: number;
   readonly peakRssMiB: number;
+  /** Round-trip of a small `notesnook_status` issued while the write ran. */
+  readonly midWriteReadMs: number;
+  readonly midWriteReadCode: string;
   readonly code: string;
   readonly failure: string | undefined;
 }
@@ -262,6 +265,25 @@ describe.skipIf(!MEASURE)("unbounded write measurements", () => {
   ): Promise<{ sample: Sample; answer: Record<string, unknown> }> {
     const startedAt = performance.now();
     const monitor = startMonitor();
+    // A small read issued while the write runs: its latency is what another
+    // request (Hermes read, status, sync) would experience. The event loop is
+    // blocked by the write, so the timer itself fires late; that is measured.
+    let probing = true;
+    let midWriteReadMs = 0;
+    let midWriteReadCode = "not-run";
+    const probe = (async () => {
+      while (probing) {
+        const probeStarted = performance.now();
+        try {
+          const read = payload(await mcp.callTool("notesnook_status", {}));
+          midWriteReadCode = typeof read.code === "string" ? read.code : "ok";
+        } catch {
+          midWriteReadCode = "threw";
+        }
+        midWriteReadMs = Math.max(midWriteReadMs, Math.round(performance.now() - probeStarted));
+        await new Promise((resolveTimer) => setTimeout(resolveTimer, 20));
+      }
+    })();
     let code = "ok";
     let failure: string | undefined;
     let answer: Record<string, unknown> = {};
@@ -272,9 +294,22 @@ describe.skipIf(!MEASURE)("unbounded write measurements", () => {
       code = "threw";
       failure = `${(error as Error).name}: ${(error as Error).message}`;
     }
+    probing = false;
+    await probe;
     const wallMs = Math.round(performance.now() - startedAt);
     const { maxLagMs, peakRssMiB } = monitor.stop();
-    const sample = { sizeMiB, shape, operation, wallMs, maxLagMs, peakRssMiB, code, failure };
+    const sample = {
+      sizeMiB,
+      shape,
+      operation,
+      wallMs,
+      maxLagMs,
+      peakRssMiB,
+      midWriteReadMs,
+      midWriteReadCode,
+      code,
+      failure,
+    };
     samples.push(sample);
     process.stdout.write(`MEASURE ${JSON.stringify(sample)}\n`);
     return { sample, answer };

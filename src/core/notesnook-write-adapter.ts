@@ -73,7 +73,7 @@ import {
   parseNoteDocumentMarkdown,
   serializeNoteDocumentMarkdown,
 } from "./note-document-markdown.js";
-import type { NoteBlock } from "./note-document.js";
+import type { NoteBlock, NoteDocumentV1 } from "./note-document.js";
 import { classifyMarkdownVersionClaim } from "./note-document-version-claim.js";
 import { noteHtmlReadonlyMarkdown } from "./note-html-readonly-markdown.js";
 import { ADMISSION_ROW_BYTES, WRITE_TRANSPORT_BYTES } from "./size-limits.js";
@@ -918,7 +918,7 @@ export class NotesnookWriteAdapter {
       let effectiveListKind = plan.listKind;
       let currentListKinds: ReadonlySet<NotesnookListKind> = new Set();
       let soleCurrentListKind: NotesnookListKind | undefined;
-      let currentVersionedMarkdown: string | undefined;
+      let currentDocument: NoteDocumentV1 | undefined;
       if (!overStoredGate) {
         try {
           // A write decodes the row it replaces; the read path's default
@@ -935,10 +935,10 @@ export class NotesnookWriteAdapter {
           if (effectiveListKind === undefined) {
             effectiveListKind = soleCurrentListKind;
           }
-          // The exact body `notes.get` projects for a headerless echo.  Built
-          // once so the update can be proven byte-identical instead of being
-          // re-encoded through a writer with a different HTML shape.
-          currentVersionedMarkdown = serializeNoteDocumentMarkdown(current.document);
+          // Kept for the echo checks in the content branch: projecting the
+          // document is O(note) with a large constant, so it is done there
+          // only when the caller's text could actually be that echo.
+          currentDocument = current.document;
         } catch {
           // A malformed or non-native preimage has no readable kind or exact
           // projection.  The strict legacy checks below still run before any
@@ -987,26 +987,29 @@ export class NotesnookWriteAdapter {
             // Continue through the existing strict content checks in that case.
           }
         }
-        const headerlessEcho =
+        // The exact body `notes.get` projects for a headerless echo. Built
+        // only when the caller's text could possibly be that echo: the full
+        // projection is O(note) with a large constant, and a comparison that
+        // already diverged at the first block can never match. This is an
+        // exact pre-test, not a bound: any real echo passes it.
+        let currentVersionedMarkdown: string | undefined;
+        if (
           !isReadOnlyProjectionEcho &&
           plan.listKind === undefined &&
+          currentDocument !== undefined &&
+          versionedEchoMayMatch(currentDocument, newContent)
+        ) {
+          try {
+            currentVersionedMarkdown = serializeNoteDocumentMarkdown(currentDocument);
+          } catch {
+            // An unrepresentable document has no exact projection; the strict
+            // checks below still run before any mutation.
+          }
+        }
+        const headerlessEcho =
           currentVersionedMarkdown !== undefined
             ? headerlessVersionedEcho(newContent, currentVersionedMarkdown)
             : null;
-        if (headerlessEcho === "trimmed") {
-          // The exact body is only truncated by its final newline.  Writing
-          // the legacy encoding would change the stored shape, and silently
-          // adding a newline would not return the body the caller sent.
-          //
-          // This stays `unsupported_content`: a dedicated code would have to
-          // be threaded through the closed RPC/MCP/CLI vocabulary for one
-          // narrow refusal, and `invalid_input` would conflate a canonical
-          // body rejection with command-shape validation.
-          throw adapterError(
-            "unsupported_content",
-            "Notesnook write adapter: versioned body is not byte-identical",
-          );
-        }
         const claimsVersionedFormat =
           !isReadOnlyProjectionEcho &&
           headerlessEcho === null &&
@@ -1026,7 +1029,12 @@ export class NotesnookWriteAdapter {
           headerlessEcho === null &&
           !claimsVersionedFormat &&
           (headerlessSources.length > 0 || HEADERLESS_DIRECTIVE.test(newContent));
-        if (isReadOnlyProjectionEcho || headerlessEcho === "exact") {
+        // `trimmed` is the same body with its final newline removed. It is
+        // kept as a retention, not a refusal: a trailing newline is not a
+        // content difference, and refusing a write the caller just read back
+        // was a note-size-shaped refusal (the larger the note, the more
+        // likely the round trip trims). Owner ruling: never refuse for that.
+        if (isReadOnlyProjectionEcho || headerlessEcho !== null) {
           // The caller returned bytes the reader just produced; retain the
           // stored document verbatim.  This also preserves data-block-id and
           // list-item `<p>` wrappers the legacy codec would rewrite.  Echo is
@@ -2129,6 +2137,29 @@ function headerlessVersionedCandidates(content: string): readonly string[] {
  * be written back byte-identically and is therefore refused.  `null` is any
  * other body.
  */
+/**
+ * Whether `content` could equal the headerless projection of `document`.
+ *
+ * Exact pre-test for {@link headerlessVersionedEcho}: a full match requires
+ * the candidate to start with the projection's first block (the projection is
+ * the header, then the blocks joined in order). Rendering one block is cheap;
+ * rendering the whole document is what this avoids. A single-block document
+ * is not pre-tested because the trimmed comparison can cut into its only block.
+ * Any doubt (a refusal, an empty first block) answers `true` and the caller
+ * does the full work.
+ */
+function versionedEchoMayMatch(document: NoteDocumentV1, content: string): boolean {
+  if (document.blocks.length <= 1) return true;
+  try {
+    const first = serializeNoteDocumentMarkdown({ version: 1, blocks: [document.blocks[0]!] });
+    const body = first.slice(NOTE_DOCUMENT_MARKDOWN_HEADER.length + 1, -1);
+    if (body.length === 0) return true;
+    return content.startsWith(body) || content.startsWith(`\n${body}`);
+  } catch {
+    return true;
+  }
+}
+
 function headerlessVersionedEcho(
   content: string,
   versionedMarkdown: string,

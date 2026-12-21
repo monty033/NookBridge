@@ -2770,7 +2770,10 @@ nookbridge-format: 1
     expect(stored.data).toBe(native);
   });
 
-  it("refuses a headerless versioned echo whose trailing newline was trimmed", async () => {
+  it("keeps a headerless versioned echo whose trailing newline was trimmed", async () => {
+    // Owner ruling (unbounded writes): a trailing newline is not a content
+    // difference, and refusing the write was a note-size-shaped refusal (a
+    // larger note is more likely to round-trip without its final newline).
     const { adapter, database, note, stored } = setupListNote("task-list");
     const before = readListMarkdown(stored, note);
     const body = before.slice(NOTE_DOCUMENT_MARKDOWN_HEADER.length).replace(/\n$/, "");
@@ -2778,16 +2781,13 @@ nookbridge-format: 1
     expect(body.endsWith("\n")).toBe(false);
     const originalData = stored.data;
 
-    expect(
-      await codeOfAsync(() =>
-        adapter.updateNote({
-          id: NOTE_ID,
-          expectedRevision: revisionToken(NOTE_ID, note.dateEdited),
-          patch: { content: body },
-        }),
-      ),
-    ).toBe("unsupported_content");
-    expect(database.calls.contentUpdate).toHaveLength(0);
+    const result = await adapter.updateNote({
+      id: NOTE_ID,
+      expectedRevision: revisionToken(NOTE_ID, note.dateEdited),
+      patch: { content: body },
+    });
+    expect(result.appliedFields).toEqual(["content"]);
+    expect(database.calls.contentUpdate).toHaveLength(1);
     expect(stored.data).toBe(originalData);
   });
 

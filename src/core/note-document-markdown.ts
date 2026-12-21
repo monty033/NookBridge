@@ -21,7 +21,7 @@
 import { Buffer } from "node:buffer";
 import { types } from "node:util";
 import { URL } from "node:url";
-import { DOCUMENT_MARKDOWN_BYTES } from "./size-limits.js";
+import { DOCUMENT_MARKDOWN_BYTES, WRITE_TRANSPORT_BYTES } from "./size-limits.js";
 import {
   NoteDocumentError,
   isNoteDocumentError,
@@ -100,7 +100,10 @@ function snapshot(value: unknown): unknown {
   let count = 0;
   let size = 0;
   function visit(v: unknown, depth: number): unknown {
-    if (++count > 200_000) fail("oversize_document");
+    // A count can never exceed the byte count of the value it walks, so the
+    // write transport is a ceiling this guard cannot bind below (owner ruling:
+    // no note-size rule stricter than Notesnook's).
+    if (++count > WRITE_TRANSPORT_BYTES) fail("oversize_document");
     if (typeof v === "string") {
       clean(v);
       size += bytes(v);
@@ -115,7 +118,7 @@ function snapshot(value: unknown): unknown {
     if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) fail();
     active.add(v);
     const descriptors = Object.getOwnPropertyDescriptors(v);
-    if (Reflect.ownKeys(descriptors).length > 200_000) fail("oversize_document");
+    if (Reflect.ownKeys(descriptors).length > WRITE_TRANSPORT_BYTES) fail("oversize_document");
     const out: Record<string, unknown> | unknown[] = array
       ? []
       : (Object.create(null) as Record<string, unknown>);
