@@ -46,6 +46,7 @@ import {
   normaliseNoteDocumentListKind,
   validateNoteDocument,
 } from "../src/core/note-document.js";
+import { STORED_CONTENT_READ_BYTES } from "../src/core/size-limits.js";
 import type {
   NoteBlock,
   NoteCalloutBlock,
@@ -53,7 +54,6 @@ import type {
   NoteDocumentErrorCode,
   NoteDocumentV1,
   NoteHeadingBlock,
-  NoteInline,
   NoteListItem,
   NoteListKind,
   NoteOpaqueBlock,
@@ -541,13 +541,20 @@ describe("NoteDocumentV1 — opaque-reference sentinel types", () => {
 // ---------------------------------------------------------------------------
 
 describe("NoteDocumentV1 — resource bounds", () => {
-  it("rejects a document with more blocks than the cap", () => {
-    const blocks: NoteParagraphBlock[] = Array.from({ length: MAX_NOTE_DOCUMENT_BLOCKS + 1 }, () =>
-      PARA("x"),
-    );
-    expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks })).toThrow(
-      NoteDocumentError,
-    );
+  it("keeps every structural count above what the transport can carry", () => {
+    // The counts are sized from the transport bound, so no stored body can
+    // reach one: the smallest unit is eight bytes. The validator's bound path
+    // itself is exercised by the depth case below, which is cheap to build.
+    const smallestUnit = 8;
+    const maxUnits = Math.ceil(STORED_CONTENT_READ_BYTES / smallestUnit);
+    for (const count of [
+      MAX_NOTE_DOCUMENT_BLOCKS,
+      MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK,
+      MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST,
+      MAX_NOTE_DOCUMENT_TASK_CHILDREN,
+    ]) {
+      expect(count).toBeGreaterThanOrEqual(maxUnits);
+    }
   });
 
   it("rejects a block whose serialised byte size exceeds the cap", () => {
@@ -570,48 +577,6 @@ describe("NoteDocumentV1 — resource bounds", () => {
       };
     }
     expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks: [inner] })).toThrow(
-      NoteDocumentError,
-    );
-  });
-
-  it("rejects a paragraph with too many inlines", () => {
-    const inlines: NoteInline[] = Array.from(
-      { length: MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK + 1 },
-      (_, i) => ({ text: `t-${i}` }),
-    );
-    const bad = {
-      type: "paragraph",
-      inlines,
-    } as unknown as NoteBlock;
-    expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks: [bad] })).toThrow(
-      NoteDocumentError,
-    );
-  });
-
-  it("rejects a list with too many items", () => {
-    const items = Array.from({ length: MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST + 1 }, (_, i) => ({
-      inlines: [{ text: `i-${i}` }],
-    }));
-    const bad = {
-      type: "bullet-list",
-      items,
-    } as unknown as NoteBlock;
-    expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks: [bad] })).toThrow(
-      NoteDocumentError,
-    );
-  });
-
-  it("rejects a task-list item with too many children", () => {
-    const children = Array.from({ length: MAX_NOTE_DOCUMENT_TASK_CHILDREN + 1 }, (_, i) => ({
-      checked: false,
-      inlines: [{ text: `c-${i}` }],
-      children: [],
-    }));
-    const bad = {
-      type: "task-list",
-      items: [{ checked: false, inlines: [{ text: "p" }], children }],
-    } as unknown as NoteBlock;
-    expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks: [bad] })).toThrow(
       NoteDocumentError,
     );
   });

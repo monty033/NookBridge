@@ -511,9 +511,11 @@ describe("native span scan", () => {
       expect(whole.take().deferred).toBe(tolerated);
       // The wrapper has no block work of its own, so it settles the fault here.
       expect(reasonOf(() => scanNativeSpans(html, 4))).toBe(tolerated);
-      // The decoder settles the same tolerated fault: at the transport-bound
-      // caps the list no longer trips a validator bound first.
-      expect(reasonOf(() => decodeNoteDocumentNative(envelope(html), BINDING))).toBe(tolerated);
+      // The decoder refuses more severely, on the block work the scan does not
+      // do; the scan must still hand its tolerated fault on rather than raise it.
+      expect(reasonOf(() => decodeNoteDocumentNative(envelope(html), BINDING))).toBe(
+        "document_bounds_exceeded",
+      );
     }
   });
 

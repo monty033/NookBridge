@@ -376,10 +376,10 @@ describe("span-by-span decode", () => {
     }
   });
 
-  it("does not re-fold a formerly offending container at the transport-bound caps", () => {
-    // The retry exists for a block that trips its own validator bound. The
-    // caps now equal the transport bound, so this callout decodes whole and
-    // keeps its text; every budget agrees with it.
+  it("retries a container that trips its own bound inside its span", () => {
+    // The tuned list fixture from native-chunked-decode: the retry is reachable
+    // when a container's serialized form crosses its block cap only with its
+    // minted text included.
     const listCallout =
       `<div data-type="callout" data-variant="info">` +
       `<ul>${"<li>x</li>".repeat(310_500)}</ul>${tallPreserved().repeat(3)}</div>`;
@@ -389,8 +389,8 @@ describe("span-by-span decode", () => {
     for (const spanTokens of [128, Number.POSITIVE_INFINITY]) {
       const run = bySpan(env, { spanTokens });
       expect(print(run.document), `@${spanTokens}`).toBe(print(reference));
-      expect(run.retried, `@${spanTokens}`).toBe(false);
-      expect(compareChunkedProjection(env, binding, { spanTokens }).retried).toBe(false);
+      expect(run.retried, `@${spanTokens}`).toBe(true);
+      expect(compareChunkedProjection(env, binding, { spanTokens }).retried).toBe(true);
     }
   }, 60_000);
 

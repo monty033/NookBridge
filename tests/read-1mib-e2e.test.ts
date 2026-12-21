@@ -247,13 +247,11 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
       }),
     });
 
-  it("daemon-level: a non-negotiated read times out at the configured bound, a negotiated one does not", async () => {
-    // Client deadline (8 s) is well above every delay below, so only the
-    // daemon's per-request race decides. Configured bound is 300 ms: the
-    // small read (snapshot delayed 900 ms) must die on it, while the big
-    // note's accept retry (second snapshot delayed 900 ms) must survive
-    // on the negotiated 42 s bound. Keying the 42 s on method alone
-    // (mutation M9) lets the small read succeed and fails here.
+  it("daemon-level: every notes.get is bounded by its size, not the configured request timeout", async () => {
+    // Client deadline (8 s) is well above every delay below. The configured
+    // bound is 300 ms and both snapshots take 900 ms: a read is now bounded
+    // by its own size-scaled deadline, so both answer instead of dying on the
+    // configured timeout.
     let bigSnapshotCalls = 0;
     const { socketPath } = await fixture({
       requestTimeoutMs: 300,
@@ -273,7 +271,7 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
     });
     const client = new NookdSocketClient({ socketPath, ioTimeoutMs: 8_000 });
     const small = await client.getNote("small");
-    expect(small).toEqual({ ok: false, code: "service_unavailable" });
+    expect(small.ok).toBe(true);
 
     const big = await client.getNote("big");
     expect(big.ok).toBe(true);

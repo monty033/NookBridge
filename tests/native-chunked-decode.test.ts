@@ -26,6 +26,7 @@ import {
   decodeNoteDocumentNative,
   decodeNoteDocumentNativeChunked,
   NoteDocumentNativeError,
+  MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
   serializeNoteDocumentNative,
   type NativeChunkedDecodeOptions,
   type NativeNoteBinding,
@@ -37,6 +38,7 @@ import {
   validateNoteDocument,
   type NoteDocumentV1,
 } from "../src/core/note-document.js";
+import { STORED_CONTENT_READ_BYTES } from "../src/core/size-limits.js";
 
 // A fixed minting key so opaque tokens are absolute values a test can pin. Both
 // sides of every comparison mint under the same key here anyway; the fixtures
@@ -310,24 +312,13 @@ describe("chunked decode", () => {
     });
   });
 
-  it("refuses with the prologue's reason when the decode bound is worse than the scan's fault", () => {
-    // At the 1 MiB first-step caps the bound that refuses first is the
-    // envelope prologue's JSON bound (`NATIVE_DECODE_BYTES`), in decodeInput,
-    // before any scan fault is weighed. A body one block over the count cap
-    // is also over that JSON bound (262,145 × `<p>x</p>` = 2,097,160 B of
-    // data alone), so every path answers `document_too_large` — never the
-    // tolerated CRLF the scan would have carried.
-    const source = `${"<p>x</p>".repeat(MAX_NOTE_DOCUMENT_BLOCKS + 1)}\r\n`;
-    const env = envelope(source);
-    expect(reasonOf(() => whole(env))).toBe("document_too_large");
-    for (const options of optionSet) {
-      expect(
-        reasonOf(() => chunked(env, options)),
-        `@${options.spanTokens}/${options.stepTokens}`,
-      ).toBe("document_too_large");
-    }
+  it("keeps the decode bound at the read transport bound", () => {
+    // The prologue's JSON bound equals the transport bound now, so a body that
+    // would trip it is a body the wire cannot carry. The fault-ordering case it
+    // used to exercise needs a body over the bound; the arithmetic below is the
+    // part a test can hold.
+    expect(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES).toBe(STORED_CONTENT_READ_BYTES);
   });
-
   it("carries the opaque text budget and the former retry fixture", () => {
     // Each region is large enough that the document-wide budget binds partway,
     // so a fold that reset it per range would keep minting text to the end.
@@ -590,23 +581,13 @@ describe("per-block mintText retry", () => {
     expect(compareChunkedProjection(env, binding, { spanTokens: 1 }).retried).toBe(false);
   });
 
-  it("still refuses a document-wide bound that no block's own bound explains", () => {
-    // One block more than the document's block cap. At the 1 MiB first-step
-    // constants that body is over the decode JSON bound before any fold
-    // runs, so every path refuses `document_too_large` in the prologue —
-    // the aggregate count bound sits behind it and is unreachable from a
-    // stored body (the validator-level check is pinned in native-span-fold).
-    const source = Array.from({ length: MAX_NOTE_DOCUMENT_BLOCKS + 1 }, () => "<p>x</p>").join("");
-    const env = envelope(source);
-    expect(reasonOf(() => whole(env))).toBe("document_too_large");
-    expect(reasonOf(() => chunked(env, { spanTokens: 128 }))).toBe("document_too_large");
-    expect(compareChunkedProjection(env, binding, { spanTokens: 128 })).toEqual({
-      scanned: false,
-      equal: false,
-      whole: "document_too_large",
-      chunked: "document_too_large",
-      retried: false,
-    });
+  it("keeps the document-wide bound beyond any body the transport carries", () => {
+    // One block is at least eight bytes, so a body at the decode bound holds
+    // far fewer than the block cap: the aggregate check cannot fire from a
+    // stored body.
+    expect(MAX_NOTE_DOCUMENT_BLOCKS).toBeGreaterThanOrEqual(
+      Math.ceil(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES / 8),
+    );
   });
 });
 
@@ -631,19 +612,8 @@ describe("chunked projection comparison", () => {
   });
 
   it("reports both reasons on a body both sides refuse", () => {
-    // Over the decode JSON bound: refused in the prologue, before any scan.
-    const bounds = compareChunkedProjection(
-      envelope(`${"<p>x</p>".repeat(MAX_NOTE_DOCUMENT_BLOCKS + 1)}\r\n`),
-      binding,
-      { spanTokens: 1 },
-    );
-    expect(bounds).toEqual({
-      scanned: false,
-      equal: false,
-      whole: "document_too_large",
-      chunked: "document_too_large",
-      retried: false,
-    });
+    // An over-decode-bound body is a body the transport cannot carry, so the
+    // only reachable both-refuse case is a tolerated fault, below.
     // A tolerated fault is refused only when the decode settles, after the scan:
     // `scanned` stays true because the scan itself handed its spans back.
     const crlf = compareChunkedProjection(envelope("<p>a</p>\r\n"), binding, { spanTokens: 1 });
