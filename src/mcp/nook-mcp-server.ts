@@ -120,8 +120,14 @@ export const NOOK_MCP_MAX_QUERY_BYTES = MCP_QUERY_BYTES;
 export const NOOK_MCP_MAX_CONTENT_BYTES = WRITE_TRANSPORT_BYTES;
 /** The read selector's title bound: unchanged by the write ruling. */
 export const NOOK_MCP_MAX_TITLE_BYTES = RPC_TITLE_BYTES;
-/** The write title bound: the transport, because a title has no smaller rule. */
-export const NOOK_MCP_MAX_WRITE_TITLE_BYTES = WRITE_TRANSPORT_BYTES;
+/**
+ * The write title bound: the single frame that carries it.
+ *
+ * A title never uses the declared-body path (only content and
+ * markdownFragment do), so the 64 KiB RPC frame is the real maximum. This is
+ * framing, not a title rule: no smaller title limit exists.
+ */
+export const NOOK_MCP_MAX_WRITE_TITLE_BYTES = RPC_FRAME_BYTES;
 export const NOOK_MCP_MAX_IDENTIFIER_BYTES = RPC_IDENTIFIER_BYTES;
 export const NOOK_MCP_MAX_TAGS = 16;
 export const NOOK_MCP_MAX_REVISION_BYTES = 36;

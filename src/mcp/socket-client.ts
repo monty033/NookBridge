@@ -65,12 +65,12 @@ import {
 } from "../core/notesnook-write-list-intent.js";
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "../service/service-abuse-bounds.js";
 import {
+  MARKDOWN_CODEC_STORED_BYTES,
   NEGOTIATED_READ_REQUEST_TIMEOUT_MS,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   RPC_RESPONSE_BYTES,
   SIZE_SCALED_PROCESSING_BYTES_PER_MS,
-  WRITE_TRANSPORT_BYTES,
   scaleDeadlineForBytes,
 } from "../core/size-limits.js";
 
@@ -568,12 +568,12 @@ export class NookdSocketClient {
         await Promise.race([writeAll(socket, body), deadline.expired]);
         // The reply's byte count can exceed the single-frame cap but is not
         // `body.byteLength`: an update reports the stored document it wrote,
-        // which may be larger than the Markdown sent. Owner ruling: these are
-        // accounting counts, not content, so a safe integer is the only bound
-        // they need.
+        // which may be larger than the Markdown sent. Owner ruling: it is
+        // accounting metadata, bounded by the write codec's own allocation
+        // guard rather than by a content cap.
         const response = decodeResponseFrame(await Promise.race([reply, deadline.expired]), {
           method,
-          resultContentBytes: Number.MAX_SAFE_INTEGER,
+          resultContentBytes: MARKDOWN_CODEC_STORED_BYTES,
         });
         if (response === undefined) return { ok: false, code: "service_unavailable" };
         return mapResponseEnvelope(response, id);
@@ -858,7 +858,7 @@ function projectRequestParams(
     if (
       typeof title !== "string" ||
       title.length === 0 ||
-      Buffer.byteLength(title, "utf8") > WRITE_TRANSPORT_BYTES ||
+      Buffer.byteLength(title, "utf8") > STAGE5_RPC_LIMITS.maxFrameBytes ||
       hasControlCharacter(title) ||
       typeof content !== "string" ||
       content.length === 0 ||
@@ -1106,8 +1106,9 @@ function snapshotUpdatePatch(
     if (key === "tags") {
       output[key] = snapshotUpdateTags(raw);
     } else if (key === "title") {
-      // Owner ruling: no title-size rule below Notesnook. The frame is the bound.
-      output[key] = requireBoundedSocketString(raw, WRITE_TRANSPORT_BYTES, false);
+      // Owner ruling: no title-size rule below Notesnook. A title never uses
+      // the body path, so the frame is the bound.
+      output[key] = requireBoundedSocketString(raw, STAGE5_RPC_LIMITS.maxFrameBytes, false);
     } else if (key === "content") {
       output[key] = requireBoundedSocketString(raw, contentCap, false, true);
     } else if (key === "notebookId") {

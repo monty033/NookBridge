@@ -721,6 +721,46 @@ describe("write pre-reads under the transport ceiling", () => {
     expect(raw).toBe(base);
     expect(raw).not.toBe("too_large");
   }, 120_000);
+
+  it("pre-reads an id-less row by id without core's rewrite-and-persist", async () => {
+    // The raw by-id pre-read must not run core's `preProcess`, which inserts
+    // block ids and persists the enlarged row (#366). The write is made to
+    // fail after the pre-read (a codec that refuses), so nothing but the
+    // pre-read could have touched the row.
+    const core = await bootCore();
+    const noteId = await seedIdlessRow(core.db, "flat");
+    const original = (await core.db
+      .sql()
+      .selectFrom("content")
+      .select(["data", "dateModified"])
+      .where("noteId", "==", noteId)
+      .executeTakeFirstOrThrow()) as { data: string; dateModified: number };
+    const adapter = createNotesnookWriteAdapter({
+      source: realWriteSeam(core.db, { rawReader: true }),
+      codec: {
+        ...DETERMINISTIC_MARKDOWN_CODEC,
+        appendMarkdownToStoredContent: () => {
+          throw new Error("stop before mutation");
+        },
+      },
+    });
+    const current = (await core.db.notes.note(noteId)) as unknown as { dateEdited: number };
+    await expect(
+      adapter.appendNote({
+        id: noteId,
+        markdownFragment: "appended paragraph\n",
+        expectedRevision: revisionOf(current.dateEdited, noteId),
+      }),
+    ).rejects.toMatchObject({ code: "unsupported_content" });
+    const after = (await core.db
+      .sql()
+      .selectFrom("content")
+      .select(["data", "dateModified"])
+      .where("noteId", "==", noteId)
+      .executeTakeFirstOrThrow()) as { data: string; dateModified: number };
+    expect(after).toEqual(original);
+    expect(core.updates()).toBe(0);
+  }, 120_000);
 });
 
 const PEER = Object.freeze({ uid: 1000, gid: 1000, groups: [] });

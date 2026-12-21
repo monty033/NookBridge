@@ -85,7 +85,7 @@
       "title": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 268435456
+        "maxLength": 65536
       },
       "content": {
         "type": "string",
@@ -154,7 +154,7 @@
           "title": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 268435456
+            "maxLength": 65536
           },
           "content": {
             "type": "string",

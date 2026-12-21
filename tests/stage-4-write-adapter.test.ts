@@ -40,7 +40,10 @@ import {
 } from "../src/core/notesnook-write-codec.js";
 import { noteHtmlReadonlyMarkdown } from "../src/core/note-html-readonly-markdown.js";
 import { snapshotFrom } from "./helpers/note-snapshot.js";
-import { decodeNoteDocumentNative } from "../src/core/note-document-native.js";
+import {
+  decodeNoteDocumentNative,
+  serializeNoteDocumentNative,
+} from "../src/core/note-document-native.js";
 import type * as NativeModule from "../src/core/note-document-native.js";
 import type * as ReadonlyMarkdownModule from "../src/core/note-html-readonly-markdown.js";
 
@@ -2789,6 +2792,46 @@ nookbridge-format: 1
     expect(result.appliedFields).toEqual(["content"]);
     expect(database.calls.contentUpdate).toHaveLength(1);
     expect(stored.data).toBe(originalData);
+  });
+
+  it("retains a trimmed headerless echo instead of re-encoding native metadata away", async () => {
+    // Owner ruling: a trailing newline is not a content difference. This pins
+    // the RETENTION branch, not merely the outcome: a titled task list cannot
+    // be re-encoded by the legacy codec without losing its native title, so a
+    // mutation that only treats "exact" as an echo would refuse or rewrite.
+    const binding = {
+      noteId: NOTE_ID,
+      revision: revisionToken(NOTE_ID, 1_700_000_000_000),
+    };
+    const native = serializeNoteDocumentNative(
+      {
+        version: 1,
+        blocks: [
+          {
+            type: "task-list",
+            kind: "task-list",
+            title: "Native title",
+            items: [{ checked: false, inlines: [{ text: "one" }], children: [] }],
+          },
+        ],
+      },
+      { binding },
+    ).data;
+    const { adapter, database, note, stored } = setupRawNote(native);
+    const before = readListMarkdown(stored, note);
+    const body = before.slice(NOTE_DOCUMENT_MARKDOWN_HEADER.length).replace(/\n$/, "");
+    expect(body.endsWith("\n")).toBe(false);
+
+    const result = await adapter.updateNote({
+      id: NOTE_ID,
+      expectedRevision: revisionToken(NOTE_ID, note.dateEdited),
+      patch: { content: body },
+    });
+
+    expect(result.appliedFields).toEqual(["content"]);
+    expect(database.calls.contentUpdate).toHaveLength(1);
+    // Retention wrote back exactly the stored row.
+    expect(stored.data).toBe(native);
   });
 
   it("accepts the full returned body unchanged for a fenced list", async () => {

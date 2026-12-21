@@ -2107,6 +2107,42 @@ const MARKDOWN_LIMIT_ERRORS: ReadonlySet<NoteDocumentErrorCode> = new Set([
 ]);
 
 /**
+ * Text the Markdown grammar represents by construction.
+ *
+ * Deliberately tiny: only printable ASCII, starting and ending with something
+ * that is not whitespace, and containing nothing Markdown can read as syntax.
+ * Any other text - any JS whitespace (a paragraph line starting with it is
+ * refused by the parser, and U+2028/U+2029 break a heading line), any
+ * non-ASCII, any Markdown-significant character, any mark, any line break -
+ * runs the full round-trip probe. Being wrong here loses data, so the answer
+ * is "trivial" only when it is obvious.
+ */
+const TRIVIAL_TEXT = /^[A-Za-z0-9](?:[A-Za-z0-9 .,;:'"()?!]*[A-Za-z0-9.,;:'"()?!])?$/;
+
+function isTrivialText(text: string): boolean {
+  if (!TRIVIAL_TEXT.test(text)) return false;
+  // A digit run followed by an ordered-list marker begins a list block.
+  if (/^\d{1,9}[.)] /.test(text)) return false;
+  return true;
+}
+
+/**
+ * Shapes the Markdown grammar represents by construction, so the per-block
+ * round-trip probe can be skipped.
+ *
+ * Only a plain paragraph or heading is listed, with at least one inline, no
+ * marks, and every run trivial ({@link isTrivialText}). Anything richer still
+ * runs the probe.
+ */
+function isTriviallyRepresentable(block: NoteBlock): boolean {
+  if (block.type !== "paragraph" && block.type !== "heading") return false;
+  if (block.inlines.length === 0) return false;
+  return block.inlines.every(
+    (run) => (run.marks === undefined || run.marks.length === 0) && isTrivialText(run.text),
+  );
+}
+
+/**
  * A native block is only modelled when the public Markdown interchange can
  * represent it losslessly. A safe native shape outside that grammar stays as
  * one opaque reference instead of making the whole note fall back.
@@ -2122,28 +2158,6 @@ const MARKDOWN_LIMIT_ERRORS: ReadonlySet<NoteDocumentErrorCode> = new Set([
  * decoder's own bounded opaque-text retry is a different mechanism, triggered
  * only by a native `document_bounds_exceeded`.
  */
-/**
- * Shapes the Markdown grammar represents by construction, so the per-block
- * round-trip probe can be skipped.
- *
- * Only a plain paragraph or heading is listed: at least one inline, no marks
- * and no line break, and no text that the versioned block grammar would read
- * as a block starter when a parser sees it at the beginning of a line. Escaping
- * is total for such text, so the emitted line parses back as the same
- * paragraph. Anything richer (marks, links, lists, tables, preserved
- * references, directive- or fence-looking text) still runs the probe.
- */
-function isTriviallyRepresentable(block: NoteBlock): boolean {
-  if (block.type !== "paragraph" && block.type !== "heading") return false;
-  if (block.inlines.length === 0) return false;
-  return block.inlines.every(
-    (run) =>
-      (run.marks === undefined || run.marks.length === 0) &&
-      !run.text.includes("\n") &&
-      !/^[ \t]*(?:#{1,6}\s|[-*+]\s|\d{1,9}[.)]\s|>|:::|\x60{3,}|-{3,}|\|)/.test(run.text),
-  );
-}
-
 function preserveIfMarkdownUnrepresentable(block: NoteBlock): void {
   if (isTriviallyRepresentable(block)) return;
   try {

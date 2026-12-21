@@ -329,6 +329,15 @@ describe("T02 deterministic Markdown interchange", () => {
       "depth_exceeded",
     );
   });
+  it("parses a document with more than the retired 200,000 walked nodes", () => {
+    // 40,000 one-character paragraphs: each block contributes its object, its
+    // inline array, the inline run and the text, so the snapshot walk sees well
+    // over 200,000 nodes. The old fixed cap refused this; the derived
+    // MAX_NOTE_DOCUMENT_WALK_NODES does not. Mutation M6 fails here.
+    const body = Array.from({ length: 40_000 }, () => "a").join("\n\n");
+    expect(parse(md(body)).blocks).toHaveLength(40_000);
+  });
+
   it("rejects hostile AST objects without invoking accessors or mutating inputs", () => {
     const getter = vi.fn(() => {
       throw new Error("CANARY");

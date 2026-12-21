@@ -39,6 +39,7 @@ import {
   type NotesnookListKind,
 } from "../core/notesnook-write-list-intent.js";
 import {
+  MARKDOWN_CODEC_STORED_BYTES,
   RPC_CONTENT_BYTES,
   RPC_FRAME_BYTES,
   RPC_RESPONSE_BYTES,
@@ -2595,11 +2596,12 @@ export const parseRpcFrame: (input: Uint8Array) => RpcRequest = wrapProtocolBoun
  */
 function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Uint8Array {
   // Owner ruling (unbounded writes): create/append/update report byte counts
-  // as accounting metadata, not content, so they are not measured against a
-  // content cap here. The old bound (the inline cap, or the response body
-  // bound on a negotiated path) turned a successful large write into a
-  // protocol error on the reply.
-  const resultContentBytes = Number.MAX_SAFE_INTEGER;
+  // as accounting metadata, not content, so the old content cap is gone. The
+  // bound is still meaningful: the write codec's own allocation guard is the
+  // largest produced row, so a count beyond it is a malformed reply rather
+  // than a large note. Read results are unaffected - they cross-check their
+  // markdownBytes against the response body bound where they are decoded.
+  const resultContentBytes = MARKDOWN_CODEC_STORED_BYTES;
   if (envelope === null || typeof envelope !== "object" || arrayIsArray(envelope)) {
     throw rpcProtocolError("rpc protocol: response envelope must be a plain object");
   }

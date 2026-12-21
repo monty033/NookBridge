@@ -313,6 +313,17 @@ export const MAX_NOTE_DOCUMENT_TASK_CHILDREN = 2_097_152;
  * staying well inside Node's default stack, so it cannot be the reason a real
  * note is refused.
  */
+/**
+ * Largest node count one snapshot walk of a document may inspect.
+ *
+ * Derived from the document model's block cap with an allowance of sixteen
+ * nodes per block (the block, its arrays, its inline runs and their marks).
+ * Deliberately not derived from the byte transport: the walk counts object
+ * nodes but sums only string bytes, so a graph of many small objects holding
+ * empty strings is tiny in bytes and large in count - which is exactly the
+ * hostile shape this guard exists for.
+ */
+export const MAX_NOTE_DOCUMENT_WALK_NODES = MAX_NOTE_DOCUMENT_BLOCKS * 16;
 export const MAX_NOTE_DOCUMENT_DEPTH = 512;
 export const MAX_NOTE_DOCUMENT_OPAQUE_SENTINEL_BYTES = DOCUMENT_OPAQUE_SENTINEL_BYTES;
 /** Derived readable Markdown is capped per preserved block; see the registry. */

@@ -191,11 +191,12 @@ export const RPC_REVISION_BYTES = 64;
  * buffer is configured from {@link MCP_STDIO_MAX_BUFFER_BYTES} by `nook-mcp`.
  *
  * One entry bounds both a buffer holding N newline-delimited messages and a
- * single message within it, because the decoder applies it to each. It is the
- * write transport ceiling: one create or update call carries the whole note in
- * one JSON-RPC message, and JSON escaping can double it.
+ * single message within it, because the decoder applies it to each. It bounds
+ * the diagnostics/test decoder only; the production stdio transport is
+ * bounded by `MCP_STDIO_MAX_BUFFER_BYTES`. Left at its base value so the
+ * read-bound branch owns any change to it.
  */
-export const MCP_MESSAGE_BYTES = WRITE_TRANSPORT_BYTES;
+export const MCP_MESSAGE_BYTES = 65_536;
 
 /**
  * Read-buffer bound for the proxy's stdio transport (OD9).
