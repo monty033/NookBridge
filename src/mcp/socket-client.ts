@@ -69,7 +69,9 @@ import {
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   RPC_RESPONSE_BYTES,
-  RPC_TITLE_BYTES,
+  SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+  WRITE_TRANSPORT_BYTES,
+  scaleDeadlineForBytes,
 } from "../core/size-limits.js";
 
 const FRAME_PREFIX_BYTES = 4;
@@ -418,6 +420,17 @@ export class NookdSocketClient {
     const id = suppliedId ?? generateRequestId();
     const plan = planRequest(id, method, params, metadataOnly);
     if (plan.kind === "refused") return { ok: false, code: plan.code };
+    // Owner ruling: the deadline scales with the bytes this call carries, so a
+    // large but valid write is never refused merely for being large. The base
+    // is the configured client timeout; the extension is the time the bytes
+    // need at the registry's processing floor. `extendTo` never shortens.
+    deadline.extendTo(
+      scaleDeadlineForBytes(
+        this.#ioTimeoutMs,
+        plan.kind === "body" ? plan.body.byteLength : plan.frame.byteLength,
+        SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+      ),
+    );
     if (plan.kind === "frame") {
       if (plan.acceptFrame === undefined || !negotiate) {
         return this.#exchange(id, method, plan.frame, deadline);
@@ -555,11 +568,12 @@ export class NookdSocketClient {
         await Promise.race([writeAll(socket, body), deadline.expired]);
         // The reply's byte count can exceed the single-frame cap but is not
         // `body.byteLength`: an update reports the stored document it wrote,
-        // which may be larger than the Markdown sent. The daemon bounds the
-        // same field by `RESPONSE_BODY_BYTES` on this path, so the client does too.
+        // which may be larger than the Markdown sent. Owner ruling: these are
+        // accounting counts, not content, so a safe integer is the only bound
+        // they need.
         const response = decodeResponseFrame(await Promise.race([reply, deadline.expired]), {
           method,
-          resultContentBytes: RESPONSE_BODY_BYTES,
+          resultContentBytes: Number.MAX_SAFE_INTEGER,
         });
         if (response === undefined) return { ok: false, code: "service_unavailable" };
         return mapResponseEnvelope(response, id);
@@ -713,7 +727,11 @@ function planRequest(
     return {
       kind: "body",
       header: frameRequestEnvelope(id, method, withoutBodyField(method, cleanParams), declaration),
-      body: Uint8Array.from(body),
+      // A typed-array copy, not `Uint8Array.from`: the latter iterates the
+      // buffer element by element and builds an internal list, which a
+      // transport-sized body turns into a multi-gigabyte allocation. The
+      // constructor copies natively.
+      body: new Uint8Array(body),
     };
   } catch {
     // Defensive: the header is the same bounded fields with the body removed.
@@ -840,7 +858,7 @@ function projectRequestParams(
     if (
       typeof title !== "string" ||
       title.length === 0 ||
-      Buffer.byteLength(title, "utf8") > RPC_TITLE_BYTES ||
+      Buffer.byteLength(title, "utf8") > WRITE_TRANSPORT_BYTES ||
       hasControlCharacter(title) ||
       typeof content !== "string" ||
       content.length === 0 ||
@@ -1088,7 +1106,8 @@ function snapshotUpdatePatch(
     if (key === "tags") {
       output[key] = snapshotUpdateTags(raw);
     } else if (key === "title") {
-      output[key] = requireBoundedSocketString(raw, RPC_TITLE_BYTES, false);
+      // Owner ruling: no title-size rule below Notesnook. The frame is the bound.
+      output[key] = requireBoundedSocketString(raw, WRITE_TRANSPORT_BYTES, false);
     } else if (key === "content") {
       output[key] = requireBoundedSocketString(raw, contentCap, false, true);
     } else if (key === "notebookId") {
@@ -1764,7 +1783,7 @@ function decodeResponseEnvelope(
         typeof resultRecord.titleBytes !== "number" ||
         !Number.isInteger(resultRecord.titleBytes) ||
         resultRecord.titleBytes < 0 ||
-        resultRecord.titleBytes > RPC_TITLE_BYTES ||
+        resultRecord.titleBytes > STAGE5_RPC_LIMITS.maxFrameBytes ||
         typeof resultRecord.contentBytes !== "number" ||
         !Number.isInteger(resultRecord.contentBytes) ||
         resultRecord.contentBytes < 0 ||

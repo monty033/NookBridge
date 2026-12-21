@@ -6,7 +6,7 @@ import process from "node:process";
 import { clearTimeout, setTimeout } from "node:timers";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { EDITOR_MARKDOWN_BYTES } from "../core/size-limits.js";
+import { EDITOR_MARKDOWN_BYTES, scaleDeadlineForBytes } from "../core/size-limits.js";
 
 /** Shape of a failed `spawn`: Node attaches the errno as `code`. */
 type ErrnoException = Error & { readonly code?: string | undefined };
@@ -59,7 +59,11 @@ export async function runNotesEditor(
   if (typeof initialMarkdown !== "string") throw new NotesEditorError("invalid-input");
   if (Buffer.byteLength(initialMarkdown, "utf8") > MAX_EDITOR_MARKDOWN_BYTES)
     throw new NotesEditorError("oversize");
-  const timeoutMs = options.timeoutMs ?? DEFAULT_EDITOR_TIMEOUT_MS;
+  // Owner ruling: a time bound scales with the size it covers, so a large
+  // note gets a longer editor window instead of being killed mid-edit.
+  const timeoutMs =
+    options.timeoutMs ??
+    scaleDeadlineForBytes(DEFAULT_EDITOR_TIMEOUT_MS, Buffer.byteLength(initialMarkdown, "utf8"));
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1)
     throw new NotesEditorError("invalid-input");
   // An already-aborted signal never fires the "abort" listener below, so

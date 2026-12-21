@@ -5,6 +5,24 @@ release entries describe the supported boundary at the time of the release.
 
 ## Unreleased
 
+### Changed
+
+- Unbounded writes (owner ruling; supersedes the earlier write-size rulings).
+  NookBridge imposes no note-size limit stricter than Notesnook's own, and the
+  vendored `@notesnook/core` 8.1.3 has none, so every write-side bound that
+  refused content or a title for its size is gone: the 27,000-byte MCP content
+  cap (schemas, zod shapes and the appendable-Markdown gate), the 262,144-byte
+  write admission and stored-row gate, the P admission and pending-budget
+  refusals on the write path, the 1 MiB codec guard as a refusal, the 32,768-byte
+  append fragment cap and the 256-byte title rules. What remains is transport
+  memory, all at `WRITE_TRANSPORT_BYTES` (256 MiB): the MCP stdio buffer, the
+  declared request body, the produced row, the operation record and the editor
+  input. Content above one RPC frame still uses the protocol-2 body path, and
+  time bounds now scale with the byte count (`scaleDeadlineForBytes`) instead of
+  refusing a large write. Behaviour at the Notesnook sync server is unchanged:
+  a row too large to push stays local, and the push batch budget still governs
+  what a sync may upload.
+
 ### Added
 
 - The second #337 read-bound step: a negotiated read may now return a stored

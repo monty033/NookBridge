@@ -18,7 +18,12 @@ import process from "node:process";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { RPC_FRAME_BYTES, REQUEST_BODY_BYTES } from "../src/core/size-limits.js";
+import {
+  RPC_FRAME_BYTES,
+  REQUEST_BODY_BYTES,
+  SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+  scaleDeadlineForBytes,
+} from "../src/core/size-limits.js";
 import { NookdSocketClient, type SocketConnect } from "../src/mcp/socket-client.js";
 import {
   startNookdServer,
@@ -204,6 +209,20 @@ function client(connect: SocketConnect, ioTimeoutMs?: number): NookdSocketClient
     connect,
     ...(ioTimeoutMs === undefined ? {} : { ioTimeoutMs }),
   });
+}
+
+/**
+ * The deadline a call carrying `content` actually gets: the configured base
+ * plus the time the bytes need at the registry's slow transfer floor. Owner
+ * ruling: a time bound scales with size, so these tests advance to the scaled
+ * value rather than to the base.
+ */
+function scaledDeadline(baseMs: number, content: string): number {
+  return scaleDeadlineForBytes(
+    baseMs,
+    Buffer.byteLength(content, "utf8"),
+    SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+  );
 }
 
 /** An update whose every field is at its single-frame maximum, with `"` doubling on escape. */
@@ -825,19 +844,20 @@ describe("deadline over the whole exchange", () => {
       }),
     );
     let settled = false;
-    const pending = client(daemon.connect, 1_000).createNote({
-      title: "Large",
-      content: "a".repeat(INLINE_CONTENT_BYTES + 1),
-    });
+    const content = "a".repeat(INLINE_CONTENT_BYTES + 1);
+    const deadlineMs = scaledDeadline(1_000, content);
+    const pending = client(daemon.connect, 1_000).createNote({ title: "Large", content });
     pending
       .finally(() => {
         settled = true;
       })
       .catch(() => undefined);
-    await vi.advanceTimersByTimeAsync(999);
+    // The remaining time is computed from a real clock while the timer is
+    // faked, so leave a margin rather than advancing to exactly the deadline.
+    await vi.advanceTimersByTimeAsync(deadlineMs - 100);
     expect(headerSeen).toBe(true);
     expect(settled).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(200);
     await expect(pending).resolves.toEqual({ ok: false, code: "service_unavailable" });
     const connection = daemon.connections[1] as FakeConnection;
     expect(connection.writes).toHaveLength(1);
@@ -848,12 +868,12 @@ describe("deadline over the whole exchange", () => {
     vi.useFakeTimers();
     const daemon = fakeDaemon((connection, bytes, index) => {
       if (index === 1) {
-        // The reply would land at 1,200 ms: inside a fresh per-phase
-        // deadline, outside the whole-exchange one.
+        // The reply would land at 1,400 ms: inside a fresh per-phase
+        // deadline, outside the whole-exchange one (~1,211 ms).
         const request = connection.request;
         globalThis.setTimeout(
           () => connection.reply(ok(request.id, resultFor(request, bytes.length))),
-          600,
+          700,
         );
         return;
       }
@@ -867,7 +887,7 @@ describe("deadline over the whole exchange", () => {
           connection.reply(
             ok(request.id, { kind: "body_continue", bytes: request.body?.bytes ?? 0 }),
           ),
-        600,
+        700,
       );
     });
     const pending = client(daemon.connect, 1_000).createNote({
@@ -894,14 +914,13 @@ describe("deadline over the whole exchange", () => {
     vi.useFakeTimers();
     // Neither probe is ever answered: separately timed, each would take the whole deadline.
     const daemon = fakeDaemon(() => undefined);
-    const pending = client(daemon.connect, 1_000).createNote({
-      title: "Large",
-      content: "a".repeat(INLINE_CONTENT_BYTES + 1),
-    });
+    const content = "a".repeat(INLINE_CONTENT_BYTES + 1);
+    const deadlineMs = scaledDeadline(1_000, content);
+    const pending = client(daemon.connect, 1_000).createNote({ title: "Large", content });
     const watch = track(pending);
-    await vi.advanceTimersByTimeAsync(999);
+    await vi.advanceTimersByTimeAsync(deadlineMs - 100);
     expect(watch.settled()).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(200);
     expect(watch.settled()).toBe(true);
     await expect(pending).resolves.toEqual({ ok: false, code: "service_unavailable" });
     // The expired deadline also stops the fallback probe from connecting.
@@ -914,20 +933,22 @@ describe("deadline over the whole exchange", () => {
     vi.useFakeTimers();
     const daemon = fakeDaemon((connection, bytes) => {
       const request = parseFrame(bytes);
-      // The probe answers at 600 ms and the continue 600 ms after the header:
-      // inside a fresh deadline per phase, outside one for the whole request.
+      // The probe answers at 700 ms and the continue 700 ms after the header:
+      // inside a fresh deadline per phase, outside one for the whole request
+      // (~1,211 ms).
       const answer =
         request.method === "notes.capabilities"
           ? ok(request.id, { kind: "capabilities", protocol: 2 })
           : ok(request.id, { kind: "body_continue", bytes: request.body?.bytes ?? 0 });
-      globalThis.setTimeout(() => connection.reply(answer), 600);
+      globalThis.setTimeout(() => connection.reply(answer), 700);
     });
-    const pending = client(daemon.connect, 1_000).createNote({
-      title: "Large",
-      content: "a".repeat(INLINE_CONTENT_BYTES + 1),
-    });
+    const content = "a".repeat(INLINE_CONTENT_BYTES + 1);
+    const pending = client(daemon.connect, 1_000).createNote({ title: "Large", content });
     const watch = track(pending);
-    await vi.advanceTimersByTimeAsync(1_000);
+    // A margin: the remaining time is computed from a real clock while the
+    // timer is faked, so advancing exactly the scaled deadline may land a
+    // millisecond short. 100 ms is still well before the 1,400 ms replies.
+    await vi.advanceTimersByTimeAsync(scaledDeadline(1_000, content) + 100);
     expect(watch.settled()).toBe(true);
     await expect(pending).resolves.toEqual({ ok: false, code: "service_unavailable" });
     expect(methodsOf(daemon.connections)).toEqual(["notes.capabilities", "notes.create"]);

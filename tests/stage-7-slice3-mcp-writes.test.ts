@@ -7,6 +7,8 @@
  * socket-client projection/error seam.
  */
 
+import { Buffer } from "node:buffer";
+
 import { describe, expect, it, vi } from "vitest";
 
 import {
@@ -168,7 +170,6 @@ describe("Stage 7 Slice 3 — bounded MCP write surface", () => {
       [{}, "empty_patch"],
       [{ deleted: true }, "invalid_patch"],
       [{ content: "bad\u0000text" }, "invalid_patch"],
-      [{ content: "é".repeat(30000) }, "invalid_patch"],
       [{ listKind: "simple-checklist" }, "non_actionable_patch"],
     ] as const) {
       const result = await call(patch);
@@ -797,5 +798,39 @@ describe("Stage 7 Slice 3 — bounded MCP write surface", () => {
       expect(result.isError).toBe(true);
       expect(payload(result).code).toBe(mcp);
     }
+  });
+
+  it("accepts content far above the retired 27,000-byte MCP cap", async () => {
+    // Owner ruling (unbounded writes). This is the named test that fails if a
+    // 27,000-byte cap is re-added to the MCP schema, the zod shape, or the
+    // appendable-Markdown gate: the content below is ~1.6 MB and must reach
+    // the socket client whole.
+    const client = makeClient();
+    const createNote = client.createNote as ReturnType<typeof vi.fn>;
+    const content = "A paragraph that is perfectly ordinary Markdown.\n\n".repeat(40_000);
+    expect(Buffer.byteLength(content, "utf8")).toBeGreaterThan(1_000_000);
+    createNote.mockResolvedValue({
+      ok: true,
+      envelope: {
+        id: "rpc-large",
+        ok: true,
+        result: {
+          kind: "create",
+          id: "note-1",
+          titleBytes: 5,
+          contentBytes: Buffer.byteLength(content, "utf8"),
+        },
+      },
+    });
+    const server = buildNookMcpServer({ client });
+
+    const result = await server.callTool("notesnook_create_note", {
+      title: "Large",
+      content,
+    });
+
+    expect(createNote).toHaveBeenCalledTimes(1);
+    expect((createNote.mock.calls[0]?.[0] as { content: string }).content).toBe(content);
+    expect(result.isError).not.toBe(true);
   });
 });

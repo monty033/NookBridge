@@ -22,6 +22,8 @@ describe("Stage 7 Slice 3 review regressions", () => {
     }
   });
 
+  // Owner ruling (unbounded writes): these are accounting counts, so a value
+  // above the old inline cap is accepted. The old test pinned the refusal.
   it.each([
     ["create", { kind: "create", id: "note-1", titleBytes: 257, contentBytes: 1 }],
     [
@@ -37,9 +39,19 @@ describe("Stage 7 Slice 3 review regressions", () => {
         contentBytes: STAGE5_RPC_LIMITS.maxContentBytes + 1,
       },
     ],
-  ])("rejects oversized %s result byte counts", (_kind, result) => {
-    expect(() => serializeRpcResponse({ id: "rpc-1", ok: true, result })).toThrow();
+  ])("accepts %s result byte counts above the retired caps", (_kind, result) => {
+    expect(() => serializeRpcResponse({ id: "rpc-1", ok: true, result })).not.toThrow();
     expect(STAGE5_RPC_LIMITS.maxContentBytes).toBe(27_000);
     expect(STAGE5_RPC_LIMITS.maxQueryBytes).toBe(512);
+  });
+
+  it("still rejects a malformed result byte count", () => {
+    expect(() =>
+      serializeRpcResponse({
+        id: "rpc-1",
+        ok: true,
+        result: { kind: "create", id: "note-1", titleBytes: -1, contentBytes: 1 },
+      }),
+    ).toThrow();
   });
 });

@@ -742,12 +742,15 @@ describe("T03 native HTML adapter", () => {
     ).toThrow();
   });
   it("bounds parser depth, encoded bytes and hostile object work", () => {
+    // Depth is a stack-safety bound (512), not the old 64-level size rule.
     expect(() =>
       decodeNoteDocumentNative(
-        wrap("<blockquote>".repeat(80) + "<p>x</p>" + "</blockquote>".repeat(80)),
+        wrap("<blockquote>".repeat(600) + "<p>x</p>" + "</blockquote>".repeat(600)),
         binding,
       ),
     ).toThrow();
+    // A large but well-formed document is no longer refused for its encoded
+    // size (owner ruling): 40 paragraphs of 8,000-byte inlines serialize.
     const doc: NoteDocumentV1 = {
       version: 1,
       blocks: Array.from({ length: 40 }, () => ({
@@ -755,7 +758,7 @@ describe("T03 native HTML adapter", () => {
         inlines: [{ text: "<".repeat(8000) }],
       })),
     };
-    expect(() => serializeNoteDocumentNative(doc)).toThrow();
+    expect(() => serializeNoteDocumentNative(doc)).not.toThrow();
     let called = false;
     const hostile = new Proxy(
       {},

@@ -120,9 +120,14 @@ describe("daemon encrypted operation store", () => {
     await store.insert(input);
     await expect(store.insert(input)).rejects.toThrow("quota");
     await expect(setup(fs, { maxTotalBytes: 1 })).rejects.toThrow("quota");
-    await expect((await setup()).insert({ ...input, payload: "x".repeat(65536) })).rejects.toThrow(
-      "quota",
-    );
+    // The record cap is a transport-sized memory bound now, so the test
+    // configures a small one instead of allocating 256 MiB to exceed it.
+    await expect(
+      (await setup(new MemoryFs(), { maxRecordBytes: 1024 })).insert({
+        ...input,
+        payload: "x".repeat(1025),
+      }),
+    ).rejects.toThrow("quota");
     await expect(
       (await setup(new MemoryFs(), { maxTotalBytes: 100 })).insert(input),
     ).rejects.toThrow("quota");

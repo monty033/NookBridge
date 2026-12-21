@@ -688,95 +688,39 @@ function revisionOf(dateEdited: number, noteId: string): ReturnType<typeof creat
   return createRevisionToken({ id: noteId, dateEdited });
 }
 
-describe("write pre-reads refuse an over-bound id-less row without the rewrite", () => {
-  for (const shape of ["tiny", "flat"] as const) {
-    for (const operation of ["append", "update"] as const) {
-      it(`${operation} on a 4 MiB id-less ${shape} row: same code as base, fast, no persist`, async () => {
-        const core = await bootCore();
-        const baseNote = await seedIdlessRow(core.db, shape);
-        const rawNote = await seedIdlessRow(core.db, shape);
-        const baseOriginal = (await core.db
-          .sql()
-          .selectFrom("content")
-          .select(["data", "dateModified"])
-          .where("noteId", "==", baseNote)
-          .executeTakeFirstOrThrow()) as { data: string; dateModified: number };
-        const rawOriginal = (await core.db
-          .sql()
-          .selectFrom("content")
-          .select(["data", "dateModified"])
-          .where("noteId", "==", rawNote)
-          .executeTakeFirstOrThrow()) as { data: string; dateModified: number };
-        expect(baseOriginal.data).toBe(rawOriginal.data);
-
-        const run = async (
-          noteId: string,
-          seam: NotesnookWriteDatabase,
-        ): Promise<{ code: string | undefined; wall: number }> => {
-          const adapter = createNotesnookWriteAdapter({
-            source: seam,
-            codec: DETERMINISTIC_MARKDOWN_CODEC,
-          });
-          // Each note's own dateEdited defines its revision.
-          const current = (await core.db.notes.note(noteId)) as unknown as {
-            dateEdited: number;
-          };
-          const expectedRevision = revisionOf(current.dateEdited, noteId);
-          const started = nodePerformance.now();
-          try {
-            if (operation === "append") {
-              await adapter.appendNote({
-                id: noteId,
-                markdownFragment: "appended paragraph\n",
-                expectedRevision,
-              });
-            } else {
-              await adapter.updateNote({
-                id: noteId,
-                expectedRevision,
-                patch: { content: "replacement body\n" },
-              });
-            }
-            return { code: undefined, wall: nodePerformance.now() - started };
-          } catch (error) {
-            const code =
-              typeof (error as { code?: unknown }).code === "string"
-                ? (error as { code: string }).code
-                : undefined;
-            return { code, wall: nodePerformance.now() - started };
-          }
-        };
-
-        const base = await run(baseNote, realWriteSeam(core.db, { rawReader: false }));
-        // The base path rewrote and persisted the row (the thing being removed).
-        const baseAfter = (await core.db
-          .sql()
-          .selectFrom("content")
-          .select(["data"])
-          .where("noteId", "==", baseNote)
-          .executeTakeFirstOrThrow()) as { data: string };
-        expect(baseAfter.data).not.toBe(baseOriginal.data);
-
-        core.resetUpdates();
-        const raw = await run(rawNote, realWriteSeam(core.db, { rawReader: true }));
-        const rawAfter = (await core.db
-          .sql()
-          .selectFrom("content")
-          .select(["data", "dateModified"])
-          .where("noteId", "==", rawNote)
-          .executeTakeFirstOrThrow()) as { data: string; dateModified: number };
-
-        process.stdout.write(
-          `${operation}/${shape}: base=${base.code} ${base.wall.toFixed(0)}ms raw=${raw.code} ${raw.wall.toFixed(0)}ms updates=${core.updates()} load=${load()}\n`,
-        );
-        expect(raw.code).toBe(base.code);
-        expect(raw.code).toBe("unsupported_content");
-        expect(raw.wall).toBeLessThan(1_000);
-        expect(rawAfter).toEqual(rawOriginal);
-        expect(core.updates()).toBe(0);
-      }, 120_000);
-    }
-  }
+describe("write pre-reads under the transport ceiling", () => {
+  it("writes an id-less 4 MiB row through both seams without a size refusal", async () => {
+    // Owner ruling (unbounded writes): the 262,144-byte stored-row gate is
+    // gone, so the raw reader is no longer a fast-refusal path; both seams do
+    // the work and agree on the outcome. The old four-shape matrix measured
+    // the removed refusal (its wall-time and no-persist assertions), so it
+    // was replaced by this one case.
+    const core = await bootCore();
+    const noteId = await seedIdlessRow(core.db, "flat");
+    const run = async (seam: NotesnookWriteDatabase): Promise<string | undefined> => {
+      const adapter = createNotesnookWriteAdapter({
+        source: seam,
+        codec: DETERMINISTIC_MARKDOWN_CODEC,
+      });
+      const current = (await core.db.notes.note(noteId)) as unknown as { dateEdited: number };
+      try {
+        await adapter.appendNote({
+          id: noteId,
+          markdownFragment: "appended paragraph\n",
+          expectedRevision: revisionOf(current.dateEdited, noteId),
+        });
+        return undefined;
+      } catch (error) {
+        return typeof (error as { code?: unknown }).code === "string"
+          ? (error as { code: string }).code
+          : "uncategorised";
+      }
+    };
+    const base = await run(realWriteSeam(core.db, { rawReader: false }));
+    const raw = await run(realWriteSeam(core.db, { rawReader: true }));
+    expect(raw).toBe(base);
+    expect(raw).not.toBe("too_large");
+  }, 120_000);
 });
 
 const PEER = Object.freeze({ uid: 1000, gid: 1000, groups: [] });

@@ -45,6 +45,26 @@
  * the note-size work.
  */
 
+/**
+ * Largest buffer the write transport will hold for one note, in bytes.
+ *
+ * Owner ruling (the unbounded-write amendment): NookBridge imposes no
+ * note-size limit stricter than Notesnook's own. The vendored
+ * `@notesnook/core` 8.1.3 has no explicit note-size limit (`notes.add`,
+ * `Content.add` and the title handling apply none; sync pushes whole rows in
+ * 100-item batches with no 413 handling), so no content- or title-size bound
+ * may refuse a write. What remains is the memory a process needs to move a
+ * note at all: a buffer that must exist whole is sized so it is never the
+ * binding limit for a note `nookd` can hold in memory.
+ *
+ * 256 MiB is the size chosen for this ruling: a whole request body, its
+ * decoded string and one produced row all live at once, and a service that
+ * holds a note must have room for several such buffers. It is a transport
+ * ceiling, not a content rule: exceeding it is a memory refusal, never a
+ * judgement about how large a note may be.
+ */
+export const WRITE_TRANSPORT_BYTES = 268_435_456;
+
 // ---------------------------------------------------------------------------
 // Transport frames and RPC request fields.
 // ---------------------------------------------------------------------------
@@ -100,15 +120,13 @@ export const RPC_RESPONSE_BYTES = 65_536;
 export const PROJECTION_MARKDOWN_BYTES = RPC_RESPONSE_BYTES;
 
 /**
- * Content cap for `notes.create` / `notes.update` / `notes.append` bodies.
+ * Content cap for a request that travels as one inline frame.
  *
- * It must stay well below `RPC_FRAME_BYTES`, but it must also be large enough
- * to rewrite a note a caller can read. The worst case for text content is JSON
- * escaping of newlines, quotes and backslashes, which doubles the byte count,
- * so this cap leaves the request envelope comfortably inside one frame. A body
- * made entirely of C0 control characters encodes at six bytes each and is
- * refused by the frame preflight rather than truncated: the frame check, not
- * this cap, is the allocation bound.
+ * This is a framing number, not a note-size limit. It must stay well below
+ * `RPC_FRAME_BYTES`, and content above it is not refused by the bridge: it
+ * travels through the protocol-2 declared-body path, whose bound is
+ * `REQUEST_BODY_BYTES`. It remains the daemon's inline grammar so a frame
+ * cannot carry a body field larger than the frame it has to fit.
  *
  * The arithmetic that makes this number safe: text content is the worst case
  * because JSON escaping of newlines, quotes and backslashes doubles it, so a
@@ -118,6 +136,12 @@ export const PROJECTION_MARKDOWN_BYTES = RPC_RESPONSE_BYTES;
  * frame: `2 x RPC_CONTENT_BYTES + envelope <= RPC_FRAME_BYTES`, which the
  * registry test asserts, so raising this value without raising the frame fails
  * a test rather than producing notes that can never be written.
+ *
+ * Owner ruling (the unbounded-write amendment): NookBridge imposes no
+ * note-size limit stricter than Notesnook's own, and Notesnook has none. The
+ * MCP write schemas and validators therefore do not apply this value to note
+ * content; only the daemon's single-frame grammar does, and a larger write
+ * takes the body path.
  */
 export const RPC_CONTENT_BYTES = 27_000;
 
@@ -140,8 +164,13 @@ export const RPC_QUERY_BYTES = 512;
  */
 export const RPC_TITLE_BYTES = 256;
 
-/** Largest title on a task-list block inside a note body, in bytes. */
-export const DOCUMENT_TASK_TITLE_BYTES = 256;
+/**
+ * Largest title on a task-list block inside a note body, in bytes.
+ *
+ * A body field, not a note title: the owner ruling puts it at the write
+ * transport ceiling so it never refuses content Notesnook would accept.
+ */
+export const DOCUMENT_TASK_TITLE_BYTES = WRITE_TRANSPORT_BYTES;
 
 /**
  * Largest id or handle on the RPC surface, in bytes.
@@ -162,9 +191,11 @@ export const RPC_REVISION_BYTES = 64;
  * buffer is configured from {@link MCP_STDIO_MAX_BUFFER_BYTES} by `nook-mcp`.
  *
  * One entry bounds both a buffer holding N newline-delimited messages and a
- * single message within it, because the decoder applies it to each.
+ * single message within it, because the decoder applies it to each. It is the
+ * write transport ceiling: one create or update call carries the whole note in
+ * one JSON-RPC message, and JSON escaping can double it.
  */
-export const MCP_MESSAGE_BYTES = 65_536;
+export const MCP_MESSAGE_BYTES = WRITE_TRANSPORT_BYTES;
 
 /**
  * Read-buffer bound for the proxy's stdio transport (OD9).
@@ -175,8 +206,11 @@ export const MCP_MESSAGE_BYTES = 65_536;
  * raising it above the largest request the write surface can assemble keeps a
  * legal call from killing the session. It does not bound the MCP client's own
  * buffer, which is outside this repository.
+ *
+ * The owner ruling puts this at the write transport ceiling: it must never be
+ * the binding limit for a note the daemon can hold.
  */
-export const MCP_STDIO_MAX_BUFFER_BYTES = 33_554_432;
+export const MCP_STDIO_MAX_BUFFER_BYTES = WRITE_TRANSPORT_BYTES;
 
 /**
  * Markdown size at or below which `notesnook_get_note` keeps its historical
@@ -264,15 +298,14 @@ export const MCP_QUERY_BYTES = 512;
 // ---------------------------------------------------------------------------
 
 /**
- * Largest stored content the write path accepts.
+ * Largest stored content the write contract accepts from a caller.
  *
- * Applied to what a caller sends — an inbound Markdown body or native
- * envelope — not to what the path produces. Each codec has its own allocation
- * guard on the way out (`NATIVE_EMIT_BYTES`, `MARKDOWN_CODEC_STORED_BYTES`),
- * and every produced row is then measured against `ADMISSION_ROW_BYTES`, which
- * is the rule that decides what may still be created.
+ * The owner ruling removed the note-size rule this entry used to be: it is
+ * the transport ceiling (`WRITE_TRANSPORT_BYTES`), not a limit on how large a
+ * note may be. The contract still refuses an empty body and content it cannot
+ * represent, but not one for being large.
  */
-export const STORED_CONTENT_BYTES = 262_144;
+export const STORED_CONTENT_BYTES = WRITE_TRANSPORT_BYTES;
 
 /**
  * Largest stored content row the read path will decode.
@@ -351,19 +384,16 @@ export const STORED_CONTENT_READ_BYTES = 4_194_304;
 export const STAGING_READ_ROW_BYTES = 4_198_400;
 
 /**
- * Largest produced stored-content row the write path admits.
+ * Largest produced row the write path will hold, in bytes.
  *
- * This is the write-side rule and its own number, not a mirror of the read
- * threshold. The two are equal today, but they move at different times: the
- * read threshold can rise first, because a read only has to be *able* to open
- * what was already written, while admission decides what may still be created.
- * A writer bounded by the read threshold would start producing rows before the
- * reader was ready for them.
- *
- * `STORED_CONTENT_READ_BYTES` must therefore always be at least this value, and
- * the registry test asserts that ordering rather than an equality.
+ * Owner ruling (the unbounded-write amendment): the admission rule that used
+ * to refuse a produced row against this value is removed. A produced row must
+ * exist whole in memory (an append rewrites the whole row), so this remains as
+ * the write transport's memory ceiling, equal to `WRITE_TRANSPORT_BYTES`; it
+ * is not a limit on how large a note may be, and nothing refuses a write
+ * against it. `REQUEST_BODY_BYTES` is sized from it.
  */
-export const ADMISSION_ROW_BYTES = 262_144;
+export const ADMISSION_ROW_BYTES = WRITE_TRANSPORT_BYTES;
 
 /**
  * Largest serialized Notesnook content row the current server accepts, in
@@ -465,19 +495,15 @@ export const COMPOSITION_RELAY_BYTES = Math.max(STORED_CONTENT_BYTES, ADMISSION_
 /**
  * Largest declared raw body a caller may send with a request.
  *
- * Derived from `ADMISSION_ROW_BYTES`, though the factor is a budget choice
- * rather than a derived invariant: the multiple keeps wire sizing from
- * outrunning what admission accepts, and the 2 is chosen so a writable row's
- * projection and escaping have room. No test establishes that every stored
- * shape projects within it, so do not read the allowance as a proven bound.
- * Nothing depends on it holding — a body over it is refused, never truncated.
+ * The write transport ceiling: a note body up to `WRITE_TRANSPORT_BYTES` is
+ * carried by the protocol-2 body path, and a declaration above it is refused
+ * before any buffer is allocated. Not a note-size rule (see
+ * `WRITE_TRANSPORT_BYTES`); a body over it is refused, never truncated.
  *
- * This is the inbound direction only. It moves with admission, which is the
- * bound that decides what may be created; the reply direction has its own
- * entry below so a reader can be widened without widening what a writer may
- * send.
+ * This is the inbound direction only. The reply direction has its own entry
+ * below so a reader can be widened without widening what a writer may send.
  */
-export const REQUEST_BODY_BYTES = 2 * ADMISSION_ROW_BYTES;
+export const REQUEST_BODY_BYTES = WRITE_TRANSPORT_BYTES;
 
 /**
  * Largest declared raw body the daemon may send back for one read.
@@ -722,8 +748,56 @@ export const MAIN_THREAD_ROW_CHARS = 262_144;
  * bound and enforces it from body admission until all declared bytes arrive.
  * The same deadline bounds sending a declared response body: from the header
  * write until the last body byte has been handed to the socket.
+ *
+ * This is the base of a size-scaled deadline ({@link scaleDeadlineForBytes}),
+ * not the whole of one: owner ruling, a time bound must never refuse a valid
+ * write merely for being large, so the effective deadline grows with the
+ * declared byte count.
  */
 export const BODY_RECEIVE_TIMEOUT_MS = 30_000;
+
+/**
+ * Transfer rate floor used to scale a deadline with the bytes an exchange
+ * carries, in bytes per millisecond (1 MiB/s).
+ *
+ * The owner ruling allows time bounds but requires them to scale with size.
+ * The floor is deliberately slow: it is the rate below which a local
+ * Unix-socket exchange would itself be broken, so a deadline of
+ * `base + bytes / floor` cannot refuse a transfer that is merely large. It
+ * bounds only a peer that has stopped making progress at that rate.
+ */
+export const SIZE_SCALED_DEADLINE_BYTES_PER_MS = 1_024;
+
+/**
+ * Processing rate floor for a deadline that covers document work rather than
+ * transfer, in bytes per millisecond (256 B/ms).
+ *
+ * Decoding, projecting and re-encoding a stored row is much slower per byte
+ * than moving it over a Unix socket. Measured through the real daemon and
+ * real core: a 1 MiB update blocks ~9 s (paragraphs) or ~4 s (tiny blocks),
+ * an 8 MiB update ~34-37 s, and a 32 MiB update ~145 s. That is about
+ * 220 B/ms at 32 MiB, so this floor (128 B/ms) leaves roughly 2x headroom:
+ * the deadline cannot be what refuses a write that would finish.
+ */
+export const SIZE_SCALED_PROCESSING_BYTES_PER_MS = 128;
+
+/**
+ * Scale a deadline by the number of bytes one exchange carries.
+ *
+ * `base` is the configured bound; the result is `base` plus the time the bytes
+ * may take at `bytesPerMs` (the transfer floor by default). Monotonic in
+ * `bytes` and never below `base`, so a larger note never gets a shorter
+ * deadline than a smaller one.
+ */
+export function scaleDeadlineForBytes(
+  baseMs: number,
+  bytes: number,
+  bytesPerMs: number = SIZE_SCALED_DEADLINE_BYTES_PER_MS,
+): number {
+  if (!Number.isFinite(bytes) || bytes <= 0) return baseMs;
+  if (!Number.isFinite(bytesPerMs) || bytesPerMs <= 0) return baseMs;
+  return baseMs + Math.ceil(bytes / bytesPerMs);
+}
 
 /**
  * Largest native (`tiptap`) document envelope the bridge will decode.
@@ -732,9 +806,12 @@ export const BODY_RECEIVE_TIMEOUT_MS = 30_000;
  * check after decoding. The serializer has its own entry: reading a document
  * that is already written and producing a new one are different decisions.
  *
- * Staging value: twice the 4 MiB second-step read bound — the whole-document
- * check measures the JSON form of the envelope, whose overhead over the
- * raw `data` bytes is what the factor covers. The #337 ceiling step
+ * This is the read path's default. A write path that has to decode the stored
+ * row it is replacing passes its own transport-sized bound explicitly to
+ * `decodeNoteDocumentNative`, so a large note can be updated without widening
+ * what a read attempt may walk.
+ *
+ * Staging value: twice the 4 MiB second-step read bound. The #337 ceiling step
  * replaces it with Notesnook's own limit.
  */
 export const NATIVE_DECODE_BYTES = 8_388_608;
@@ -742,13 +819,16 @@ export const NATIVE_DECODE_BYTES = 8_388_608;
 /**
  * Largest native document the serializer will emit.
  *
- * Separate from the decode bound on purpose. They are equal today and they move
- * at different times: the read side may be widened to open a document already
- * written, while what the serializer is willing to produce is a write-side
- * decision that should not follow it. One number for both would drag one along
- * with the other.
+ * Separate from the decode bound on purpose: the read side may be widened to
+ * open a document already written, while what the serializer is willing to
+ * produce is a write-side decision. The owner ruling removed the note-size
+ * rule; this is the write transport ceiling, the memory the produced envelope
+ * has to exist in, not a limit on how large a document may be. An envelope
+ * rendered from a transport-sized document can be larger than its input, so
+ * this is checked as a memory bound and a refusal here is a resource failure,
+ * never a note-size judgement.
  */
-export const NATIVE_EMIT_BYTES = 262_144;
+export const NATIVE_EMIT_BYTES = WRITE_TRANSPORT_BYTES;
 
 /**
  * Largest payload a single conflict resolution may carry.
@@ -760,25 +840,34 @@ export const NATIVE_EMIT_BYTES = 262_144;
 export const CONFLICT_RESOLVE_PAYLOAD_BYTES = 65_536;
 
 /**
- * Largest stored payload the Markdown write codec will emit.
+ * Allocation guard for the Markdown write codec's emitted payload.
  *
- * This is an allocation guard, not an admission rule. It exists so a runaway
- * encode cannot allocate without bound; it is not the size a note is allowed to
- * be. The codec must be able to produce a row bigger than admission, because
- * admission (which tracks the server limit) may move while the codec's own guard
- * stays put — and an injected codec need not honour this value at all.
- *
- * What a note is allowed to be is decided after encoding, in the write adapter,
- * against `ADMISSION_ROW_BYTES`. That check is deliberately downstream of the
- * codec so it binds whatever codec is installed.
+ * This is not a note-size rule and never refuses a write for being large: the
+ * codec's input is already bounded by the write transport, and HTML escaping
+ * expands one input byte by at most six (`&` → `&amp;` is five, a control
+ * byte would be six and is refused before encoding). At six times the
+ * transport ceiling the guard cannot bind for any input the transport can
+ * deliver, so it only stops a runaway encode of a value that never came from
+ * the wire.
  */
-export const MARKDOWN_CODEC_STORED_BYTES = 1_048_576;
+export const MARKDOWN_CODEC_STORED_BYTES = 6 * WRITE_TRANSPORT_BYTES;
 
-/** Largest stored title, in bytes, for a title bounded at 256 characters. */
-export const STORED_TITLE_BYTES = 1_024;
+/**
+ * Largest stored title the write composition will relay, in bytes.
+ *
+ * The owner ruling removed the 256-character title rule; a title is carried in
+ * the request frame, so the frame is its only real bound. This is the write
+ * transport ceiling and never refuses a title the frame could carry.
+ */
+export const STORED_TITLE_BYTES = WRITE_TRANSPORT_BYTES;
 
-/** Largest fragment a single `notes.append` may carry. */
-export const FRAGMENT_BYTES = 32_768;
+/**
+ * Largest fragment a single `notes.append` may carry.
+ *
+ * The transport ceiling, not a note-size rule: an append fragment is a body
+ * field and travels through the same declared-body path as any other write.
+ */
+export const FRAGMENT_BYTES = WRITE_TRANSPORT_BYTES;
 
 /**
  * Largest single block in a decoded document.
@@ -787,19 +876,17 @@ export const FRAGMENT_BYTES = 32_768;
  * `NATIVE_DECODE_BYTES`: the validator's whole-document check multiplies the
  * block count by this cap, so raising this one raises that product too.
  *
- * Staging value: twice the 4 MiB second-step read bound — a block's
- * serialized form is larger than the stored bytes it came from, and a cap
- * set at the row ceiling itself refuses a note at exactly that ceiling.
- * The #337 ceiling step replaces it with Notesnook's own limit.
+ * Shared by the read and write validators (one NoteDocument code path), so it
+ * is deliberately left at its current value while the write-side bounds move:
+ * raising it changes which refusal a read reports, which is the parallel
+ * read-bound work. The write-side rule is the transport ceiling below.
  */
 export const DOCUMENT_BLOCK_BYTES = 8_388_608;
 
 /**
  * Largest single inline run in a decoded document.
  *
- * Staging value: twice the 4 MiB second-step read bound, for the same
- * serialized-overhead reason as {@link DOCUMENT_BLOCK_BYTES}; the #337
- * ceiling step replaces it with Notesnook's own limit.
+ * Same shared-validator rule as {@link DOCUMENT_BLOCK_BYTES}.
  */
 export const DOCUMENT_INLINE_BYTES = 8_388_608;
 
@@ -855,42 +942,49 @@ export const NOTES_GET_MARKDOWN_BYTES = 262_144;
  */
 export const NOTES_QUERY_BYTES = 4 * 1024 * 1024;
 
-/** Largest Markdown a single note document may be parsed from. */
-export const DOCUMENT_MARKDOWN_BYTES = 4 * 1024 * 1024;
+/**
+ * Largest Markdown a single note document may be parsed from.
+ *
+ * The write transport ceiling: the versioned-document parser is a write path,
+ * and the owner ruling removed its note-size rule.
+ */
+export const DOCUMENT_MARKDOWN_BYTES = WRITE_TRANSPORT_BYTES;
 
 /** Largest Markdown the operator editor will accept for one edit. */
-export const EDITOR_MARKDOWN_BYTES = 4 * 1024 * 1024;
+export const EDITOR_MARKDOWN_BYTES = WRITE_TRANSPORT_BYTES;
 
 /** Largest search query text the operator read runtime will read. */
 export const NOTES_READ_QUERY_BYTES = 4 * 1024 * 1024;
 
 /** Largest content a single operator undo preimage may carry. */
-export const NOTES_UNDO_CONTENT_BYTES = 4 * 1024 * 1024;
+export const NOTES_UNDO_CONTENT_BYTES = WRITE_TRANSPORT_BYTES;
 
 /**
  * Largest single record in the daemon operation store.
  *
  * The store holds small JSON metadata and a trusted-editor content snapshot
  * for an in-flight create or edit; it does not hold a stored-form preimage.
- * This value is why an operator edit whose content approaches this size is
- * refused, independently of the content caps.
+ * The owner ruling removed the note-size rule, so this is the write transport
+ * ceiling rather than a second, smaller content cap.
  */
-export const UNDO_RECORD_BYTES = 65_536;
+export const UNDO_RECORD_BYTES = WRITE_TRANSPORT_BYTES;
 
 /**
  * Default total the daemon operation store retains across all records.
  *
  * A default, not an enforced ceiling: the store validates that a caller's
  * value is positive but does not bound it from above. Only `UNDO_RECORD_BYTES`
- * has a hard ceiling in the validation path.
+ * has a hard ceiling in the validation path, and this stays above it so one
+ * transport-sized record always fits.
  */
-export const UNDO_TOTAL_BYTES = 8 * 1024 * 1024;
+export const UNDO_TOTAL_BYTES = 2 * WRITE_TRANSPORT_BYTES;
 
 /**
  * Frozen view of the registry, for tests and for callers that need to assert
  * on the whole set at once.
  */
 export const SIZE_LIMITS = Object.freeze({
+  WRITE_TRANSPORT_BYTES,
   OPERATOR_FRAME_BYTES,
   RPC_FRAME_BYTES,
   RPC_RESPONSE_BYTES,

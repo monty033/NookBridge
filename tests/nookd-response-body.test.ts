@@ -18,7 +18,11 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { PROJECTION_MARKDOWN_BYTES, RESPONSE_BODY_BYTES } from "../src/core/size-limits.js";
+import {
+  PROJECTION_MARKDOWN_BYTES,
+  RESPONSE_BODY_BYTES,
+  scaleDeadlineForBytes,
+} from "../src/core/size-limits.js";
 import { createLogger } from "../src/logging/logger.js";
 import { NookdSocketClient } from "../src/mcp/socket-client.js";
 import type * as NoteDocumentMarkdown from "../src/core/note-document-markdown.js";
@@ -722,8 +726,10 @@ describe("a peer that goes away mid-body", () => {
     });
     expect(started.contentReads.length).toBe(contentReadsBefore);
     // Well past the deadline, read again: whatever the kernel held arrives,
-    // then the close the daemon issued when the deadline expired.
-    await delay(1_000);
+    // then the close the daemon issued when the deadline expired. The
+    // deadline scales with the 8 MiB body (owner ruling), so the wait does too.
+    const sendDeadlineMs = scaleDeadlineForBytes(300, RESPONSE_BODY_BYTES);
+    await delay(sendDeadlineMs + 200);
     socket.resume();
     const outcome = await Promise.race([
       closed.then(() => "closed"),
@@ -740,7 +746,7 @@ describe("a peer that goes away mid-body", () => {
         event: "rpc.request.timeout",
         outcome: "timeout",
         method: "notes.get",
-        latencyMs: 300,
+        latencyMs: scaleDeadlineForBytes(300, RESPONSE_BODY_BYTES),
       }),
     );
     const audited = JSON.stringify(records);

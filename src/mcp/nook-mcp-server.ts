@@ -42,9 +42,10 @@ import { NookdSocketClient, type NookdSocketFailure } from "./socket-client.js";
 import { NoteReadService, type NoteReadAnswer } from "./note-read-service.js";
 import {
   MCP_QUERY_BYTES,
-  RPC_CONTENT_BYTES,
+  RPC_FRAME_BYTES,
   RPC_IDENTIFIER_BYTES,
   RPC_TITLE_BYTES,
+  WRITE_TRANSPORT_BYTES,
 } from "../core/size-limits.js";
 import {
   NOTESNOOK_LIST_KINDS,
@@ -113,8 +114,14 @@ export const FORBIDDEN_TOOL_NAMES: ReadonlyArray<string> = Object.freeze([
  * accept a query that the underlying RPC would reject.
  */
 export const NOOK_MCP_MAX_QUERY_BYTES = MCP_QUERY_BYTES;
-export const NOOK_MCP_MAX_CONTENT_BYTES = RPC_CONTENT_BYTES;
+// Owner ruling (unbounded writes): the MCP surface imposes no note-size limit
+// of its own. These are the write transport ceiling, not content rules; the
+// daemon's frame and body bounds are the only wire limits.
+export const NOOK_MCP_MAX_CONTENT_BYTES = WRITE_TRANSPORT_BYTES;
+/** The read selector's title bound: unchanged by the write ruling. */
 export const NOOK_MCP_MAX_TITLE_BYTES = RPC_TITLE_BYTES;
+/** The write title bound: the transport, because a title has no smaller rule. */
+export const NOOK_MCP_MAX_WRITE_TITLE_BYTES = WRITE_TRANSPORT_BYTES;
 export const NOOK_MCP_MAX_IDENTIFIER_BYTES = RPC_IDENTIFIER_BYTES;
 export const NOOK_MCP_MAX_TAGS = 16;
 export const NOOK_MCP_MAX_REVISION_BYTES = 36;
@@ -303,7 +310,11 @@ const CREATE_NOTE_TOOL_DEFINITION = Object.freeze({
   inputSchema: Object.freeze({
     type: "object",
     properties: Object.freeze({
-      title: Object.freeze({ type: "string", minLength: 1, maxLength: NOOK_MCP_MAX_TITLE_BYTES }),
+      title: Object.freeze({
+        type: "string",
+        minLength: 1,
+        maxLength: NOOK_MCP_MAX_WRITE_TITLE_BYTES,
+      }),
       content: Object.freeze({
         type: "string",
         minLength: 1,
@@ -394,7 +405,7 @@ const UPDATE_NOTE_TOOL_DEFINITION = Object.freeze({
           title: Object.freeze({
             type: "string",
             minLength: 1,
-            maxLength: NOOK_MCP_MAX_TITLE_BYTES,
+            maxLength: NOOK_MCP_MAX_WRITE_TITLE_BYTES,
           }),
           content: Object.freeze({
             type: "string",
@@ -570,7 +581,7 @@ const getNoteInputSchema = {
     .describe("Opaque preparing handle; exclusive with every selector."),
 };
 const createNoteInputSchema = {
-  title: z.string().min(1).max(NOOK_MCP_MAX_TITLE_BYTES),
+  title: z.string().min(1).max(NOOK_MCP_MAX_WRITE_TITLE_BYTES),
   content: z.string().min(1).max(NOOK_MCP_MAX_CONTENT_BYTES),
   notebookId: z.string().min(1).max(NOOK_MCP_MAX_IDENTIFIER_BYTES).optional(),
   // Closed-list-intent selector.  The Zod enum is generated from the
@@ -599,7 +610,7 @@ const updateNoteInputSchema = {
     .regex(/^rev_[0-9a-f]{32}$/),
   patch: z
     .object({
-      title: z.string().min(1).max(NOOK_MCP_MAX_TITLE_BYTES).optional(),
+      title: z.string().min(1).max(NOOK_MCP_MAX_WRITE_TITLE_BYTES).optional(),
       content: z.string().min(1).max(NOOK_MCP_MAX_CONTENT_BYTES).optional(),
       notebookId: z.string().min(1).max(NOOK_MCP_MAX_IDENTIFIER_BYTES).optional(),
       tags: z
@@ -973,7 +984,7 @@ async function invokeCreateNote(
       return toMcpErrorResult("invalid_request");
     const title = input.title;
     const content = input.content;
-    if (!isBoundedText(title, NOOK_MCP_MAX_TITLE_BYTES) || !isAppendableMarkdown(content))
+    if (!isBoundedText(title, NOOK_MCP_MAX_WRITE_TITLE_BYTES) || !isAppendableMarkdown(content))
       return toMcpErrorResult("invalid_request");
     const notebookId = input.notebookId;
     if (notebookId !== undefined && !isBoundedIdentifier(notebookId))
@@ -1260,7 +1271,7 @@ function normaliseUpdatePatch(value: unknown): Record<string, unknown> {
   const patch: Record<string, unknown> = {};
   for (const key of Object.keys(value)) {
     const field = value[key];
-    if (key === "title" && !isBoundedText(field, NOOK_MCP_MAX_TITLE_BYTES))
+    if (key === "title" && !isBoundedText(field, NOOK_MCP_MAX_WRITE_TITLE_BYTES))
       throw new UpdatePatchValidationError();
     if (key === "content" && !isAppendableMarkdown(field)) throw new UpdatePatchValidationError();
     if (key === "notebookId" && !isBoundedIdentifier(field)) throw new UpdatePatchValidationError();
@@ -1289,7 +1300,7 @@ function projectCreateResult(result: BoundedWriteResult): CallToolResult {
     const value = result.envelope.result as unknown as Record<string, unknown>;
     if (
       !isBoundedIdentifier(value.id) ||
-      !isBoundedCount(value.titleBytes, NOOK_MCP_MAX_TITLE_BYTES) ||
+      !isBoundedCount(value.titleBytes, RPC_FRAME_BYTES) ||
       !isBoundedCount(value.contentBytes)
     )
       return toMcpErrorResult("service_unavailable");

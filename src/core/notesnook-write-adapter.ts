@@ -76,8 +76,7 @@ import {
 import type { NoteBlock } from "./note-document.js";
 import { classifyMarkdownVersionClaim } from "./note-document-version-claim.js";
 import { noteHtmlReadonlyMarkdown } from "./note-html-readonly-markdown.js";
-import { fitsResponsePreflight, STAGE5_RPC_LIMITS } from "../service/rpc-protocol.js";
-import { ADMISSION_ROW_BYTES, NOTESNOOK_ROW_ADMISSION_BYTES } from "./size-limits.js";
+import { ADMISSION_ROW_BYTES, WRITE_TRANSPORT_BYTES } from "./size-limits.js";
 import { syncRowBytes } from "./sync-row-bytes.js";
 import {
   createNotesnookRecoveryMarker,
@@ -86,30 +85,13 @@ import {
 } from "./notesnook-recovery-journal.js";
 
 /**
- * The write-side half of the bridge's size contract.
+ * The write-side content guard.
  *
- * A row the read path will not accept must never reach storage. The codec's own
- * bound is an allocation guard, not an admission rule, and an injected codec is
- * free to ignore it — so every encoded row is measured here, after encoding and
- * before any mutator, against `ADMISSION_ROW_BYTES`. The shape issue #331
- * describes is a row that passes the codec's guard but exceeds the read
- * threshold: written, then refused when someone tries to open it. Measuring
- * against admission, which the registry keeps at or below the read threshold,
- * stops that row being written at all.
- *
- * The check is on the produced row, never on the caller's Markdown: escaping and
- * block tagging make the row larger, and by a ratio that depends on the shape of
- * the content, so an input-side check cannot decide this.
- *
- * Both ends matter, for different reasons. An empty row would be rejected by the
- * reader outright, so it is refused here rather than stored. An oversized row is
- * one this path must not create: admission is the rule for what may still be
- * written, and keeping it at or below the read threshold means a row this guard
- * admits is one the reader can open.
- *
- * The two conditions are different diagnoses, so they carry different codes: an
- * empty row is content we cannot represent, an oversized one is content too
- * large to store.
+ * Owner ruling (unbounded writes): NookBridge imposes no note-size limit
+ * stricter than Notesnook's own, and Notesnook has none. This guard therefore
+ * no longer refuses an oversized produced row; the only remaining condition is
+ * the empty row, which the reader would reject outright, so it is refused here
+ * with the content code rather than stored.
  */
 function assertAdmittedRow(stored: NotesnookStoredContent): NotesnookStoredContent {
   // The codec is an injected seam. A return value that is not a stored content
@@ -131,25 +113,22 @@ function assertAdmittedRow(stored: NotesnookStoredContent): NotesnookStoredConte
       "Notesnook write adapter: encoded content is empty and the bridge cannot read it back",
     );
   }
-  if (Buffer.byteLength(stored.data, "utf8") > ADMISSION_ROW_BYTES) {
-    throw adapterError(
-      "too_large",
-      "Notesnook write adapter: encoded content exceeds what the write path admits",
-    );
-  }
+  // Owner ruling (unbounded writes): there is no produced-row size refusal.
+  // Notesnook has no note-size limit, so this path must not impose one; the
+  // write transport's memory ceiling is the only remaining bound and it is
+  // not applied here as a content rule.
   return stored;
 }
 
 // ---------------------------------------------------------------------------
-// P admission (batch-jam guard layers 1-2).
+// P measurement (batch-jam accounting).
 //
-// `assertAdmittedRow` above measures `data` bytes. The server bound is on
-// P — the serialized row — so every produced row is additionally measured
-// here, before any mutator, against `NOTESNOOK_ROW_ADMISSION_BYTES` and
-// the coordinator's pending-byte budget. At today's data bound neither
-// check can bind (P ≤ ~6 × ADMISSION_ROW_BYTES ≪ the admission bound, and
-// at most 64 pending markers × that P ≪ the budget), so no write outcome
-// changes until the data bound rises.
+// The server bound is on P — the serialized row — so every produced row is
+// measured here and the value is reported on the result for the pending
+// marker. Owner ruling (unbounded writes): it is no longer a refusal on the
+// write path, neither against `NOTESNOOK_ROW_ADMISSION_BYTES` nor against
+// the coordinator's pending-byte budget; the budget still governs what a push
+// batch may carry when sync runs.
 //
 // The row measured is a replica built from the fields this adapter
 // actually knows: the existing row's id/noteId/type (or, for a create,
@@ -160,10 +139,11 @@ function assertAdmittedRow(stored: NotesnookStoredContent): NotesnookStoredConte
 // `dateResolved` null); timestamps are width-normalised 13-digit epoch
 // milliseconds, which is all P depends on. No field is ever `undefined`:
 // a present-undefined boolean would measure as `false` (S0 nit-2), so the
-// replica measures the stored form by construction. The 4 KiB
-// NOTESNOOK_ROW_GUARD_BYTES inside the admission bound covers the drift
-// this replica cannot see (a stored `sessionId`/`dateResolved`, a
-// `localOnly` tombstone it would overcount — the safe direction).
+// replica measures the stored form by construction. The sync coordinator's
+// own budget still uses this value, and the 4 KiB NOTESNOOK_ROW_GUARD_BYTES
+// inside its admission bound covers the drift this replica cannot see (a
+// stored `sessionId`/`dateResolved`, a `localOnly` tombstone it would
+// overcount — the safe direction).
 // ---------------------------------------------------------------------------
 
 /** Context the admission replica needs beyond the produced content. */
@@ -238,19 +218,6 @@ export function measureAdmissionSyncRow(
   context: AdmissionSyncRowContext,
 ): number {
   return syncRowBytes(buildAdmissionSyncRow(stored, context));
-}
-
-/**
- * Pending-byte budget seam handed to the adapter by production wiring
- * (the sync coordinator). Absent on legacy constructions, where layer 2
- * is not enforced; the composition/coordinator still record P in markers
- * whenever the adapter returns it.
- */
-export interface NotesnookSyncRowBudgetSeam {
-  readonly checkSyncRowCapacity: (candidate: {
-    readonly syncRowBytes: number;
-    readonly noteId?: string;
-  }) => unknown;
 }
 
 // ---------------------------------------------------------------------------
@@ -427,14 +394,6 @@ export interface NotesnookWriteAdapterOptions {
   readonly codec: NotesnookWriteMarkdownCodec;
   /** Optional encrypted metadata journal for compensation failures. */
   readonly recoveryJournal?: NotesnookRecoveryJournal;
-  /**
-   * Optional pending-byte budget seam (batch-jam guard layer 2). When
-   * present, a produced row whose P would push the deduped pending total
-   * over budget is refused `sync_required` before any mutator runs.
-   * Absent on legacy constructions; production wiring supplies the
-   * coordinator's `checkSyncRowCapacity`.
-   */
-  readonly syncRowBudget?: NotesnookSyncRowBudgetSeam;
 }
 
 // ---------------------------------------------------------------------------
@@ -495,13 +454,11 @@ export class NotesnookWriteAdapter {
   readonly #database: NotesnookWriteDatabase;
   readonly #codec: NotesnookWriteMarkdownCodec;
   readonly #recoveryJournal: NotesnookRecoveryJournal | undefined;
-  readonly #syncRowBudget: NotesnookSyncRowBudgetSeam | undefined;
 
   constructor(options: NotesnookWriteAdapterOptions) {
     this.#database = resolveWriteDatabase(options.source);
     this.#codec = resolveCodec(options.codec);
     this.#recoveryJournal = resolveRecoveryJournal(options.recoveryJournal);
-    this.#syncRowBudget = resolveSyncRowBudget(options.syncRowBudget);
     Object.freeze(this);
   }
 
@@ -582,10 +539,9 @@ export class NotesnookWriteAdapter {
       encoded = this.#encodeMarkdown(snapshot.content, plan.listKind);
     }
 
-    // Layer-1 P admission and the layer-2 pending-budget check, on the
-    // emitted row before `notesAdd`. A create has no candidate note id
-    // yet, so the budget check charges it as a new note.
-    const syncRowBytesValue = this.#assertAdmittedSyncRow(encoded, {
+    // P of the emitted row, recorded for the pending marker. A create has no
+    // candidate note id yet.
+    const syncRowBytesValue = measureAdmissionSyncRow(encoded, {
       id: CREATE_ADMISSION_ID,
       noteId: CREATE_ADMISSION_ID,
       dateEdited: Date.now(),
@@ -716,17 +672,13 @@ export class NotesnookWriteAdapter {
         "Notesnook write adapter: stored content cannot accept a Markdown append",
       );
     }
-    // The fragment is bounded by the contract; the composed row is what lands in
-    // storage, and appending grows it past the admission rule long before any
-    // single fragment is refused.
     next = assertAdmittedRow(next);
-    // P of the composed row (never the fragment alone), checked against
-    // the pending budget as a replacement of this note's current charge.
-    const syncRowBytesValue = this.#assertAdmittedSyncRow(next, {
+    // P of the composed row (never the fragment alone), recorded for the
+    // result/marker accounting only. Owner ruling: it is not a refusal rule.
+    const syncRowBytesValue = measureAdmissionSyncRow(next, {
       id: stored.id,
       noteId: stored.noteId,
       dateEdited: observed.dateEdited,
-      budgetNoteId: plan.id,
     });
 
     // Order matters.  The pinned `@notesnook/core@8.1.3` Content
@@ -969,9 +921,14 @@ export class NotesnookWriteAdapter {
       let currentVersionedMarkdown: string | undefined;
       if (!overStoredGate) {
         try {
+          // A write decodes the row it replaces; the read path's default
+          // bound is a read-side staging value, so the write passes its own
+          // transport-sized memory bound.
           const current = decodeNoteDocumentNative(
             { type: stored.type, data: stored.data },
             binding,
+            undefined,
+            WRITE_TRANSPORT_BYTES,
           );
           currentListKinds = collectTaskListKinds(current.document.blocks);
           soleCurrentListKind = currentListKinds.size === 1 ? [...currentListKinds][0] : undefined;
@@ -1009,7 +966,7 @@ export class NotesnookWriteAdapter {
           type: stored.type,
           data: plan.storedContent.data,
         });
-        syncRowBytesValue = this.#assertAdmittedSyncRow(preparedContent, admissionContext);
+        syncRowBytesValue = measureAdmissionSyncRow(preparedContent, admissionContext);
         contentBytes = Buffer.byteLength(preparedContent.data, "utf8");
       } else {
         const newContent = patch.content as string;
@@ -1083,7 +1040,7 @@ export class NotesnookWriteAdapter {
           // the stored-row gate above has already refused rows this path
           // cannot safely inspect, and at today's bounds this check
           // cannot bind before that gate.
-          syncRowBytesValue = this.#assertAdmittedSyncRow(preparedContent, admissionContext);
+          syncRowBytesValue = measureAdmissionSyncRow(preparedContent, admissionContext);
         } else if (claimsVersionedFormat || isHeaderlessVersioned) {
           // Versioned input is a distinct, fail-closed representation. Never
           // reinterpret a malformed/unknown version as legacy Markdown.
@@ -1095,6 +1052,8 @@ export class NotesnookWriteAdapter {
             const trusted = decodeNoteDocumentNative(
               { type: stored.type, data: stored.data },
               binding,
+              undefined,
+              WRITE_TRANSPORT_BYTES,
             );
             let document: ReturnType<typeof parseNoteDocumentMarkdown> | undefined;
             for (const source of claimsVersionedFormat ? [newContent] : headerlessSources) {
@@ -1159,7 +1118,7 @@ export class NotesnookWriteAdapter {
           // encoded row goes through this guard, and a versioned update must not
           // be the one path that can store a row admission would refuse.
           preparedContent = assertAdmittedRow(nativePrepared);
-          syncRowBytesValue = this.#assertAdmittedSyncRow(preparedContent, admissionContext);
+          syncRowBytesValue = measureAdmissionSyncRow(preparedContent, admissionContext);
         } else {
           // The legacy codec cannot preserve native list-title metadata. Refuse
           // rather than silently flattening a titled or opaque list.
@@ -1184,6 +1143,8 @@ export class NotesnookWriteAdapter {
               const decoded = decodeNoteDocumentNative(
                 { type: stored.type, data: stored.data },
                 binding,
+                undefined,
+                WRITE_TRANSPORT_BYTES,
               );
               hasPreserved = containsOpaqueBlock(decoded.document.blocks);
             } catch {
@@ -1238,7 +1199,7 @@ export class NotesnookWriteAdapter {
           // would report "too large" as "unsupported" on this path only.
           const encoded = this.#encodeMarkdown(newContent, effectiveListKind);
           preparedContent = { type: stored.type, data: encoded.data };
-          syncRowBytesValue = this.#assertAdmittedSyncRow(preparedContent, admissionContext);
+          syncRowBytesValue = measureAdmissionSyncRow(preparedContent, admissionContext);
         }
       }
       // Only the prepared bytes are written forward; the stored shape
@@ -1724,57 +1685,6 @@ export class NotesnookWriteAdapter {
     }
   }
 
-  /**
-   * Layer-1 P admission plus the layer-2 pending-budget check for one
-   * produced row, before any mutator runs. Returns the row's P for the
-   * result/marker accounting. The budget refusal is the brief's
-   * composition-level `sync_required` refusal, raised here instead: the
-   * adapter is the first actor that knows the emitted row's P while a
-   * refusal still mutates nothing, and the composition releases its
-   * write-ahead intent for this code exactly as for a capacity refusal.
-   */
-  #assertAdmittedSyncRow(
-    stored: NotesnookStoredContent,
-    context: AdmissionSyncRowContext & { readonly budgetNoteId?: string },
-  ): number {
-    const rowBytes = measureAdmissionSyncRow(stored, context);
-    if (rowBytes > NOTESNOOK_ROW_ADMISSION_BYTES) {
-      throw adapterError(
-        "too_large",
-        "Notesnook write adapter: encoded content exceeds the Notesnook sync row bound",
-      );
-    }
-    this.#checkSyncRowBudget(rowBytes, context.budgetNoteId);
-    return rowBytes;
-  }
-
-  #checkSyncRowBudget(rowBytes: number, noteId?: string): void {
-    const seam = this.#syncRowBudget;
-    if (seam === undefined) return;
-    let kind: unknown;
-    try {
-      const raw: unknown = seam.checkSyncRowCapacity(
-        Object.freeze(
-          noteId === undefined ? { syncRowBytes: rowBytes } : { syncRowBytes: rowBytes, noteId },
-        ),
-      );
-      kind =
-        typeof raw === "object" && raw !== null
-          ? (raw as Record<string, unknown>)["kind"]
-          : undefined;
-    } catch {
-      throw adapterError("sync_failed", "Notesnook write adapter: sync row budget check failed");
-    }
-    if (kind === "accept") return;
-    if (kind === "full") {
-      throw adapterError(
-        "sync_required",
-        "Notesnook write adapter: pending sync rows exceed the push budget; sync and retry",
-      );
-    }
-    throw adapterError("sync_failed", "Notesnook write adapter: sync row budget check failed");
-  }
-
   #encodeMarkdown(markdown: string, listKind?: NotesnookListKind): NotesnookStoredContent {
     let encoded: NotesnookStoredContent;
     try {
@@ -1802,13 +1712,12 @@ export class NotesnookWriteAdapter {
    * Read the stored content row for a write, raw by id first.
    *
    * `contentFindByNoteId` runs core's `preProcess`, which on an id-less row
-   * inserts block ids and PERSISTS the enlarged row on this thread before any
-   * size gate sees it (issue #366).  For a row over `ADMISSION_ROW_BYTES` that
-   * rewrite is a multi-second stall and a mutation of a row the write is about
-   * to refuse, so when the seam offers the pure by-id read and the note names
-   * its content row, the raw row is returned and the existing gates refuse it
-   * exactly as they refuse the rewritten one.  Within the bound (or with no
-   * content id) the lookup falls through to `contentFindByNoteId`, unchanged.
+   * inserts block ids and PERSISTS the enlarged row on this thread (issue
+   * #366). Owner ruling (unbounded writes): there is no longer a size gate
+   * that could justify falling through to it for a large row, so whenever the
+   * seam offers the pure by-id read and the note names its content row, the
+   * raw row is returned. Only a seam without that read, or a note with no
+   * content id, uses `contentFindByNoteId`.
    */
   async #readStoredContentForWrite(
     observed: NotesnookWriteNoteMetadata,
@@ -1820,11 +1729,7 @@ export class NotesnookWriteAdapter {
     const raw = this.#database.contentGetById;
     if (raw !== undefined && contentId !== undefined) {
       const row = await this.#safe("contentGetById", () => raw(contentId, observed.id));
-      if (row !== undefined) {
-        const overBound =
-          typeof row.data !== "string" || Buffer.byteLength(row.data, "utf8") > ADMISSION_ROW_BYTES;
-        if (overBound) return row;
-      }
+      if (row !== undefined) return row;
     }
     return this.#safe("contentFindByNoteId", () => this.#database.contentFindByNoteId(observed.id));
   }
@@ -2260,31 +2165,28 @@ function withResolvedListKind(
  * touch a mutator, the native output must also survive the same strict decode
  * and Markdown projection the public `notes.get` reader performs, reproduce the
  * requested document byte-for-byte (an unwrapped task list reads back wrapped
- * with its resolved list intent), and fit the reader's response limits, so the
- * note cannot be written in a form the public reader would degrade or withhold.
+ * with its resolved list intent), so the note cannot be written in a form the
+ * public reader would degrade. It is deliberately not bounded by the
+ * single-frame response budget (owner ruling): a large note is readable through
+ * the negotiated body path, and refusing to write it because a non-negotiated
+ * read could not return it would be a note-size rule.
  */
 function encodeVersionedCreate(content: string, plan: CreateNotePlan): NotesnookStoredContent {
   try {
     const document = parseNoteDocumentMarkdown(content);
     const stored = serializeNoteDocumentNative(document, { listKind: plan.listKind });
-    const decoded = decodeNoteDocumentNative(stored, CREATE_PREFLIGHT_BINDING);
+    const decoded = decodeNoteDocumentNative(
+      stored,
+      CREATE_PREFLIGHT_BINDING,
+      undefined,
+      WRITE_TRANSPORT_BYTES,
+    );
     const readBack = serializeNoteDocumentMarkdown(decoded.document);
     const expected = serializeNoteDocumentMarkdown({
       version: 1,
       blocks: withResolvedListKind(document.blocks, plan.listKind),
     });
     if (readBack !== expected) throw new Error("parity");
-    if (Buffer.byteLength(readBack, "utf8") > STAGE5_RPC_LIMITS.maxResponseBytes) {
-      throw new Error("reader limit");
-    }
-    const charged = [
-      CREATE_PREFLIGHT_BINDING.noteId,
-      plan.title,
-      CREATE_PREFLIGHT_BINDING.revision,
-      ...(plan.notebookId === undefined ? [] : [plan.notebookId]),
-      readBack,
-    ];
-    if (!fitsResponsePreflight(charged)) throw new Error("reader limit");
     // The serializer's emit bound already measures the id-carrying form
     // (fresh runs carry block ids, issue #366), at the same bound value
     // `assertAdmittedRow` enforces on the other encoded paths.
@@ -2554,26 +2456,6 @@ function resolveRecoveryJournal(value: unknown): NotesnookRecoveryJournal | unde
       Reflect.apply(record.snapshot as (...args: unknown[]) => unknown, value, []) as ReturnType<
         NotesnookRecoveryJournal["snapshot"]
       >,
-  });
-}
-
-function resolveSyncRowBudget(value: unknown): NotesnookSyncRowBudgetSeam | undefined {
-  if (value === undefined) return undefined;
-  if (typeof value !== "object" || value === null) {
-    throw adapterError("invalid_input", "Notesnook write adapter: invalid sync row budget seam");
-  }
-  const record = value as Record<string, unknown>;
-  if (typeof record.checkSyncRowCapacity !== "function") {
-    throw adapterError("invalid_input", "Notesnook write adapter: invalid sync row budget seam");
-  }
-  return Object.freeze({
-    checkSyncRowCapacity: (candidate: {
-      readonly syncRowBytes: number;
-      readonly noteId?: string;
-    }) =>
-      Reflect.apply(record.checkSyncRowCapacity as (...args: unknown[]) => unknown, value, [
-        candidate,
-      ]),
   });
 }
 

@@ -30,10 +30,7 @@
 
 import { DETERMINISTIC_MARKDOWN_CODEC } from "./notesnook-write-codec.js";
 import { NotesnookWriteContractError } from "./notesnook-write-contract.js";
-import {
-  createNotesnookWriteAdapter,
-  type NotesnookSyncRowBudgetSeam,
-} from "./notesnook-write-adapter.js";
+import { createNotesnookWriteAdapter } from "./notesnook-write-adapter.js";
 import { bindNotesnookWriteRuntime } from "./notesnook-write-wiring.js";
 import {
   createNotesnookLocalWriteComposition,
@@ -137,29 +134,14 @@ export function createLiveLocalWriteComposition(
       // fabricates a remote receipt.
       executor: (() => ({ status: "failed" as const })) satisfies SyncExecutor,
     });
-  // Layer 2 of the batch-jam guard: the adapter refuses a produced row
-  // (`sync_required`, before any mutator) when its P would push the
-  // coordinator's deduped pending total over budget. The seam is bound
-  // only when the supplied handle provides the check — production and
-  // the fallback above are real coordinators and always do; legacy test
-  // handles without it keep the pre-budget behaviour.
-  let syncRowBudget: NotesnookSyncRowBudgetSeam | undefined;
-  try {
-    const check = (coordinator as unknown as Record<string, unknown>)["checkSyncRowCapacity"];
-    if (typeof check === "function") {
-      syncRowBudget = {
-        checkSyncRowCapacity: (candidate) =>
-          Reflect.apply(check as (...args: unknown[]) => unknown, coordinator, [candidate]),
-      };
-    }
-  } catch {
-    syncRowBudget = undefined;
-  }
+  // Owner ruling (unbounded writes): the adapter no longer refuses a write
+  // against the coordinator's pending-byte budget. The budget still governs
+  // what a push batch may carry when sync runs; it is not a note-size rule
+  // on the write path.
   const adapter = createNotesnookWriteAdapter({
     source: seam,
     codec: DETERMINISTIC_MARKDOWN_CODEC,
     ...(options.recoveryJournal === undefined ? {} : { recoveryJournal: options.recoveryJournal }),
-    ...(syncRowBudget === undefined ? {} : { syncRowBudget }),
   });
   return createNotesnookLocalWriteComposition({
     adapter,

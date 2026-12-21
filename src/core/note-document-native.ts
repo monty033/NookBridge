@@ -2388,18 +2388,19 @@ interface DecodeInput {
  * Shared with the chunked entry point so that the two cannot classify an
  * envelope, or a binding, differently from one another.
  */
-function decodeInput(envelope: unknown, binding: NativeNoteBinding): DecodeInput {
-  const key = bindingKey(binding, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES);
-  const r = record(snapshot(envelope, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES), ["type", "data"]);
+function decodeInput(
+  envelope: unknown,
+  binding: NativeNoteBinding,
+  maxBytes: number = MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
+): DecodeInput {
+  const key = bindingKey(binding, maxBytes);
+  const r = record(snapshot(envelope, maxBytes), ["type", "data"]);
   if ((r.type !== "html" && r.type !== "tiptap") || typeof r.data !== "string")
     defer("envelope_shape");
   // A string body under an unknown type is still scanned as markup, so its
   // class is certified like any other; with no string body there is none.
   const data = typeof r.data === "string" ? r.data : "";
-  const original = bounded(
-    { type: r.type as NotesnookStoredContent["type"], data },
-    MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
-  );
+  const original = bounded({ type: r.type as NotesnookStoredContent["type"], data }, maxBytes);
   return { key, data, original };
 }
 
@@ -3014,9 +3015,16 @@ export function decodeNoteDocumentNative(
    * valid value decodes the same document.
    */
   spanNodes?: number,
+  /**
+   * Input bound for this decode. Omitted, the read path's
+   * `MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES`. A write path that must decode the
+   * stored row it is replacing passes its transport-sized bound here; this is
+   * a memory bound for a buffer that must exist whole, not a note-size rule.
+   */
+  maxDecodeBytes?: number,
 ): { readonly document: NoteDocumentV1; readonly context: NativeNoteContext } {
   return scanned(() => {
-    const { key, data, original } = decodeInput(envelope, binding);
+    const { key, data, original } = decodeInput(envelope, binding, maxDecodeBytes);
     const roots = elements(parseHtml(data));
     if (!roots.length && data.trim()) defer("document_without_blocks");
     let content: HtmlNode[] = roots;

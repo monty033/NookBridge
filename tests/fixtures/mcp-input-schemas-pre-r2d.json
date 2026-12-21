@@ -85,12 +85,12 @@
       "title": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 256
+        "maxLength": 268435456
       },
       "content": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 27000
+        "maxLength": 268435456
       },
       "notebookId": {
         "type": "string",
@@ -117,7 +117,7 @@
       "markdownFragment": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 27000
+        "maxLength": 268435456
       },
       "expectedRevision": {
         "type": "string",
@@ -154,12 +154,12 @@
           "title": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 256
+            "maxLength": 268435456
           },
           "content": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 27000
+            "maxLength": 268435456
           },
           "notebookId": {
             "type": "string",

@@ -53,6 +53,22 @@ tools; an unavailable tool must be denied by the service policy rather than
 silently widened. The [MCP tool reference](reference/mcp-tools.md) describes
 the currently compiled surface and its safety constraints.
 
+## Note write size
+
+There is no NookBridge note-size limit below Notesnook's own, and Notesnook
+has none: create, append and update accept any content or title the transport
+can carry. The transport ceiling is `WRITE_TRANSPORT_BYTES` (256 MiB): the
+MCP stdio buffer, the declared request body, the produced row and the
+operator undo record are each sized to it, so it is never the binding limit
+for a note `nookd` can hold in memory. Content larger than one RPC frame
+(64 KiB) travels through the existing protocol-2 body path automatically; the
+frame itself stays as framing. Deadlines scale with the byte count
+(`scaleDeadlineForBytes`, with separate transfer and processing rate floors),
+so a large write gets more time rather than a refusal. The stored-row gate, the P admission and the pending
+push budget no longer refuse a write for size; a row too large for the
+Notesnook sync server stays local and simply cannot be pushed, exactly as a
+large note behaves in Notesnook itself.
+
 ## Note read size
 
 `notesnook_get_note` can return Markdown for a stored row up to
@@ -62,15 +78,13 @@ for rows over 256 KiB, and the retry with `accept` returns the Markdown as a
 protocol-2 body (bounded by 8 MiB of Markdown). A stored row over that bound
 answers `unavailable`, as before. The bound is on P, not on `data` bytes, so a
 row dense in quotes or newlines can answer `unavailable` while its HTML is
-under 4 MiB. Edits to such a note are refused before any decode
-(`unsupported_content`, or `too_large` for a versioned body), exactly as they
-were before the bound moved: MCP tool content is capped at 27,000 bytes, the
-write admission bound is unchanged at 262,144 bytes, and the write path gates
-the stored row at that bound. Rows the bridge writes carry Notesnook block
-ids, and admission measures that stored form; a row stored without ids by
-another writer is read through the pure by-id content reader when the note
-names its content row, so core's first-read rewrite (issue #366) is no longer
-triggered on the read path. The operator surface (`nookctl notes get`, the
+under 4 MiB. Edits to such a note are no longer refused for its size: MCP tool
+content, the write contract and the stored-row gate carry no note-size rule
+below the transport ceiling (256 MiB, see "Note write size"). Rows the bridge
+writes carry Notesnook block ids; a row stored without ids by another writer
+is read through the pure by-id content reader when the note names its content
+row, so core's first-read rewrite (issue #366) is no longer triggered on the
+read path. The operator surface (`nookctl notes get`, the
 operator view and edit preimage) still refuses stored rows over 256 KiB.
 
 Known limits at 4 MiB (all categorical `unavailable`, never a partial note):

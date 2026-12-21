@@ -1927,8 +1927,10 @@ function parseRpcFrameInternal(input: Uint8Array, allowBody: boolean): RpcFrameR
     if (
       typeof title !== "string" ||
       title.length === 0 ||
-      title.length > STAGE5_RPC_LIMITS.maxTitleBytes ||
-      utf8ByteLength(title, STAGE5_RPC_LIMITS.maxTitleBytes) > STAGE5_RPC_LIMITS.maxTitleBytes ||
+      // Owner ruling: no title-size rule below Notesnook's. The title travels
+      // in this frame, so the frame is the only bound.
+      title.length > RPC_FRAME_BYTES ||
+      utf8ByteLength(title, RPC_FRAME_BYTES) > RPC_FRAME_BYTES ||
       hasControlCharacter(title)
     ) {
       throw rpcProtocolError("rpc protocol: request create title is invalid");
@@ -2095,8 +2097,9 @@ function parseRpcFrameInternal(input: Uint8Array, allowBody: boolean): RpcFrameR
       if (
         typeof value !== "string" ||
         value.length === 0 ||
-        value.length > STAGE5_RPC_LIMITS.maxTitleBytes ||
-        utf8ByteLength(value, STAGE5_RPC_LIMITS.maxTitleBytes) > STAGE5_RPC_LIMITS.maxTitleBytes ||
+        // Framing only: the title travels in this frame.
+        value.length > RPC_FRAME_BYTES ||
+        utf8ByteLength(value, RPC_FRAME_BYTES) > RPC_FRAME_BYTES ||
         hasControlCharacter(value)
       ) {
         throw rpcProtocolError("rpc protocol: update patch title is invalid");
@@ -2591,7 +2594,12 @@ export const parseRpcFrame: (input: Uint8Array) => RpcRequest = wrapProtocolBoun
  * error messages, `cause` chains, or context through the boundary.
  */
 function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Uint8Array {
-  const resultContentBytes = allowBody ? RESPONSE_BODY_BYTES : STAGE5_RPC_LIMITS.maxContentBytes;
+  // Owner ruling (unbounded writes): create/append/update report byte counts
+  // as accounting metadata, not content, so they are not measured against a
+  // content cap here. The old bound (the inline cap, or the response body
+  // bound on a negotiated path) turned a successful large write into a
+  // protocol error on the reply.
+  const resultContentBytes = Number.MAX_SAFE_INTEGER;
   if (envelope === null || typeof envelope !== "object" || arrayIsArray(envelope)) {
     throw rpcProtocolError("rpc protocol: response envelope must be a plain object");
   }
@@ -2946,7 +2954,9 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
       preflightResponseStringField(noteId, rawSum);
       if (
         !isNonNegativeFiniteNumber(resultRecord.titleBytes) ||
-        resultRecord.titleBytes > STAGE5_RPC_LIMITS.maxTitleBytes ||
+        // Owner ruling: titleBytes is accounting, and the title travels in
+        // the request frame, so the frame is its only bound.
+        resultRecord.titleBytes > RPC_FRAME_BYTES ||
         !isNonNegativeFiniteNumber(resultRecord.contentBytes) ||
         resultRecord.contentBytes > resultContentBytes
       ) {

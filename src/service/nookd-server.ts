@@ -76,6 +76,8 @@ import {
   NEGOTIATED_READ_REQUEST_TIMEOUT_MS,
   RESPONSE_BODY_BYTES,
   RPC_FRAME_BYTES,
+  SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+  scaleDeadlineForBytes,
 } from "../core/size-limits.js";
 
 const FRAME_PREFIX_BYTES = 4;
@@ -312,6 +314,13 @@ interface ConnectionState {
   closing: boolean;
   lastActivityMs: number;
   elapsedMs: number;
+  /**
+   * Time this connection may accumulate before it is torn down. It starts at
+   * the configured per-connection budget and is raised, per request, by the
+   * size-scaled allowance for the bytes that request carried (owner ruling: a
+   * time bound must not refuse a valid write for being large).
+   */
+  budgetMs: number;
   idleTimer: ReturnType<typeof scheduleTimeout> | undefined;
   /**
    * Runtime operations still settling after the transport moved on
@@ -451,6 +460,7 @@ export async function startNookdServer(
       closing: false,
       lastActivityMs: Date.now(),
       elapsedMs: 0,
+      budgetMs: normalized.abuseBounds.perConnectionBudgetMs,
       idleTimer: undefined,
       runtimeInFlight: new Set<Promise<unknown>>(),
       closePromise: stateResolver,
@@ -795,19 +805,17 @@ export async function startNookdServer(
     hasId: boolean,
   ): Promise<boolean> {
     let timer: ReturnType<typeof scheduleTimeout> | undefined;
+    // Owner ruling: the send deadline scales with the bytes it covers.
+    const sendDeadlineMs = scaleDeadlineForBytes(
+      normalized.abuseBounds.bodyReceiveTimeoutMs,
+      body.byteLength,
+    );
     const expired = new Promise<false>((resolve) => {
       timer = scheduleTimeout(() => {
-        audit(
-          "rpc.request.timeout",
-          "timeout",
-          method,
-          hasId,
-          normalized.abuseBounds.bodyReceiveTimeoutMs,
-          state.peerCategory,
-        );
+        audit("rpc.request.timeout", "timeout", method, hasId, sendDeadlineMs, state.peerCategory);
         destroyConnection(state);
         resolve(false);
-      }, normalized.abuseBounds.bodyReceiveTimeoutMs);
+      }, sendDeadlineMs);
     });
     try {
       const wrote = await Promise.race([
@@ -852,7 +860,7 @@ export async function startNookdServer(
         while (!state.closed && !state.closing) {
           if (
             state.requestsHandled >= normalized.maxRequestsPerConnection ||
-            state.elapsedMs >= normalized.abuseBounds.perConnectionBudgetMs
+            state.elapsedMs >= state.budgetMs
           ) {
             audit(
               "rpc.connection.budget_exceeded",
@@ -1008,17 +1016,24 @@ export async function startNookdServer(
               break;
             }
             state.body = bodyState;
+            // Owner ruling: a time bound scales with the bytes it covers, so a
+            // large but valid body is never refused for being large. The
+            // configured bound is the base, not the whole deadline.
+            const bodyReceiveDeadlineMs = scaleDeadlineForBytes(
+              normalized.abuseBounds.bodyReceiveTimeoutMs,
+              bodyRequest.body.bytes,
+            );
             bodyState.timer = scheduleTimeout(() => {
               audit(
                 "rpc.request.timeout",
                 "timeout",
                 bodyRequest.method,
                 bodyRequest.id.length > 0,
-                normalized.abuseBounds.bodyReceiveTimeoutMs,
+                bodyReceiveDeadlineMs,
                 state.peerCategory,
               );
               destroyConnection(state);
-            }, normalized.abuseBounds.bodyReceiveTimeoutMs);
+            }, bodyReceiveDeadlineMs);
             let continueFrame: Uint8Array;
             try {
               continueFrame = serializeDaemonRpcResponse({
@@ -1126,10 +1141,33 @@ export async function startNookdServer(
           // fallback allowance. Every other request keeps the configured
           // request timeout. No row-size peek is needed — the offer is
           // the size signal, and it is already parsed above.
+          // Owner ruling: a write's deadline scales with the bytes it carries
+          // (a body's declared size, or the frame that arrived), so a large
+          // note is never refused for being large. The negotiated read keeps
+          // its own read-side budget.
+          const requestPayloadBytes =
+            usedBody && request.body !== undefined ? request.body.bytes : next.frame.byteLength;
+          // The connection budget is a time bound too, so the bytes this
+          // request carried buy their scaled share of it before the
+          // post-request check runs. Without this a valid 32 MiB update
+          // (measured ~140 s) exceeded the 120 s default and the daemon tore
+          // the connection down with the reply still in its buffer.
+          state.budgetMs = Math.max(
+            normalized.abuseBounds.perConnectionBudgetMs,
+            scaleDeadlineForBytes(
+              normalized.abuseBounds.perConnectionBudgetMs,
+              requestPayloadBytes,
+              SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+            ),
+          );
           const effectiveRequestTimeoutMs =
             acceptBodyBytes !== undefined && request.method === "notes.get"
               ? negotiatedRequestTimeoutMs(normalized.abuseBounds.requestTimeoutMs)
-              : normalized.abuseBounds.requestTimeoutMs;
+              : scaleDeadlineForBytes(
+                  normalized.abuseBounds.requestTimeoutMs,
+                  requestPayloadBytes,
+                  SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+                );
           let timeoutHandle: ReturnType<typeof scheduleTimeout> | undefined;
           const timeout = new Promise<"timeout">((resolve) => {
             timeoutHandle = scheduleTimeout(() => resolve("timeout"), effectiveRequestTimeoutMs);
@@ -1193,7 +1231,7 @@ export async function startNookdServer(
             break;
           }
           if (raced === "cancelled") break;
-          if (state.elapsedMs >= normalized.abuseBounds.perConnectionBudgetMs) {
+          if (state.elapsedMs >= state.budgetMs) {
             audit(
               "rpc.connection.budget_exceeded",
               "budget_exceeded",
