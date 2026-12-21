@@ -173,6 +173,7 @@ export type NookdStartupRuntime = Pick<ServiceRuntime, "search" | "cleanup"> &
       | "status"
       | "listNotebooks"
       | "noteMetadata"
+      | "readNoteLockState"
       | "createNote"
       | "appendNote"
       | "updateNote"
@@ -597,6 +598,7 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
   let status: NookdStartupRuntime["status"];
   let listNotebooks: NookdStartupRuntime["listNotebooks"];
   let noteMetadata: NookdStartupRuntime["noteMetadata"];
+  let runtimeReadNoteLockState: NookdStartupRuntime["readNoteLockState"];
   let createNote: NookdStartupRuntime["createNote"];
   let appendNote: NookdStartupRuntime["appendNote"];
   let updateNote: NookdStartupRuntime["updateNote"];
@@ -629,6 +631,7 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
     const capturedStatus = runtime.status;
     const capturedListNotebooks = runtime.listNotebooks;
     const capturedNoteMetadata = runtime.noteMetadata;
+    const capturedReadNoteLockState = runtime.readNoteLockState;
     const capturedCreateNote = runtime.createNote;
     const capturedAppendNote = runtime.appendNote;
     const capturedUpdateNote = runtime.updateNote;
@@ -656,6 +659,8 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
       (capturedStatus !== undefined && typeof capturedStatus !== "function") ||
       (capturedListNotebooks !== undefined && typeof capturedListNotebooks !== "function") ||
       (capturedNoteMetadata !== undefined && typeof capturedNoteMetadata !== "function") ||
+      (capturedReadNoteLockState !== undefined &&
+        typeof capturedReadNoteLockState !== "function") ||
       (capturedCreateNote !== undefined && typeof capturedCreateNote !== "function") ||
       (capturedAppendNote !== undefined && typeof capturedAppendNote !== "function") ||
       (capturedUpdateNote !== undefined && typeof capturedUpdateNote !== "function") ||
@@ -691,6 +696,7 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
     status = capturedStatus;
     listNotebooks = capturedListNotebooks;
     noteMetadata = capturedNoteMetadata;
+    runtimeReadNoteLockState = capturedReadNoteLockState;
     createNote = capturedCreateNote;
     appendNote = capturedAppendNote;
     updateNote = capturedUpdateNote;
@@ -839,6 +845,9 @@ async function startNookdInternal(options: NookdStartupOptions): Promise<NookdSe
     ...(status === undefined ? {} : { status }),
     ...(visibleListNotebooks === undefined ? {} : { listNotebooks: visibleListNotebooks }),
     ...(noteMetadata === undefined ? {} : { noteMetadata }),
+    ...(runtimeReadNoteLockState === undefined
+      ? {}
+      : { readNoteLockState: runtimeReadNoteLockState }),
     ...(createNote === undefined ? {} : { createNote }),
     ...(appendNote === undefined ? {} : { appendNote }),
     ...(updateNote === undefined ? {} : { updateNote }),
