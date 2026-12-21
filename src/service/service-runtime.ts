@@ -177,6 +177,12 @@ export interface ServiceRuntime {
       }>
     | undefined
   >;
+  /**
+   * Decided lock state for one note, from metadata-only readers.  Optional:
+   * a runtime that cannot answer without reading content omits it, and a
+   * metadata-only `notes.get` then fails closed rather than guessing.
+   */
+  readonly readNoteLockState?: (id: string) => Promise<"locked" | "unlocked">;
   /** Resolve one exact hierarchical note path to an opaque id and revision. */
   readonly resolveNotePath?: (path: ExactNotePathInput) => Promise<ExactNotePathResolution>;
   /** Execute the closed daemon-owned locked-note acceptance proof. */
