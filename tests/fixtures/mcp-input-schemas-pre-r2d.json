@@ -51,7 +51,7 @@
       "noteTitle": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 256
+        "maxLength": 65536
       },
       "page": {
         "type": "integer",
@@ -85,7 +85,7 @@
       "title": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 256
+        "maxLength": 65536
       },
       "content": {
         "type": "string",
@@ -154,7 +154,7 @@
           "title": {
             "type": "string",
             "minLength": 1,
-            "maxLength": 256
+            "maxLength": 65536
           },
           "content": {
             "type": "string",
@@ -212,7 +212,7 @@
       "noteTitle": {
         "type": "string",
         "minLength": 1,
-        "maxLength": 256,
+        "maxLength": 65536,
         "description": "Exact title; may contain '/' when supplied separately."
       }
     },

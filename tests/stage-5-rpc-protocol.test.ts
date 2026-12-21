@@ -1025,7 +1025,7 @@ describe("serializeRpcResponse", () => {
   });
 
   it("rejects oversized title bytes (single hit exceeds maxTitleLength * 4)", () => {
-    const longTitle = "x".repeat(STAGE5_RPC_LIMITS.maxQueryBytes + 1);
+    const longTitle = "x".repeat(STAGE5_RPC_LIMITS.maxTitleBytes + 1);
     const envelope: RpcResponseEnvelope = {
       id: "a",
       ok: true,
@@ -1086,7 +1086,7 @@ describe("serializeRpcResponse", () => {
     // Build a single hit whose title is just under the per-title byte
     // ceiling, but large enough to push the whole envelope past the
     // response cap.
-    const bigTitle = "x".repeat(STAGE5_RPC_LIMITS.maxQueryBytes);
+    const bigTitle = "x".repeat(STAGE5_RPC_LIMITS.maxTitleBytes);
     const envelope: RpcResponseEnvelope = {
       id: "a",
       ok: true,
@@ -2198,7 +2198,7 @@ describe("parseRpcFrame — content cap (maxContentBytes)", () => {
     });
   }
 
-  it("an update carrying the cap plus every optional field fits one frame", () => {
+  it("an update carrying the cap plus every optional field is bounded by the frame", () => {
     const full = frame("notes.update", {
       id: NOTE_ID,
       expectedRevision: REV,
@@ -2209,7 +2209,11 @@ describe("parseRpcFrame — content cap (maxContentBytes)", () => {
         tags: Array.from({ length: 16 }, () => "t".repeat(STAGE5_RPC_LIMITS.maxIdentifierBytes)),
       },
     });
-    expect(full.length).toBeLessThanOrEqual(STAGE5_RPC_LIMITS.maxFrameBytes);
+    // The title bound is framing-sized now, so the maximal content body and
+    // the maximal title cannot share one frame: the frame preflight is the
+    // bound, and it refuses rather than truncating.
+    expect(full.length).toBeGreaterThan(STAGE5_RPC_LIMITS.maxFrameBytes);
+    expect(() => parseRpcFrame(full)).toThrow(/rpc protocol/);
   });
 });
 

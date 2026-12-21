@@ -491,9 +491,8 @@ describe("native span scan", () => {
     // on to refuse more severely. A scan builds no blocks, so raising the
     // tolerated fault itself would answer with a class the decoder never gives
     // for the same body — the fault has to travel with the result.
-    // The decoder refuses more severely on the list block's serialized
-    // size (over the block cap at the 1 MiB first-step constants), which
-    // the scan never builds.
+    // The list is large but under every cap now, so the decoder's block work
+    // meets only the tolerated fault the scan reports.
     const longList = `<ul>${"<li>x</li>".repeat(360_000)}</ul>`;
     const rows: readonly (readonly [string, string])[] = [
       [`<p>a</p>${longList}\r\n`, "crlf_line_ending"],
@@ -512,12 +511,9 @@ describe("native span scan", () => {
       expect(whole.take().deferred).toBe(tolerated);
       // The wrapper has no block work of its own, so it settles the fault here.
       expect(reasonOf(() => scanNativeSpans(html, 4))).toBe(tolerated);
-      // The decoder refuses more severely, on the block work the scan does not
-      // do. This is a real divergence and it belongs to the fold, not to the
-      // scan: C4 must settle the deferred fault only after its own block work.
-      expect(reasonOf(() => decodeNoteDocumentNative(envelope(html), BINDING))).toBe(
-        "document_bounds_exceeded",
-      );
+      // The decoder settles the same tolerated fault: at the transport-bound
+      // caps the list no longer trips a validator bound first.
+      expect(reasonOf(() => decodeNoteDocumentNative(envelope(html), BINDING))).toBe(tolerated);
     }
   });
 

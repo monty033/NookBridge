@@ -22,6 +22,7 @@ import {
   foldNativeSpan,
   mergeNativeSpanFaults,
   NoteDocumentNativeError,
+  MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
   startNativeSpanScan,
   type NativeChunkedDecodeOptions,
   type NativeNoteBinding,
@@ -31,7 +32,6 @@ import {
   MAX_NOTE_DOCUMENT_BLOCKS,
   MAX_NOTE_DOCUMENT_BLOCK_BYTES,
   noteDocumentDocumentBytes,
-  validateNoteDocument,
   type NoteBlock,
   type NoteDocumentV1,
 } from "../src/core/note-document.js";
@@ -376,10 +376,10 @@ describe("span-by-span decode", () => {
     }
   });
 
-  it("retries a container that trips its own bound inside its span", () => {
-    // The tuned list fixture from native-chunked-decode: at the raised caps
-    // the retry is reachable when a container's serialized form crosses its
-    // block cap only with its minted text included.
+  it("does not re-fold a formerly offending container at the transport-bound caps", () => {
+    // The retry exists for a block that trips its own validator bound. The
+    // caps now equal the transport bound, so this callout decodes whole and
+    // keeps its text; every budget agrees with it.
     const listCallout =
       `<div data-type="callout" data-variant="info">` +
       `<ul>${"<li>x</li>".repeat(310_500)}</ul>${tallPreserved().repeat(3)}</div>`;
@@ -389,38 +389,25 @@ describe("span-by-span decode", () => {
     for (const spanTokens of [128, Number.POSITIVE_INFINITY]) {
       const run = bySpan(env, { spanTokens });
       expect(print(run.document), `@${spanTokens}`).toBe(print(reference));
-      expect(run.retried, `@${spanTokens}`).toBe(true);
-      expect(compareChunkedProjection(env, binding, { spanTokens }).retried).toBe(true);
+      expect(run.retried, `@${spanTokens}`).toBe(false);
+      expect(compareChunkedProjection(env, binding, { spanTokens }).retried).toBe(false);
     }
   }, 60_000);
 
-  it("refuses a document-wide bound from the decode bound, identically", () => {
-    // One block over the count cap is over the decode JSON bound first
-    // (262,145 × `<p>x</p>` = 2,097,160 B of data), so the refusal every
-    // path agrees on is the prologue's `document_too_large`; the aggregate
-    // count check behind it is unreachable from a stored body at these
-    // constants (the validator-level check is the next test).
-    const source = Array.from({ length: MAX_NOTE_DOCUMENT_BLOCKS + 1 }, () => "<p>x</p>").join("");
-    const env = envelope(source);
-    expect(reasonOf(() => whole(env))).toBe("document_too_large");
-    expect(reasonOf(() => chunked(env, { spanTokens: 128 }))).toBe("document_too_large");
-    expect(reasonOf(() => bySpan(env, { spanTokens: 128 }))).toBe("document_too_large");
-    expect(compareChunkedProjection(env, binding, { spanTokens: 128 }).retried).toBe(false);
+  it("keeps the document count cap above what the decode bound can hold", () => {
+    // The smallest block is eight bytes, so a body at the decode bound holds
+    // at most MAX/8 blocks: the count cap cannot bind from a stored body.
+    expect(MAX_NOTE_DOCUMENT_BLOCKS).toBeGreaterThanOrEqual(
+      Math.ceil(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES / 8),
+    );
   });
 
   it("states why the step-5 rescue case is unreachable at today's constants", () => {
     // The whole decode's document-wide retry could only rescue a total byte
     // bound. The total bound is this many bytes, far beyond the body bound the
     // decoder can accept, so no stored body can reach it.
-    expect(MAX_NOTE_DOCUMENT_BLOCKS * MAX_NOTE_DOCUMENT_BLOCK_BYTES).toBeGreaterThan(262_144 * 8);
-    expect(() =>
-      validateNoteDocument({
-        version: 1,
-        blocks: Array.from({ length: MAX_NOTE_DOCUMENT_BLOCKS + 1 }, () => ({
-          type: "paragraph",
-          inlines: [],
-        })),
-      } as NoteDocumentV1),
-    ).toThrow();
+    expect(MAX_NOTE_DOCUMENT_BLOCKS * MAX_NOTE_DOCUMENT_BLOCK_BYTES).toBeGreaterThan(
+      MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
+    );
   });
 });

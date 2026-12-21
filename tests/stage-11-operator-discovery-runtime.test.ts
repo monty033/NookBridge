@@ -301,14 +301,17 @@ describe("daemon operator discovery runtime", () => {
     expect(Object.keys(first ?? {}).sort()).toEqual(["contentBytes", "id", "markdown", "revision"]);
   });
 
-  it("refuses a view over the 256 KiB operator bound before decoding", async () => {
-    // The operator surface keeps the pre-1 MiB bound (#337 first step):
-    // a 300 KB row is refused fast, not decoded inline on the main thread.
+  it("reads a view over the old 256 KiB operator bound", async () => {
+    // The operator surface no longer keeps the pre-1 MiB bound: the frame is
+    // the 256 MiB transport bound and the owner's ruling removed the content
+    // gate, so a 300 KB row is decoded and returned.
     const { runtime, handle } = await viewFixture(async () => ({
       type: "tiptap",
       data: `<p>${"x".repeat(300_000)}</p>`,
     }));
-    await expect(runtime.view?.({ id: handle }, PEER_A)).rejects.toThrow("content unavailable");
+    const view = await runtime.view?.({ id: handle }, PEER_A);
+    expect(view?.contentBytes).toBeGreaterThan(300_000);
+    expect(view?.markdown).toContain("x".repeat(1_000));
   });
 
   it("falls back to tolerant Markdown when the strict decoder rejects stored content", async () => {

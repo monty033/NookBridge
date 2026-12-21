@@ -1,14 +1,12 @@
 /**
- * S1 of the #337 ceiling plan: the negotiated read bound moves from 1 MiB to
- * 4 MiB.
+ * The read path imposes no stored-row size gate (the owner's ruling), and the
+ * pure by-id reader is what keeps a large row from triggering core's
+ * first-read `preProcess` rewrite.
  *
  * Two properties are gated here against the real code:
  *
- *   1. The snapshot gate judges **P** (the sync collector's serialized row)
- *      against `STAGING_READ_ROW_BYTES` (4,198,400 = 4 MiB + 4 KiB), not
- *      `data` bytes. A plain row at exactly the threshold reads; one byte
- *      more refuses; an escape-dense row whose `data` is under 4 MiB but
- *      whose P is over the threshold refuses too.
+ *   1. Rows far above the old 4 MiB P threshold read in full, including
+ *      escape-dense rows whose P is many times their `data` bytes.
  *   2. The read path never triggers core's first-read `preProcess` rewrite
  *      for a note that names its content row: it reads `content.collection.get`
  *      by id, so an id-less 4 MiB row is not rewritten or persisted, and the
@@ -51,8 +49,7 @@ import {
   decodeNoteDocumentNativeBySpan,
   NoteDocumentNativeError,
 } from "../src/core/note-document-native.js";
-import { STAGING_READ_ROW_BYTES, STORED_CONTENT_READ_BYTES } from "../src/core/size-limits.js";
-import { syncRowBytes } from "../src/core/sync-row-bytes.js";
+import { STORED_CONTENT_READ_BYTES } from "../src/core/size-limits.js";
 import { handleRpcRequest, type RpcHandlerRuntimeLike } from "../src/service/rpc-handler.js";
 import { createNotesEditCensus } from "../src/service/notes-edit-census.js";
 import {
@@ -159,43 +156,37 @@ const readContent = async (source: object) => {
   return projection.readOperatorNoteContent?.(NOTE_ID);
 };
 
-describe("the 4 MiB snapshot gate judges P, not data bytes", () => {
-  const overhead = syncRowBytes(contentRow(""));
-  const dataAtThreshold = "x".repeat(STAGING_READ_ROW_BYTES - overhead);
-
-  it("reads a plain row at exactly the P threshold", async () => {
-    const { source } = makeSource(dataAtThreshold);
-    // The P threshold is the gate: a plain row at it carries slightly more
-    // `data` than the data-size companion, which is exactly why the snapshot
-    // readers must judge P rather than `data`.
-    expect(Buffer.byteLength(dataAtThreshold, "utf8")).toBeGreaterThan(STORED_CONTENT_READ_BYTES);
+describe("the read path has no stored-row size gate", () => {
+  it("reads a plain row far above the old 4 MiB P threshold", async () => {
+    const data = "x".repeat(5_000_000);
+    expect(Buffer.byteLength(data, "utf8")).toBeGreaterThan(4_198_400);
+    const { source } = makeSource(data);
     const content = await readContent(source);
-    expect(content?.data).toBe(dataAtThreshold);
+    expect(content?.data).toBe(data);
   });
 
   it("reads a plain row carrying exactly 4 MiB of data", async () => {
-    // The 4 KiB allowance exists for this row: its P is 4 MiB plus the row
-    // overhead, so a threshold of exactly 4 MiB would refuse it.
     const data = "x".repeat(4_194_304);
     const { source } = makeSource(data);
     const content = await readContent(source);
     expect(content?.data).toBe(data);
   });
 
-  it("refuses one P byte over the threshold", async () => {
-    const { source } = makeSource(dataAtThreshold + "x");
-    await expect(readContent(source)).rejects.toThrow(/unsupported_content/);
+  it("reads a row one byte past the old P threshold", async () => {
+    const { source } = makeSource("x".repeat(4_198_401));
+    const content = await readContent(source);
+    expect(content?.data).toHaveLength(4_198_401);
   });
 
-  it("refuses an escape-dense row by P where a data-byte gate would pass", async () => {
+  it("reads an escape-dense row whose P is far over the old threshold", async () => {
     // Quote-dense ASCII: `data` stays under 4 MiB, JSON escaping roughly
-    // doubles it, so P is over the threshold.
+    // doubles it, so P is over the old threshold. Size is no longer a reason
+    // to refuse.
     const data = '"'.repeat(2_200_000);
     expect(Buffer.byteLength(data, "utf8")).toBeLessThan(STORED_CONTENT_READ_BYTES);
-    const row = contentRow(data);
-    expect(syncRowBytes(row)).toBeGreaterThan(STAGING_READ_ROW_BYTES);
     const { source } = makeSource(data);
-    await expect(readContent(source)).rejects.toThrow(/unsupported_content/);
+    const content = await readContent(source);
+    expect(content?.data).toBe(data);
   });
 
   it("uses the pure by-id reader and never findByNoteId", async () => {
@@ -270,15 +261,15 @@ describe("the lock probe is keyed by CONTENT id", () => {
 });
 
 describe("tiny-type rows", () => {
-  it("refuses an over-threshold tiny row without converting it", async () => {
+  it("converts a large tiny row through core's historical path", async () => {
     // Core's tiny -> tiptap conversion runs inside findByNoteId and persists
-    // its result; an already-over-threshold row can only be refused
-    // downstream, so it must not be converted first.
+    // its result. With no size gate there is no reason to skip it: the row is
+    // treated exactly like a small tiny row (the fake source returns it
+    // unconverted, so the content coercion refuses it downstream).
     const row = contentRow("x".repeat(4_198_400), { type: "tiny" });
-    expect(syncRowBytes(row)).toBeGreaterThan(STAGING_READ_ROW_BYTES);
     const { source, read } = makeSource("", { row });
     await expect(readContent(source)).rejects.toThrow(/unsupported_content/);
-    expect(read.byNoteIdCalls).toEqual([]);
+    expect(read.byNoteIdCalls).toEqual([NOTE_ID]);
   });
 
   it("keeps core's conversion path for a tiny row within the threshold", async () => {
@@ -288,14 +279,14 @@ describe("tiny-type rows", () => {
   });
 });
 
-describe("the 4 MiB decoder budgets", () => {
-  it("keeps structural counts above any count a 4 MiB row can tokenise into", () => {
+describe("the decoder's structural budgets", () => {
+  it("keeps structural counts above any count a transport-bound row can tokenise into", () => {
     // The smallest tokenisable unit is 8 bytes (`<p>x</p>` for a block,
-    // `<b>x</b>` for an inline), so a row at the P threshold holds at most
-    // STAGING_READ_ROW_BYTES / 8 of them. A count below that would refuse a
+    // `<b>x</b>` for an inline), so a row at the transport bound holds at most
+    // STORED_CONTENT_READ_BYTES / 8 of them. A count below that would refuse a
     // legal row on structure alone.
     const smallestUnit = 8;
-    const maxUnits = Math.ceil(STAGING_READ_ROW_BYTES / smallestUnit);
+    const maxUnits = Math.ceil(STORED_CONTENT_READ_BYTES / smallestUnit);
     for (const count of [
       MAX_NOTE_DOCUMENT_BLOCKS,
       MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK,
@@ -961,10 +952,12 @@ describe("real core: the read chain classifies by content id", () => {
     expect(snapshot?.contentRefusal).toBe("read_failed");
   }, 120_000);
 
-  it("refuses a dense list over the P row threshold before any span", async () => {
+  it("reads a dense list over the old P row threshold in full", async () => {
     const core = await bootCore();
-    // ~5.1 MB of `<li><p>x</p></li>`: its P is over STAGING_READ_ROW_BYTES, so
-    // the row gate refuses it and no projection or worker job is reached.
+    // ~5.1 MB of `<li><p>x</p></li>`: P is over the old 4,198,400 gate, which
+    // the owner's ruling removed. The row reads, and a worker that cannot
+    // project it is a routing signal, not a refusal: the inline streaming
+    // fallback still returns the note.
     const data = `<div data-type="document"><ul>${"<li><p>x</p></li>".repeat(
       Math.floor(5_100_000 / "<li><p>x</p></li>".length),
     )}</ul></div>`;
@@ -973,9 +966,8 @@ describe("real core: the read chain classifies by content id", () => {
       content: { type: "tiptap", data },
     })) as unknown as string;
     const projection = flattenLiveDatabaseToReadOnly(core.db as never);
-    await expect(projection.readOperatorNoteContent!(noteId)).rejects.toThrow(
-      /unsupported_content/,
-    );
+    const operator = await projection.readOperatorNoteContent!(noteId);
+    expect(operator.data).toBe(data);
     const calls = { chunked: 0, whole: 0 };
     const response = await handleRpcRequest(
       { id: "dense-1", method: "notes.get", params: { id: noteId } },
@@ -997,8 +989,11 @@ describe("real core: the read chain classifies by content id", () => {
       { markdownBodyBytes: 8_000_000 },
     );
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
-    expect(response.result.contentStatus).toBe("unavailable");
-    expect(calls).toEqual({ chunked: 0, whole: 0 });
+    expect(response.result.contentStatus).toBe("ok");
+    expect(response.result.markdown?.length ?? 0).toBeGreaterThan(0);
+    // Above the structured routing bound the whole-job path is taken; the
+    // worker miss then streams inline.
+    expect(calls).toEqual({ chunked: 0, whole: 1 });
   }, 120_000);
 });
 

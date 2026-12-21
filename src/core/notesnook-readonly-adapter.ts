@@ -48,8 +48,6 @@
  *     Stage 3 runner that decides when a sync attempt is authorised.
  */
 
-import { Buffer } from "node:buffer";
-import { STAGING_READ_ROW_BYTES } from "./size-limits.js";
 import { isNotesnookAdapterError } from "./notesnook-core-adapter.js";
 import { isExactFetchRequest } from "./readonly-sync-shape.js";
 import { createRevisionToken, type NotesnookRevisionToken } from "./notesnook-write-contract.js";
@@ -774,11 +772,10 @@ function coerceNoteContent(value: unknown): NotesnookReadOnlyNoteContent {
   const record = value as Record<string, unknown>;
   if ((record.type !== "html" && record.type !== "tiptap") || typeof record.data !== "string")
     throw readOnlyAdapterError("Notesnook read-only adapter: note content is invalid");
-  // `data` bytes are never more than the row's P, which the projection gates
-  // against `STAGING_READ_ROW_BYTES` before returning; this second check
-  // cannot refuse a row that gate admitted, and still bounds a content value
-  // injected past the projection.
-  if (record.data.length === 0 || Buffer.byteLength(record.data, "utf8") > STAGING_READ_ROW_BYTES)
+  // An empty body is not content; there is no upper bound here, because the
+  // owner's ruling is that the bridge imposes no note-size limit stricter than
+  // Notesnook's own, and Notesnook has none.
+  if (record.data.length === 0)
     throw readOnlyAdapterError("Notesnook read-only adapter: note content is invalid");
   if (/\p{Cc}/u.test(record.data))
     throw readOnlyAdapterError("Notesnook read-only adapter: note content is invalid");

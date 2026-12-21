@@ -11,13 +11,14 @@
 
 import { Buffer } from "node:buffer";
 
+import { RPC_FRAME_BYTES } from "../core/size-limits.js";
 import {
   buildNotebookIndex,
   NotebookIndexError,
   type NotebookRecord,
 } from "../settings/notebook-index.js";
 
-const MAX_PATH_BYTES = 2_048;
+const MAX_PATH_BYTES = RPC_FRAME_BYTES;
 const MAX_PATH_SEGMENTS = 32;
 const MAX_NOTES = 256;
 const REVISION_PATTERN = /^rev_[0-9a-f]{32}$/;

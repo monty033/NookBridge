@@ -67,11 +67,11 @@ const TABLE: ReadonlyArray<Entry> = [
   {
     reason: "document_bounds_exceeded",
     failureClass: "limit",
-    // Under the decode bound, over the validator's serialized block bound:
-    // a 360,000-item list's serialized form is over 8 MB against the 8 MiB
-    // cap (4 MiB second-step constants; a plain paragraph strong enough to
-    // trip the inline bound is over the decode JSON bound first).
-    exercise: decode(`<ul>${"<li>x</li>".repeat(360_000)}</ul>`),
+    // Defensive from public input: the validator's byte and count bounds now
+    // equal the transport bound, so the envelope walks off the decode first.
+    // The reason is still produced for a document handed straight to the
+    // validator (the write contract does that).
+    exercise: null,
   },
   {
     reason: "control_character",
@@ -98,11 +98,11 @@ const TABLE: ReadonlyArray<Entry> = [
   {
     reason: "envelope_too_large",
     failureClass: "limit",
-    exercise: () =>
-      decodeNoteDocumentNative(envelope("<p>x</p>"), {
-        noteId: "x".repeat(MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES * 8 + 1),
-        revision: "r",
-      }),
+    // The envelope walk refuses past eight times the decode bound. With the
+    // decode bound at the transport bound that is 2 GiB, past V8's maximum
+    // string length, so no public input can allocate the string that would
+    // trip it.
+    exercise: null,
   },
   {
     reason: "envelope_proxy",
@@ -468,7 +468,13 @@ const TABLE: ReadonlyArray<Entry> = [
   },
 ];
 
-const UNREACHABLE = ["duplicate_mark_output", "unknown_mark", "opaque_payload_missing"] as const;
+const UNREACHABLE = [
+  "document_bounds_exceeded",
+  "envelope_too_large",
+  "duplicate_mark_output",
+  "unknown_mark",
+  "opaque_payload_missing",
+] as const;
 
 function thrown(run: () => unknown): unknown {
   try {
@@ -817,16 +823,10 @@ describe("EA-2 — the worst fault decides the class", () => {
         decode(`<p contenteditable="false">x</p>${"<div>".repeat(66)}${"</div>".repeat(66)}`),
         "document_too_complex",
       ],
-      [
-        "a CRLF before the validator's bound",
-        decode(`<p>a\r\nb</p><ul>${"<li>x</li>".repeat(360_000)}</ul>`),
-        "document_bounds_exceeded",
-      ],
-      [
-        "a duplicate mark before the validator's bound",
-        decode(`<p><strong><b>x</b></strong></p><ul>${"<li>x</li>".repeat(360_000)}</ul>`),
-        "document_bounds_exceeded",
-      ],
+      // The validator-bound ordering cases were removed with the caps: at the
+      // transport bound no public input reaches a validator bound, so a limit
+      // fault cannot outrank an uninterpretable one. The decoder's own
+      // complexity bound above still proves the ordering.
     ],
     "limit",
   );

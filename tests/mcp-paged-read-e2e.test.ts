@@ -15,6 +15,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 import process from "node:process";
 import { setTimeout } from "node:timers";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -156,7 +157,13 @@ async function fixture(core: SyntheticCore): Promise<string> {
       gid: process.getgid?.() ?? 0,
       groups: ["test"],
     }),
-    abuseBounds: { ...DEFAULT_SERVICE_ABUSE_BOUNDS, perProcessBurstSize: 100 },
+    // A paged read issues one revalidation per page; the abuse limiter is not
+    // what these tests exercise, so give the fixture its schema maximum.
+    abuseBounds: {
+      ...DEFAULT_SERVICE_ABUSE_BOUNDS,
+      perProcessBurstSize: 100,
+      perProcessRequestsPerSecond: 100,
+    },
   });
   handles.push(handle);
   return socketPath;
@@ -358,6 +365,79 @@ describe("paged MCP read end to end (real daemon, real proxy, real worker)", () 
     expect(newPage1.page.markdown).toBe(fullB.slice(spansB[1]!.start, spansB[1]!.end));
     expect(newPage1.page.markdown).not.toBe(oldPage1.page.markdown);
   }, 180_000);
+
+  it("pages a note above every old read cap in full, byte-exactly", async () => {
+    const core = makeCore();
+    // Above the old 4 MiB row gate, the old 8 MiB decode cap and the old 2 MiB
+    // span guards: only the unbounded read can answer it.
+    const unit = "<p>word</p>";
+    const data = `<div data-type="document">${unit.repeat(
+      Math.floor(9_000_000 / unit.length),
+    )}</div>`;
+    const note: SyntheticNote = {
+      title: "Huge paged note",
+      revision: REVISION_A,
+      content: { type: "tiptap", data },
+    };
+    core.notes.set("huge", note);
+    const socketPath = await fixture(core);
+    const server = buildNookMcpServer({ client: new NookdSocketClient({ socketPath }) });
+
+    // The stored row is above the old 8 MiB decode cap, and its Markdown is
+    // above the old 4 MiB row gate's companion.
+    expect(Buffer.byteLength(data, "utf8")).toBeGreaterThan(8_388_608);
+    const full = markdownOf("huge", note);
+    expect(Buffer.byteLength(full, "utf8")).toBeGreaterThan(4_194_304);
+    const ready = await readyRead(server, "huge");
+    expect(ready.contentStatus).toBe("ok");
+    expect(ready.markdownBytes).toBe(Buffer.byteLength(full, "utf8"));
+
+    const spans = cutPages(full, MCP_PAGE_BYTES);
+    expect(ready.page.pageCount).toBe(spans.length);
+    const pieces: string[] = [];
+    for (let index = 0; index < spans.length; index += 1) {
+      const payload = (await call(server, {
+        id: "huge",
+        page: index,
+        integrityToken: ready.integrityToken,
+      })) as PagePayload;
+      expect(payload.page, `${index}: ${JSON.stringify(payload).slice(0, 300)}`).toBeDefined();
+      expect(payload.page.index, String(index)).toBe(index);
+      expect(payload.page.bytes, String(index)).toBeLessThanOrEqual(32_768);
+      pieces.push(payload.page.markdown);
+      // One connection per page, and the daemon's abuse limiter allows 100 a
+      // second; pace the loop so it tests paging, not the limiter.
+      await new Promise((resolveDelay) => setTimeout(resolveDelay, 20));
+    }
+    // The pages concatenate back to the exact Markdown, byte for byte.
+    expect(pieces.join("")).toBe(full);
+  }, 600_000);
+
+  it("answers a small read while a large read is in flight", async () => {
+    const core = makeCore();
+    const unit = "<p>word</p>";
+    core.notes.set("huge", {
+      title: "Huge",
+      revision: REVISION_A,
+      content: {
+        type: "tiptap",
+        data: `<div data-type="document">${unit.repeat(Math.floor(9_000_000 / unit.length))}</div>`,
+      },
+    });
+    core.notes.set("small", smallNote());
+    const socketPath = await fixture(core);
+    const server = buildNookMcpServer({ client: new NookdSocketClient({ socketPath }) });
+
+    const big = readyRead(server, "huge");
+    const started = performance.now();
+    const small = await call(server, { id: "small" });
+    const smallMs = performance.now() - started;
+    const huge = await big;
+    expect(small.contentStatus).toBe("ok");
+    expect(huge.contentStatus).toBe("ok");
+    // The main thread was never held by the large projection.
+    expect(smallMs).toBeLessThan(2_000);
+  }, 600_000);
 
   it("returns a note under 64 KiB whole, byte for byte", async () => {
     const core = makeCore();

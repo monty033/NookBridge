@@ -78,9 +78,6 @@
  * no `__context__`, no upstream message bytes are forwarded.
  */
 
-import { STAGING_READ_ROW_BYTES } from "./size-limits.js";
-import { syncRowBytes } from "./sync-row-bytes.js";
-
 import {
   createReadOnlyRevisionToken,
   isNotesnookReadOnlyAdapterError,
@@ -388,16 +385,8 @@ export function flattenLiveDatabaseToReadOnly(
         contentFindByNoteIdFn !== undefined
       ) {
         // Core's tiny -> tiptap conversion runs inside findByNoteId and
-        // persists its result.  A tiny row already over the read threshold
-        // can only be refused downstream, so measure its raw P first and
-        // return it unconverted: no conversion and no persist.
-        let rawBytes: number;
-        try {
-          rawBytes = syncRowBytes(row as Record<string, unknown>);
-        } catch {
-          throw projectionError("unsupported_content");
-        }
-        if (rawBytes > STAGING_READ_ROW_BYTES) return row;
+        // persists its result; that is its historical behavior for every
+        // tiny row, and the read path has no size gate left to skip it.
         return callThrough(
           contentFindByNoteIdFn,
           [id],
@@ -1148,18 +1137,9 @@ export function flattenLiveDatabaseToReadOnly(
       if (record.locked === true || isCipherRecord(record)) throw projectionError("vault_locked");
       if ((record.type !== "html" && record.type !== "tiptap") || typeof record.data !== "string")
         throw projectionError("unsupported_content");
-      // The gate is on P, the exact serialized row the sync server would
-      // judge, not on `data` bytes: an escape-dense row can sit under 4 MiB of
-      // data and still serialize past the read threshold, and it is refused
-      // here rather than decoded and refused downstream.
-      let rowBytes: number;
-      try {
-        rowBytes = syncRowBytes(record);
-      } catch {
-        throw projectionError("unsupported_content");
-      }
-      if (record.data.length === 0 || rowBytes > STAGING_READ_ROW_BYTES)
-        throw projectionError("unsupported_content");
+      // No size gate: the owner's ruling is that a note Notesnook accepts must
+      // stay readable here, and Notesnook has no note-size limit of its own.
+      if (record.data.length === 0) throw projectionError("unsupported_content");
       return Object.freeze({ type: record.type, data: record.data });
     },
 

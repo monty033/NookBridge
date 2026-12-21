@@ -35,11 +35,6 @@ import type { NoteDocumentErrorCode } from "../src/core/note-document.js";
 import type * as Markdown from "../src/core/note-document-markdown.js";
 import { NOTE_DOCUMENT_MARKDOWN_HEADER as HEADER } from "../src/core/note-document-markdown.js";
 import { serializeNoteDocumentMarkdown } from "../src/core/note-document-markdown.js";
-import {
-  CHUNKED_MAX_LIST_ITEMS,
-  CHUNKED_SINGLE_DIV_SPAN_BYTES,
-  CHUNKED_SINGLE_TABLE_SPAN_BYTES,
-} from "../src/core/size-limits.js";
 import { projectStoredContent } from "../src/service/stored-content-projection.js";
 import type { ProjectionWorkerLike, RealWorkerOptions } from "../src/service/projection-worker.js";
 import { runScanJob, runSpanJob } from "../src/service/projection-worker-jobs.js";
@@ -432,22 +427,22 @@ describe("chunked projection through the real worker", () => {
   });
 });
 
-describe("the giant-span guard boundaries", () => {
+describe("spans past the old guard bounds still read", () => {
   const WRAP_OPEN = '<div data-type="document">';
   const WRAP_CLOSE = "</div>";
+  /**
+   * The bounds the removed guards refused above. They are ordinary sizes now:
+   * the span is posted and folded like any other, and a failure is the fold's
+   * own answer, never a pre-post refusal.
+   */
+  const OLD_SPAN_BOUND = 2_097_152;
+  const OLD_LIST_ITEMS = 150_000;
   const tags: Record<string, readonly [string, string]> = {
     div: ["<div>", "</div>"],
     table: ["<table>", "</table>"],
   };
-  const bounds: Record<string, () => number> = {
-    div: () => CHUNKED_SINGLE_DIV_SPAN_BYTES,
-    table: () => CHUNKED_SINGLE_TABLE_SPAN_BYTES,
-  };
-  /**
-   * A note whose one top-level block is exactly `spanBytes` long. The span is
-   * the block between the wrapper tags, so its length is exact by construction.
-   */
-  const containerOfSpan = (kind: string, spanBytes: number): string => {
+  /** A note whose one top-level block is exactly `spanBytes` long. */
+  const containerOfSpan = (kind: "div" | "table", spanBytes: number): string => {
     const [open, close] = tags[kind]!;
     const innerLen = spanBytes - open.length - close.length;
     if (kind === "table") {
@@ -461,7 +456,6 @@ describe("the giant-span guard boundaries", () => {
           rem += row.length;
           inner = row.repeat(rows);
         }
-        // `<tr><td>` + text + `</td></tr>` is 18 bytes plus the text.
         inner += `<tr><td>${"y".repeat(rem - 18)}</td></tr>`;
       }
       return WRAP_OPEN + open + inner + close + WRAP_CLOSE;
@@ -478,8 +472,7 @@ describe("the giant-span guard boundaries", () => {
   };
 
   for (const kind of ["div", "table"] as const) {
-    it(`${kind}: reads at the bound and refuses one byte over without posting`, async () => {
-      const bound = bounds[kind]!();
+    it(`${kind}: reads one byte past the old 2 MiB guard`, async () => {
       const { posted, createWorker } = recordingWorker();
       const host = built.createProjectionWorkerHost({
         keyBytes: KEY,
@@ -487,16 +480,11 @@ describe("the giant-span guard boundaries", () => {
         createWorker,
       });
       try {
-        const at = await host.projectChunked(input(containerOfSpan(kind, bound)), {
-          spanTokens: 128,
-        });
-        expect(at.ok, `${kind} at the bound`).toBe(true);
-        expect(posted.filter((message) => message.kind === "span")).toHaveLength(1);
-
-        await expect(
-          host.projectChunked(input(containerOfSpan(kind, bound + 1)), { spanTokens: 128 }),
-        ).rejects.toThrow(/projection worker unavailable/);
-        // The refused span was never posted.
+        const outcome = await host.projectChunked(
+          input(containerOfSpan(kind, OLD_SPAN_BOUND + 1)),
+          { spanTokens: 128 },
+        );
+        expect(outcome.ok, kind).toBe(true);
         expect(posted.filter((message) => message.kind === "span")).toHaveLength(1);
       } finally {
         await host.shutdown();
@@ -504,9 +492,8 @@ describe("the giant-span guard boundaries", () => {
     }, 120_000);
   }
 
-  it("list: reads at the item bound and refuses one item over without posting", async () => {
-    const listOf = (items: number): string =>
-      `${WRAP_OPEN}<ul>${"<li><p>x</p></li>".repeat(items)}</ul>${WRAP_CLOSE}`;
+  it("list: reads one item past the old 150,000 guard", async () => {
+    const data = `${WRAP_OPEN}<ul>${"<li><p>x</p></li>".repeat(OLD_LIST_ITEMS + 1)}</ul>${WRAP_CLOSE}`;
     const { posted, createWorker } = recordingWorker();
     const host = built.createProjectionWorkerHost({
       keyBytes: KEY,
@@ -514,67 +501,9 @@ describe("the giant-span guard boundaries", () => {
       createWorker,
     });
     try {
-      const at = await host.projectChunked(input(listOf(CHUNKED_MAX_LIST_ITEMS)), {
-        spanTokens: 128,
-      });
-      expect(at.ok, "list at the item bound").toBe(true);
+      const outcome = await host.projectChunked(input(data), { spanTokens: 128 });
+      expect(outcome.ok).toBe(true);
       expect(posted.filter((message) => message.kind === "span")).toHaveLength(1);
-
-      await expect(
-        host.projectChunked(input(listOf(CHUNKED_MAX_LIST_ITEMS + 1)), { spanTokens: 128 }),
-      ).rejects.toThrow(/projection worker unavailable/);
-      // A repeat is refused the same way and never opens the breaker.
-      for (let attempt = 0; attempt < 3; attempt += 1) {
-        await expect(
-          host.projectChunked(input(listOf(CHUNKED_MAX_LIST_ITEMS + 1)), { spanTokens: 128 }),
-        ).rejects.toThrow(/projection worker unavailable/);
-      }
-      expect(posted.filter((message) => message.kind === "span")).toHaveLength(1);
-      const small = await host.projectChunked(input("<p>small</p>"), { spanTokens: 128 });
-      expect(small.ok).toBe(true);
-      expect(posted.filter((message) => message.kind === "span")).toHaveLength(2);
-    } finally {
-      await host.shutdown();
-    }
-  }, 120_000);
-  it("counts list items the way the decoder accepts them", async () => {
-    // Uppercase tag names and whitespace after `<li` are accepted by the HTML
-    // parser, so the guard counts them too. A form feed is HTML whitespace but
-    // the decoder refuses it as a control character before any span, so there
-    // the guard's tolerance is defensive and the read refuses at the scan.
-    const listOf = (items: number, item: string): string =>
-      `${WRAP_OPEN}<ul>${item.repeat(items)}</ul>${WRAP_CLOSE}`;
-    const spellings: ReadonlyArray<readonly [string, string, "guard" | "scan"]> = [
-      ["uppercase", "<LI><p>x</p></LI>", "guard"],
-      ["space", "<li ><p>x</p></li>", "guard"],
-      ["tab", "<li\t><p>x</p></li>", "guard"],
-      ["form feed", "<li\f><p>x</p></li>", "scan"],
-    ];
-    const { posted, createWorker } = recordingWorker();
-    const host = built.createProjectionWorkerHost({
-      keyBytes: KEY,
-      jobTimeoutMs: 60_000,
-      createWorker,
-    });
-    try {
-      for (const [label, item, route] of spellings) {
-        const before = posted.filter((message) => message.kind === "span").length;
-        if (route === "guard") {
-          await expect(
-            host.projectChunked(input(listOf(CHUNKED_MAX_LIST_ITEMS + 1, item)), {
-              spanTokens: 128,
-            }),
-            label,
-          ).rejects.toThrow(/projection worker unavailable/);
-        } else {
-          const outcome = await host.projectChunked(
-            input(listOf(CHUNKED_MAX_LIST_ITEMS + 1, item)),
-            { spanTokens: 128 },
-          );
-          expect(outcome.ok, label).toBe(false);
-        }
-        expect(posted.filter((message) => message.kind === "span").length, label).toBe(before);
-      }
     } finally {
       await host.shutdown();
     }
@@ -582,12 +511,8 @@ describe("the giant-span guard boundaries", () => {
 });
 
 describe("dead-span fingerprints in the chunked host", () => {
-  // A giant blockquote times out at the production 8 s span budget at 2 MiB
-  // and heap-dies at 4 MiB; it has no byte guard, so it is the shape
-  // fingerprinting exists for.
-  const giantBlockquote = `<div data-type="document"><blockquote>${"<p>x</p>".repeat(
-    Math.ceil(2_000_000 / "<p>x</p>".length),
-  )}</blockquote></div>`;
+  // A giant blockquote heap-dies at 4 MiB in a small worker; it has no byte
+  // guard, so it is the shape fingerprinting exists for.
   const giantBlockquote4 = `<div data-type="document"><blockquote>${"<p>x</p>".repeat(
     Math.ceil(4_000_000 / "<p>x</p>".length),
   )}</blockquote></div>`;
@@ -596,6 +521,7 @@ describe("dead-span fingerprints in the chunked host", () => {
     maxYoungGenerationSizeMb: 32,
     stackSizeMb: 8,
   };
+  const deadAnswer = { ok: false, reason: "document_bounds_exceeded" };
 
   it("a span that killed the worker is refused before a second job", async () => {
     const audits: unknown[] = [];
@@ -608,16 +534,16 @@ describe("dead-span fingerprints in the chunked host", () => {
       createWorker,
     });
     try {
-      await expect(
-        host.projectChunked(input(giantBlockquote4), { spanTokens: 128 }),
-      ).rejects.toThrow(/projection worker unavailable/);
+      expect(await host.projectChunked(input(giantBlockquote4), { spanTokens: 128 })).toEqual(
+        deadAnswer,
+      );
       expect(posted.filter((message) => message.kind === "span")).toHaveLength(1);
       expect(audits).toHaveLength(1);
 
       // The repeat is refused before posting: no new span job, no new death.
-      await expect(
-        host.projectChunked(input(giantBlockquote4), { spanTokens: 128 }),
-      ).rejects.toThrow(/projection worker unavailable/);
+      expect(await host.projectChunked(input(giantBlockquote4), { spanTokens: 128 })).toEqual(
+        deadAnswer,
+      );
       expect(posted.filter((message) => message.kind === "span")).toHaveLength(1);
       expect(audits).toHaveLength(1);
 
@@ -641,9 +567,9 @@ describe("dead-span fingerprints in the chunked host", () => {
     });
     try {
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        await expect(
-          host.projectChunked(input(giantBlockquote), { spanTokens: 128 }),
-        ).rejects.toThrow(/projection worker unavailable/);
+        expect(await host.projectChunked(input(giantBlockquote4), { spanTokens: 128 })).toEqual(
+          deadAnswer,
+        );
       }
       expect(audits.length).toBeLessThanOrEqual(1);
       expect(posted.filter((message) => message.kind === "span")).toHaveLength(1);
@@ -665,9 +591,9 @@ describe("dead-span fingerprints in the chunked host", () => {
       createWorker,
     });
     try {
-      await expect(
-        host.projectChunked(input(giantBlockquote4), { spanTokens: 128 }),
-      ).rejects.toThrow(/projection worker unavailable/);
+      expect(await host.projectChunked(input(giantBlockquote4), { spanTokens: 128 })).toEqual(
+        deadAnswer,
+      );
       expect(audits).toHaveLength(1);
       // Only the last paragraph differs, near the end of a multi-MiB span: a
       // fingerprint that hashed a prefix would refuse this as the same dead
@@ -675,9 +601,7 @@ describe("dead-span fingerprints in the chunked host", () => {
       const changed = giantBlockquote4.replace(/<p>x<\/p>(<\/blockquote><\/div>)$/, "<p>z</p>$1");
       expect(changed).not.toBe(giantBlockquote4);
       expect(changed.slice(0, 64)).toBe(giantBlockquote4.slice(0, 64));
-      await expect(host.projectChunked(input(changed), { spanTokens: 128 })).rejects.toThrow(
-        /projection worker unavailable/,
-      );
+      expect(await host.projectChunked(input(changed), { spanTokens: 128 })).toEqual(deadAnswer);
       expect(audits).toHaveLength(2);
     } finally {
       await host.shutdown();
@@ -701,7 +625,13 @@ describe("dead-span fingerprints in the chunked host", () => {
             host.projectChunked(input(giantBlockquote4), { spanTokens: 128 }),
           ),
         );
-        expect(results.every((result) => result.status === "rejected")).toBe(true);
+        expect(
+          results.every(
+            (result) =>
+              result.status === "fulfilled" &&
+              JSON.stringify(result.value) === JSON.stringify(deadAnswer),
+          ),
+        ).toBe(true);
         expect(audits, `burst of ${burst}`).toHaveLength(1);
         const small = await host.projectChunked(input("<p>small</p>"), { spanTokens: 128 });
         expect(small.ok).toBe(true);
@@ -722,16 +652,14 @@ describe("dead-span fingerprints in the chunked host", () => {
       createWorker,
     });
     try {
-      await expect(
-        host.projectChunked(input(giantBlockquote4), { spanTokens: 128 }),
-      ).rejects.toThrow(/projection worker unavailable/);
+      expect(await host.projectChunked(input(giantBlockquote4), { spanTokens: 128 })).toEqual(
+        deadAnswer,
+      );
       expect(audits).toHaveLength(1);
       // One byte different is a different fingerprint: it is attempted again
       // (and dies again), rather than being refused from the store.
       const changed = giantBlockquote4.replace("<blockquote>", "<blockquote >");
-      await expect(host.projectChunked(input(changed), { spanTokens: 128 })).rejects.toThrow(
-        /projection worker unavailable/,
-      );
+      expect(await host.projectChunked(input(changed), { spanTokens: 128 })).toEqual(deadAnswer);
       expect(audits).toHaveLength(2);
     } finally {
       await host.shutdown();
@@ -782,7 +710,7 @@ describe("the scan half carries its fault instead of settling", () => {
     expect(result.transfer).toEqual([]);
   });
 
-  it("contains the dense list before the span can settle the scan's fault", async () => {
+  it("carries the scan's tolerated fault through the dense list without a death", async () => {
     const { received, createWorker } = recordingWorker();
     const host = built.createProjectionWorkerHost({
       keyBytes: KEY,
@@ -791,24 +719,23 @@ describe("the scan half carries its fault instead of settling", () => {
     });
     try {
       // The in-process oracle: the span's own bound is worse than the tolerated
-      // scan fault, so an unguarded read refused with the span's reason.
+      // scan fault, so the read refuses with the span's reason.
       expect(
         reasonOf(() => decodeNoteDocumentNativeBySpan(envelope(worse), BINDING, { spanTokens: 1 })),
       ).toBe("document_bounds_exceeded");
 
-      // The list item guard now refuses it before any span job: the scan's
-      // tolerated fault is never settled by a span fault, and nothing dies.
-      await expect(host.projectChunked(input(worse), { spanTokens: 1 })).rejects.toThrow(
-        /projection worker unavailable/,
-      );
+      // The list is no longer refused before posting: its span job runs and
+      // its fold's bound settles the scan's tolerated fault.
+      const outcome = await host.projectChunked(input(worse), { spanTokens: 1 });
+      expect(outcome).toEqual({ ok: false, reason: "document_bounds_exceeded" });
       const scanReply = received.find(
         (message) => (message as { kind?: unknown }).kind === "scan",
       ) as { ok?: boolean; scan?: { deferred?: string } } | undefined;
       expect(scanReply?.ok, "the scan job answered").toBe(true);
       expect(scanReply?.scan?.deferred, "the scan's tolerated fault").toBe("attr_unrecognised");
       expect(
-        received.filter((message) => (message as { kind?: unknown }).kind === "span"),
-      ).toHaveLength(0);
+        received.filter((message) => (message as { kind?: unknown }).kind === "span").length,
+      ).toBeGreaterThan(0);
 
       // With no span worse than the scan, the same fault is the read's refusal.
       const small = await host.projectChunked(input(tolerated), { spanTokens: 1 });
@@ -1043,12 +970,12 @@ describe("a chunked read's sequencing and failures", () => {
       await tick();
       expect(dying.sent.at(-1)!.kind).toBe("span");
       dying.die(new Error(`boom ${canary}`));
-      const error = await first.then(
-        () => undefined,
-        (reason: unknown) => reason,
-      );
-      expect(error).toBeInstanceOf(built.ProjectionWorkerUnavailableError);
-      expect(String((error as Error).message)).not.toContain(canary);
+      // A death is a routing answer now: the caller's whole-job fallback is
+      // what renders the note, so the read resolves a categorical refusal that
+      // carries no worker message.
+      const outcome = await first;
+      expect(outcome).toEqual({ ok: false, reason: "document_bounds_exceeded" });
+      expect(JSON.stringify(outcome)).not.toContain(canary);
       expect(harness.audits.map((event) => event.reason)).toEqual(["crash"]);
 
       // Phase 2: the next project and the next chunked read both succeed, on a
@@ -1062,8 +989,8 @@ describe("a chunked read's sequencing and failures", () => {
       await expect(projected).resolves.toEqual(ANSWER);
 
       const next = harness.host.projectChunked(input(data), { spanTokens: 1 });
-      const outcome = await next;
-      expect(outcome.ok).toBe(true);
+      const nextOutcome = await next;
+      expect(nextOutcome.ok).toBe(true);
       expect(harness.builtWorkers.length).toBeGreaterThan(1);
       // The death was counted once; the healthy reads audited nothing more.
       expect(harness.audits.map((event) => event.reason)).toEqual(["crash"]);
@@ -1367,7 +1294,7 @@ describe("a chunked read's own deadline and the shared breaker", () => {
     }
   });
 
-  it("counts a chunked job timeout as one death and opens the breaker after three", async () => {
+  it("contains a chunked span timeout by fingerprint instead of counting a death", async () => {
     let clock = 0;
     const harness = deadlineHarness({
       now: () => clock,
@@ -1378,48 +1305,24 @@ describe("a chunked read's own deadline and the shared breaker", () => {
     });
     const canary = "CANARY-c4d3c-timeout";
     const data = wrapText(`<p>${canary}</p>`);
-    const scan = scanOf(data, 1);
     try {
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        const read = harness.host.projectChunked(input(data), { spanTokens: 1 });
-        const error = await read.then(
-          () => undefined,
-          (reason: unknown) => reason,
-        );
-        expect(error).toBeInstanceOf(built.ProjectionWorkerUnavailableError);
-        expect(String((error as Error).message)).not.toContain(canary);
+        const outcome = await harness.host.projectChunked(input(data), { spanTokens: 1 });
+        expect(outcome).toEqual({ ok: false, reason: "document_bounds_exceeded" });
       }
-      // One death per job timeout, one restart per read.
-      expect(harness.audits.map((event) => event.reason)).toEqual([
-        "timeout",
-        "timeout",
-        "timeout",
-      ]);
-      expect(harness.builtWorkers).toHaveLength(3);
+      // The first timeout is the only worker death: the span's fingerprint
+      // contains the repeats, and a contained death does not count against
+      // the breaker.
+      expect(harness.audits.map((event) => event.reason)).toEqual(["timeout"]);
+      expect(harness.builtWorkers).toHaveLength(1);
       expect(JSON.stringify(harness.audits)).not.toContain(canary);
-      const postedBefore = harness.builtWorkers.reduce(
-        (total, worker) => total + worker.sent.length,
-        0,
-      );
 
-      // While the breaker is open the read rejects before posting or starting.
-      const blocked = await harness.host.projectChunked(input(data), { spanTokens: 1 }).then(
-        () => undefined,
-        (reason: unknown) => reason,
-      );
-      expect(blocked).toBeInstanceOf(built.ProjectionWorkerUnavailableError);
-      expect(harness.builtWorkers).toHaveLength(3);
-      expect(harness.builtWorkers.reduce((total, worker) => total + worker.sent.length, 0)).toBe(
-        postedBefore,
-      );
-
-      // After the cooldown a fresh read works again.
-      clock = 600;
-      harness.setOnPost(autoReply(scan));
-      const next = await harness.host.projectChunked(input(data), { spanTokens: 1 });
+      // The breaker is closed: different bytes read normally.
+      const other = wrapText("<p>fresh bytes</p>");
+      harness.setOnPost(autoReply(scanOf(other, 1)));
+      const next = await harness.host.projectChunked(input(other), { spanTokens: 1 });
       expect(next.ok).toBe(true);
-      expect(harness.builtWorkers).toHaveLength(4);
-      expect(harness.audits).toHaveLength(3);
+      expect(harness.audits).toHaveLength(1);
     } finally {
       await harness.host.shutdown();
     }
@@ -1615,9 +1518,15 @@ describe("a chunked read's own deadline and the shared breaker", () => {
       expect(harness.builtWorkers[0]!.terminations).toBe(1);
       expect(JSON.stringify(harness.audits)).not.toContain(canary);
 
-      // The read rejected once; a fresh read works on the restarted worker.
+      // The timeout is contained by the dead-span fingerprint: the same bytes
+      // route to the fallback without another death.
       harness.setOnPost(autoReply(scan));
-      const next = await harness.host.projectChunked(input(data), { spanTokens: 1 });
+      const repeat = await harness.host.projectChunked(input(data), { spanTokens: 1 });
+      expect(repeat).toEqual({ ok: false, reason: "document_bounds_exceeded" });
+      // Different bytes are a fresh attempt on the restarted worker.
+      const other = wrapText("<p>fresh</p>");
+      harness.setOnPost(autoReply(scanOf(other, 1)));
+      const next = await harness.host.projectChunked(input(other), { spanTokens: 1 });
       expect(next.ok).toBe(true);
       expect(harness.builtWorkers).toHaveLength(2);
     } finally {

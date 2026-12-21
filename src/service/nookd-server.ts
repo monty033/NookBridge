@@ -27,7 +27,6 @@ import {
 } from "./service-audit.js";
 import {
   DEFAULT_SERVICE_ABUSE_BOUNDS,
-  SERVICE_ABUSE_BOUNDS_LIMITS,
   normalizeServiceAbuseBounds,
   type ServiceAbuseBounds,
 } from "./service-abuse-bounds.js";
@@ -73,7 +72,7 @@ import type { OperatorPeer } from "./operator-server.js";
 import { defaultPeerCredentialHelperPath, resolvePeerAsync } from "./peer-credentials.js";
 import type { Logger } from "../logging/logger.js";
 import {
-  NEGOTIATED_READ_REQUEST_TIMEOUT_MS,
+  negotiatedReadTimeoutMs,
   RESPONSE_BODY_BYTES,
   RPC_FRAME_BYTES,
 } from "../core/size-limits.js";
@@ -136,15 +135,19 @@ export function requestDeadline(requestTimeoutMs: number): number {
 
 /**
  * The request timeout a negotiated `notes.get` runs under: at least the
- * negotiated-read staging bound, at least the configured timeout (an
- * operator-configured larger bound is never silently overridden down),
- * and never above the schema maximum.
+ * size-scaled negotiated-read budget, and at least the configured timeout (an
+ * operator-configured larger bound is never silently overridden down).
+ *
+ * Deliberately not capped by the abuse-bounds schema maximum: that maximum
+ * bounds a configured field, and this is derived from the body the caller
+ * offered, not configured. The budget scales with the offer because decode
+ * cost is linear in the note.
  */
-export function negotiatedRequestTimeoutMs(configuredRequestTimeoutMs: number): number {
-  return Math.min(
-    Math.max(configuredRequestTimeoutMs, NEGOTIATED_READ_REQUEST_TIMEOUT_MS),
-    SERVICE_ABUSE_BOUNDS_LIMITS.maxRequestTimeoutMs,
-  );
+export function negotiatedRequestTimeoutMs(
+  configuredRequestTimeoutMs: number,
+  bodyBytes: number,
+): number {
+  return Math.max(configuredRequestTimeoutMs, negotiatedReadTimeoutMs(bodyBytes));
 }
 
 /** Operator literals the daemon socket neither serves nor answers. */
@@ -690,6 +693,13 @@ export async function startNookdServer(
     state.idleTimer = scheduleTimeout(() => {
       state.idleTimer = undefined;
       if (state.closed || state.ended || state.closing) return;
+      // A request in flight is work, not idleness: a projection can outlast
+      // the idle window now that reads are unbounded. The request's own
+      // timeout bounds it; the idle timer only guards a silent peer.
+      if (state.processing || state.runtimeInFlight.size > 0) {
+        armIdleTimer(state);
+        return;
+      }
       const idleForMs = Date.now() - state.lastActivityMs;
       if (idleForMs < normalized.abuseBounds.connectionIdleTimeoutMs) {
         armIdleTimer(state);
@@ -1120,15 +1130,19 @@ export async function startNookdServer(
           } else {
             handlerRequest = request;
           }
-          // A negotiated `notes.get` (one that carried `accept`, known
-          // here before the race is armed) gets the negotiated-read
-          // timeout: its chunked projection is budgeted at 30 s plus a
-          // fallback allowance. Every other request keeps the configured
-          // request timeout. No row-size peek is needed — the offer is
-          // the size signal, and it is already parsed above.
+          // A `notes.get` is sized by the note, not by the configured request
+          // timeout: even the first, non-negotiated read projects the row to
+          // decide what fits the single frame, and a fixed 10 s bound would
+          // refuse a big note by timing out rather than answering. The
+          // handler's own size-scaled deadlines bound the work; this only
+          // keeps the server's race from firing first. Every other method
+          // keeps the configured timeout exactly.
           const effectiveRequestTimeoutMs =
-            acceptBodyBytes !== undefined && request.method === "notes.get"
-              ? negotiatedRequestTimeoutMs(normalized.abuseBounds.requestTimeoutMs)
+            request.method === "notes.get"
+              ? negotiatedRequestTimeoutMs(
+                  normalized.abuseBounds.requestTimeoutMs,
+                  acceptBodyBytes ?? RESPONSE_BODY_BYTES,
+                )
               : normalized.abuseBounds.requestTimeoutMs;
           let timeoutHandle: ReturnType<typeof scheduleTimeout> | undefined;
           const timeout = new Promise<"timeout">((resolve) => {

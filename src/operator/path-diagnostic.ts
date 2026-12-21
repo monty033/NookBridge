@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 
 import { OperatorSocketClient } from "./operator-socket-client.js";
 import type { RpcNotesPathDiagnosticResult } from "../service/rpc-protocol.js";
+import { RPC_FRAME_BYTES } from "../core/size-limits.js";
 import { readSafeOperatorEnvironment } from "./production-runtime.js";
 
 export type PathDiagnosticReport = Readonly<Omit<RpcNotesPathDiagnosticResult, "kind">>;
@@ -11,7 +12,7 @@ export type PathDiagnosticRuntime = Readonly<{
 }>;
 
 const SOCKET_PATH = "/run/nookbridge/operator.sock";
-const MAX_PATH_BYTES = 512;
+const MAX_PATH_BYTES = RPC_FRAME_BYTES;
 
 function unavailable(pathBytes: number): PathDiagnosticReport {
   return Object.freeze({

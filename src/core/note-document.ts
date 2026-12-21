@@ -290,26 +290,26 @@ export function normaliseNoteDocumentListKind(value: unknown): NoteListKind {
  *   (T02/T03 own payload handling).
  */
 /**
- * Staging counts for the 4 MiB second step: a 4 MiB row of the smallest
- * blocks (`<p>x</p>`) already holds ~524k top-level blocks, so the counts
- * sit at 2,097,152 (the read bound in bytes over two) — above any count a
- * ≤4 MiB row can tokenise into. The #337 ceiling step replaces them with
- * Notesnook's own limits (the read profile's scheduling budgets, never
- * refusals).
+ * Count caps sized from the transport bound: the smallest tokenisable unit is
+ * eight bytes (`<p>x</p>` for a block, `<b>x</b>` for an inline), so a body at
+ * the 256 MiB transport bound holds at most 33,554,432 of them. A count below
+ * that would refuse a note on structure alone, which the owner's ruling
+ * forbids; these are the largest counts the bound can produce, not a content
+ * rule of their own.
  */
-export const MAX_NOTE_DOCUMENT_BLOCKS = 2_097_152;
+export const MAX_NOTE_DOCUMENT_BLOCKS = 33_554_432;
 export const MAX_NOTE_DOCUMENT_BLOCK_BYTES = DOCUMENT_BLOCK_BYTES;
 export const MAX_NOTE_DOCUMENT_INLINE_BYTES = DOCUMENT_INLINE_BYTES;
-export const MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK = 2_097_152;
-export const MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST = 2_097_152;
-export const MAX_NOTE_DOCUMENT_TASK_CHILDREN = 2_097_152;
+export const MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK = 33_554_432;
+export const MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST = 33_554_432;
+export const MAX_NOTE_DOCUMENT_TASK_CHILDREN = 33_554_432;
 /**
- * Staging depth for the 4 MiB second step (owner decision, #337): matches
- * the read-only fallback's own depth cap, so the strict and fallback
- * decoders refuse the same nesting. The #337 ceiling step re-justifies
- * depth against Notesnook's own nesting.
+ * Depth the recursive decoder will descend before it refuses. The decoder is
+ * recursive, so this is a stack-safety bound, not a content rule: a note
+ * nested past it still reads, through the iterative streaming fallback in
+ * `note-html-streaming-markdown.ts`, which has no depth cap of its own.
  */
-export const MAX_NOTE_DOCUMENT_DEPTH = 64;
+export const MAX_NOTE_DOCUMENT_DEPTH = 512;
 export const MAX_NOTE_DOCUMENT_OPAQUE_SENTINEL_BYTES = DOCUMENT_OPAQUE_SENTINEL_BYTES;
 /** Derived readable Markdown is capped per preserved block; see the registry. */
 export const MAX_NOTE_DOCUMENT_OPAQUE_TEXT_BYTES = DOCUMENT_OPAQUE_TEXT_BYTES;

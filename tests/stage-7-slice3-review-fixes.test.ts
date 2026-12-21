@@ -23,7 +23,15 @@ describe("Stage 7 Slice 3 review regressions", () => {
   });
 
   it.each([
-    ["create", { kind: "create", id: "note-1", titleBytes: 257, contentBytes: 1 }],
+    [
+      "create",
+      {
+        kind: "create",
+        id: "note-1",
+        titleBytes: STAGE5_RPC_LIMITS.maxTitleBytes + 1,
+        contentBytes: 1,
+      },
+    ],
     [
       "append",
       { kind: "append", id: "note-1", fragmentBytes: STAGE5_RPC_LIMITS.maxContentBytes + 1 },

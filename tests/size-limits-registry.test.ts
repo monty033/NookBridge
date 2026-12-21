@@ -91,24 +91,24 @@ describe("size limit registry", () => {
     // A change here is a deliberate limit change and belongs in a diff that
     // says so, together with the tests that exercise the new ceiling.
     expect(SIZE_LIMITS).toEqual({
-      OPERATOR_FRAME_BYTES: 65_536,
+      OPERATOR_FRAME_BYTES: 268_435_456,
       RPC_FRAME_BYTES: 65_536,
       RPC_RESPONSE_BYTES: 65_536,
       PROJECTION_MARKDOWN_BYTES: 65_536,
       RPC_CONTENT_BYTES: 27_000,
       RPC_QUERY_BYTES: 512,
-      RPC_TITLE_BYTES: 256,
+      RPC_TITLE_BYTES: 65_536,
       DOCUMENT_TASK_TITLE_BYTES: 256,
       RPC_IDENTIFIER_BYTES: 256,
       RPC_REVISION_BYTES: 64,
       MCP_MESSAGE_BYTES: 65_536,
       MCP_QUERY_BYTES: 512,
-      MCP_STDIO_MAX_BUFFER_BYTES: 33_554_432,
+      MCP_STDIO_MAX_BUFFER_BYTES: 268_435_456,
       MCP_SOCKET_IO_TIMEOUT_MS: 44_000,
       MCP_PAGING_THRESHOLD_BYTES: 65_536,
       MCP_PAGE_BYTES: 32_768,
       MCP_OUTLINE_MAX_ENTRIES: 256,
-      MCP_CACHE_TOTAL_BYTES: 67_108_864,
+      MCP_CACHE_TOTAL_BYTES: 276_824_064,
       MCP_CACHE_MAX_ENTRIES: 8,
       MCP_CACHE_IDLE_TTL_MS: 600_000,
       MCP_CACHE_ABSOLUTE_TTL_MS: 3_600_000,
@@ -117,10 +117,9 @@ describe("size limit registry", () => {
       MCP_PREPARING_POLL_AFTER_MS: 2_000,
       MCP_PREPARING_MAX_CONCURRENT_FETCHES: 2,
       MCP_PREPARING_MAX_QUEUED_FETCHES: 16,
-      MCP_PREPARING_HANDLE_TTL_MS: 3_642_000,
+      MCP_PREPARING_HANDLE_TTL_MS: 8_764_000,
       STORED_CONTENT_BYTES: 262_144,
-      STORED_CONTENT_READ_BYTES: 4_194_304,
-      STAGING_READ_ROW_BYTES: 4_198_400,
+      STORED_CONTENT_READ_BYTES: 268_435_456,
       ADMISSION_ROW_BYTES: 262_144,
       NOTESNOOK_ROW_BYTES: 12_533_744,
       NOTESNOOK_ROW_GUARD_BYTES: 4_096,
@@ -128,37 +127,36 @@ describe("size limit registry", () => {
       SYNC_ROW_PENDING_BUDGET_BYTES: 67_108_864,
       LEGACY_SYNC_ROW_CHARGE_BYTES: 262_144,
       REQUEST_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
-      RESPONSE_BODY_BYTES: 2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
+      RESPONSE_BODY_BYTES: 268_435_456,
       COMPOSITION_RELAY_BYTES: 262_144,
-      LARGE_BODY_SLOT_BYTES: 8_388_608,
+      LARGE_BODY_SLOT_BYTES: 268_435_456,
       MAIN_THREAD_ROW_CHARS: 262_144,
       WORKER_ROUTING_CHARS: 32_768,
+      STRUCTURED_PROJECTION_BYTES: 4_194_304,
+      TREE_FALLBACK_BYTES: 8_388_608,
       CHUNKED_SPAN_TOKENS: 128,
-      CHUNKED_MAX_LIST_ITEMS: 150_000,
-      CHUNKED_SINGLE_DIV_SPAN_BYTES: 2_097_152,
-      CHUNKED_SINGLE_TABLE_SPAN_BYTES: 2_097_152,
       CHUNKED_READ_DEADLINE_MS: 30_000,
       NEGOTIATED_READ_REQUEST_TIMEOUT_MS: 42_000,
       NON_NEGOTIATED_ROW_BYTES: 262_144,
-      PROJECTION_WORKER_OLD_GENERATION_MB: 256,
-      PROJECTION_WORKER_YOUNG_GENERATION_MB: 32,
+      PROJECTION_WORKER_OLD_GENERATION_MB: 2_048,
+      PROJECTION_WORKER_YOUNG_GENERATION_MB: 64,
       PROJECTION_WORKER_STACK_MB: 8,
       BODY_RECEIVE_TIMEOUT_MS: 30_000,
-      NATIVE_DECODE_BYTES: 8_388_608,
+      NATIVE_DECODE_BYTES: 268_435_456,
       NATIVE_EMIT_BYTES: 262_144,
       STORED_TITLE_BYTES: 1_024,
       FRAGMENT_BYTES: 32_768,
       MARKDOWN_CODEC_STORED_BYTES: 1_048_576,
       CONFLICT_RESOLVE_PAYLOAD_BYTES: 65_536,
-      DOCUMENT_BLOCK_BYTES: 8_388_608,
-      DOCUMENT_INLINE_BYTES: 8_388_608,
+      DOCUMENT_BLOCK_BYTES: 268_435_456,
+      DOCUMENT_INLINE_BYTES: 268_435_456,
       DOCUMENT_OPAQUE_SENTINEL_BYTES: 128,
       DOCUMENT_OPAQUE_TEXT_BYTES: 8_192,
       DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES: 16_384,
       DOCUMENT_REFERENCE_URL_BYTES: 2_048,
       DOCUMENT_REFERENCE_LABEL_BYTES: 256,
-      PROJECTION_HTML_BYTES: 4_198_400,
-      NOTES_GET_MARKDOWN_BYTES: 262_144,
+      PROJECTION_HTML_BYTES: 268_435_456,
+      NOTES_GET_MARKDOWN_BYTES: 268_435_456,
       NOTES_QUERY_BYTES: 4_194_304,
       DOCUMENT_MARKDOWN_BYTES: 4_194_304,
       EDITOR_MARKDOWN_BYTES: 4_194_304,
@@ -246,7 +244,9 @@ describe("size limit registry", () => {
     // body follows the read threshold. Kept as two relationships rather than one
     // value so the read side can be widened without widening what may be sent.
     expect(SIZE_LIMITS.REQUEST_BODY_BYTES).toBe(2 * SIZE_LIMITS.ADMISSION_ROW_BYTES);
-    expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBe(2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES);
+    // The read transport bound is the same buffer in both directions: what can
+    // be received must be sendable back.
+    expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBe(SIZE_LIMITS.STORED_CONTENT_READ_BYTES);
     expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBeGreaterThanOrEqual(SIZE_LIMITS.REQUEST_BODY_BYTES);
     // The shared slot holds one operation of either direction, so it must be able
     // to hold whichever is larger. Asserted both ways round rather than as an
@@ -281,15 +281,6 @@ describe("size limit registry", () => {
     // JSON overhead over a row at exactly the threshold is what the factor
     // covers.
     expect(SIZE_LIMITS.NATIVE_DECODE_BYTES).toBeGreaterThanOrEqual(
-      SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
-    );
-    // The row gate judges P, which is never smaller than `data`, so it sits at
-    // or above the data-size companion. The exact value is the 4 MiB step's
-    // derivation: four MiB plus the 4 KiB allowance for row overhead and
-    // field-form drift (M8). A value at exactly 4 MiB would refuse a plain
-    // 4 MiB row (its P carries the row overhead).
-    expect(SIZE_LIMITS.STAGING_READ_ROW_BYTES).toBe(4 * 1_048_576 + 4_096);
-    expect(SIZE_LIMITS.STAGING_READ_ROW_BYTES).toBeGreaterThanOrEqual(
       SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
     );
     // And what the serializer emits, the decoder must be able to open again —

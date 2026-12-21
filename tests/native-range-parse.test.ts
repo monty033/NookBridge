@@ -417,11 +417,9 @@ describe("native range parse", () => {
           `${html.slice(0, 20)} @${stepTokens}`,
         ).toBeUndefined();
       }
-      // The decoder refuses more severely on its own block work; that divergence
-      // is real, belongs to C4c, and is why the fault is not settled here.
-      expect(reasonOf(() => decodeNoteDocumentNative(envelope(html), BINDING))).toBe(
-        "document_bounds_exceeded",
-      );
+      // At the transport-bound caps the decoder's block work meets the same
+      // tolerated fault, so it settles it exactly as the range parse does.
+      expect(reasonOf(() => decodeNoteDocumentNative(envelope(html), BINDING))).toBe(tolerated);
     }
   });
 

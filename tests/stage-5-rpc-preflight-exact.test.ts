@@ -249,7 +249,7 @@ describe("limits lock", () => {
       maxContentBytes: 27000,
       maxResponseBytes: 65_536,
       maxSearchHits: 64,
-      maxTitleBytes: 256,
+      maxTitleBytes: 65_536,
       maxIdentifierBytes: 256,
     });
   });

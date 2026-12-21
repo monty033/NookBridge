@@ -1,6 +1,8 @@
 import { Buffer } from "node:buffer";
 import { describe, expect, it } from "vitest";
 
+import { RPC_FRAME_BYTES } from "../src/core/size-limits.js";
+
 import {
   formatLockedNoteProof,
   lockedNoteProofCodeForError,
@@ -70,7 +72,9 @@ describe("locked-note proof", () => {
       },
     };
     expect((await runLockedNoteProof("../escape", runtime)).read).toBe("service_unavailable");
-    expect((await runLockedNoteProof("x".repeat(513), runtime)).delete).toBe("service_unavailable");
+    expect((await runLockedNoteProof("x".repeat(RPC_FRAME_BYTES + 1), runtime)).delete).toBe(
+      "service_unavailable",
+    );
     expect(calls).toBe(1);
   });
 
