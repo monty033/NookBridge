@@ -30,6 +30,21 @@ import {
 /** Output is accumulated in chunks of this many characters, then flattened. */
 const OUTPUT_CHUNK_CHARS = 65_536;
 
+/** Text is escaped in slices this long, so an escape-dense run stays bounded. */
+const ESCAPE_SLICE_CHARS = 8_192;
+
+/**
+ * The incremental output bound was reached. The projection is over the bound
+ * whether or not the final newline collapse would bring it under, so callers
+ * answer `oversize` and send nothing.
+ */
+export class StreamingOutputBoundError extends Error {
+  constructor() {
+    super("the streaming projection is over its output bound");
+    this.name = "StreamingOutputBoundError";
+  }
+}
+
 type ContextKind =
   | "transparent"
   | "block"
@@ -82,11 +97,6 @@ function isLinkableHref(href: string): boolean {
   return /^nn:\/\//i.test(href) && !/^nn:\/\/[^/?#]*@/i.test(href);
 }
 
-/** ASCII whitespace, the common case, without allocating a string per char. */
-function isWhitespaceCode(code: number): boolean {
-  return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0c;
-}
-
 /** The streaming renderer, driven by the tokenizer's events. */
 class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
   private readonly chunks: string[] = [];
@@ -103,6 +113,19 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
   private cellIndex = 0;
   private rowIndex = 0;
   private readonly stack: OpenContext[] = [];
+  /** Last character appended, for whitespace de-duplication at boundaries. */
+  private lastChar = "";
+  /** Characters emitted so far, the incremental output bound's counter. */
+  private outputChars = 0;
+  private readonly maxOutputChars: number | undefined;
+  private readonly preFence: string;
+  /** One buffer per open inline `<code>`: its literal content, then its fence. */
+  private readonly codeBuffers: string[] = [];
+
+  constructor(options: { readonly maxOutputChars?: number; readonly preFence?: string } = {}) {
+    this.maxOutputChars = options.maxOutputChars;
+    this.preFence = options.preFence ?? "```";
+  }
 
   // --- tokenizer events -----------------------------------------------------
 
@@ -142,7 +165,8 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
         const level = Number(tag[1]);
         this.stack.push({ tag, kind: "heading", level });
         this.blockBreak();
-        this.writeRaw(`${"#".repeat(level)} `);
+        // Held like a list marker: an empty heading emits no marker at all.
+        this.pendingMarker = `${"#".repeat(level)} `;
         return;
       }
       case "blockquote":
@@ -187,12 +211,16 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
       case "pre":
         this.stack.push({ tag, kind: "pre" });
         this.blockBreak();
-        this.writeRaw("````\n");
+        this.writeRaw(`${this.preFence}\n`);
         this.preDepth += 1;
         return;
       case "code": {
         this.stack.push({ tag, kind: "code" });
-        if (this.preDepth === 0) this.writeRaw("`");
+        if (this.preDepth === 0) {
+          // The space before the span belongs before it, not inside it.
+          this.flushPendingSpace();
+          this.codeBuffers.push("");
+        }
         return;
       }
       case "br":
@@ -220,24 +248,24 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
         const href = readAttribute(token, "href");
         const linkable = isLinkableHref(href);
         this.stack.push({ tag, kind: "link", ...(linkable ? { href } : {}) });
-        if (linkable) this.writeRaw("[");
+        if (linkable) this.writeOpenMarker("[");
         return;
       }
       case "strong":
       case "b":
         this.stack.push({ tag, kind: "strong" });
-        this.writeRaw("**");
+        this.writeOpenMarker("**");
         return;
       case "em":
       case "i":
         this.stack.push({ tag, kind: "em" });
-        this.writeRaw("*");
+        this.writeOpenMarker("*");
         return;
       case "s":
       case "strike":
       case "del":
         this.stack.push({ tag, kind: "strike" });
-        this.writeRaw("~~");
+        this.writeOpenMarker("~~");
         return;
       default:
         this.stack.push({ tag, kind: "transparent" });
@@ -264,10 +292,8 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
       this.append(value);
       return;
     }
-    if (this.tableDepth > 0) {
-      this.writeCellText(value);
-      return;
-    }
+    // Cells use the same inline path; a cell's close clears the held space so
+    // it never doubles the pipe separator.
     this.writeInlineText(value);
   }
 
@@ -280,7 +306,11 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
         else this.blockBreak();
         return;
       case "block":
+        this.blockBreak();
+        return;
       case "heading":
+        // An empty heading is no text: drop its marker.
+        this.pendingMarker = undefined;
         this.blockBreak();
         return;
       case "quote":
@@ -292,7 +322,8 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
         if (this.listStack.length === 0) this.blockBreak();
         return;
       case "item":
-        if (this.pendingMarker !== undefined) this.flushPrefix();
+        // An item with no content emits no marker; the source has no text.
+        this.pendingMarker = undefined;
         this.newline();
         return;
       case "table":
@@ -311,26 +342,30 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
         return;
       case "pre":
         this.ensureNewline();
-        this.writeRaw("````");
+        this.writeRaw(this.preFence);
         this.preDepth = Math.max(0, this.preDepth - 1);
         this.blockBreak();
         return;
       case "code":
-        if (this.preDepth === 0) this.writeRaw("`");
+        if (this.preDepth === 0) this.emitCodeSpan();
         return;
       case "link":
         if (context.href !== undefined) {
-          this.writeRaw(`](${context.href.replace(/[[\]\\()]/g, "\\$&")})`);
+          this.writeCloseMarker(`](${context.href.replace(/[[\]\\()]/g, "\\$&")})`);
         }
         return;
       case "strong":
-        this.writeRaw("**");
+        this.writeCloseMarker("**");
         return;
       case "em":
-        this.writeRaw("*");
+        this.writeCloseMarker("*");
         return;
       case "strike":
-        this.writeRaw("~~");
+        this.writeCloseMarker("~~");
+        return;
+      case "cell":
+        // A cell ends at the pipe separator: a pending space would double it.
+        this.pendingSpace = false;
         return;
       default:
         return;
@@ -341,14 +376,25 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
 
   /**
    * Inline text: whitespace collapses to one space, Markdown characters
-   * escape, prefixes apply. Done on the whole run at once, not word by word:
-   * a run can be the whole body, and per-word slicing allocated a string per
-   * word, which is what made a giant paragraph cost gigabytes.
+   * escape, prefixes apply.
+   *
+   * The run is escaped in fixed slices: an escape-dense run through one
+   * global replace built a rope node per escaped character, which is what
+   * made a 32 MiB body hold hundreds of MiB. A slice's rope is small and the
+   * output chunk flattens it, so peak memory is the output plus one slice.
+   *
+   * A trailing space is held in `pendingSpace` rather than written: it belongs
+   * before the next word, which may be after a closing inline marker
+   * (`**bold** next`), and writing it now would put it inside the marker
+   * (`**bold **`).
    */
   private writeInlineText(value: string): void {
-    // Only pay for the collapse when there is something to collapse: a global
-    // replace over a whole-body text run allocates one piece per whitespace
-    // run, which is what made a giant paragraph need gigabytes.
+    if (this.codeBuffers.length > 0) {
+      // Inline code is literal: kept until its close can choose a fence.
+      this.codeBuffers[this.codeBuffers.length - 1] += value;
+      return;
+    }
+    // Only pay for the collapse when there is something to collapse.
     let collapsed = /[\n\r\t\f\v]|\s\s/.test(value) ? value.replace(/\s+/g, " ") : value;
     const trailingSpace = collapsed.endsWith(" ");
     if (trailingSpace) collapsed = collapsed.slice(0, -1);
@@ -356,17 +402,36 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
       if (value.length > 0) this.pendingSpace = true;
       return;
     }
-    if (this.pendingSpace) collapsed = ` ${collapsed}`;
+    const leadingSpace = this.pendingSpace;
     this.pendingSpace = trailingSpace;
+    if (leadingSpace && !this.lineStart && this.lastChar !== " ") collapsed = ` ${collapsed}`;
     if (this.lineStart) collapsed = escapeLineStart(collapsed);
-    this.writeRaw(escapeText(collapsed));
+    for (let at = 0; at < collapsed.length; at += ESCAPE_SLICE_CHARS) {
+      this.appendRaw(escapeText(collapsed.slice(at, at + ESCAPE_SLICE_CHARS)));
+    }
   }
 
-  /** Table cell text: one line, no block structure, cells separated by pipes. */
-  private writeCellText(value: string): void {
-    const collapsed = (/[\n\r\t\f\v]|\s\s/.test(value) ? value.replace(/\s+/g, " ") : value).trim();
-    if (collapsed.length === 0) return;
-    this.writeRaw(escapeText(collapsed));
+  /**
+   * The inline code span, emitted at its close so the fence can be chosen
+   * from the content: a delimiter longer than any backtick run inside, and a
+   * padding space when the content itself starts or ends with one (CommonMark
+   * strips one space from each side of a code span).
+   */
+  private emitCodeSpan(): void {
+    const content = this.codeBuffers.pop() ?? "";
+    let run = 0;
+    let longest = 0;
+    for (let at = 0; at < content.length; at += 1) {
+      if (content[at] === "`") {
+        run += 1;
+        if (run > longest) longest = run;
+      } else {
+        run = 0;
+      }
+    }
+    const fence = "`".repeat(longest + 1);
+    const padded = content.startsWith("`") || content.endsWith("`") ? ` ${content} ` : content;
+    this.appendRaw(`${fence}${padded}${fence}`);
   }
 
   // --- emission -------------------------------------------------------------
@@ -383,25 +448,52 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
     this.lineStart = false;
   }
 
-  private writeRaw(value: string): void {
+  /** Emit a held whitespace run unless the output already ends in one. */
+  private flushPendingSpace(): void {
+    if (!this.pendingSpace) return;
+    this.pendingSpace = false;
+    if (this.lineStart || this.trailingNewlines > 0 || this.lastChar === " ") return;
+    this.append(" ");
+  }
+
+  /** Append without the pending-space rule; used by markers and text runs. */
+  private appendRaw(value: string): void {
     if (value.length === 0) return;
-    // A pending whitespace run is emitted before whatever comes next, so an
-    // inline marker written between a word and a space stays attached to the
-    // word it opens ("First **bold**"), exactly as the tree renderer joins it.
-    if (this.pendingSpace && !isWhitespaceCode(value.charCodeAt(0))) {
-      this.pendingSpace = false;
-      if (this.lineStart) this.flushPrefix();
-      this.append(" ");
-    }
     if (this.lineStart) this.flushPrefix();
     this.append(value);
   }
 
+  private writeRaw(value: string): void {
+    this.flushPendingSpace();
+    this.appendRaw(value);
+  }
+
+  /** An opening marker: any held space goes before it, not inside it. */
+  private writeOpenMarker(marker: string): void {
+    this.writeRaw(marker);
+  }
+
+  /**
+   * A closing marker: the marker attaches to the text it closes, so a held
+   * space stays held and lands after it.
+   */
+  private writeCloseMarker(marker: string): void {
+    this.appendRaw(marker);
+  }
+
   private append(value: string): void {
+    if (value.length === 0) return;
     this.chunk += value;
+    this.outputChars += value.length;
+    this.lastChar = value[value.length - 1]!;
     this.wroteAnything = this.wroteAnything || value !== "\n";
     this.noteAppended(value);
     if (this.chunk.length >= OUTPUT_CHUNK_CHARS) this.flushChunk();
+    // Checked on every append, so the memory this renderer can take is the
+    // bound plus one chunk, not the whole document.
+    if (this.maxOutputChars !== undefined && this.outputChars > this.maxOutputChars) {
+      throw new StreamingOutputBoundError();
+    }
   }
 
   private noteAppended(value: string): void {
@@ -451,6 +543,9 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
   }
 
   take(): string {
+    // Unclosed contexts at the end of the body still get their closing
+    // markers, so a malformed body never leaves a dangling `[` or `**`.
+    while (this.stack.length > 0) this.closeContext(this.stack.pop()!);
     this.flushChunk();
     return this.chunks
       .join("")
@@ -459,9 +554,38 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
   }
 }
 
+/**
+ * An upper bound on the number of backticks the body can decode to, used to
+ * choose a code fence longer than any run inside it. It counts literal
+ * backticks and the two numeric entity spellings the tokenizer decodes; a run
+ * can never be longer than the total.
+ */
+function backtickUpperBound(html: string): number {
+  let count = 0;
+  for (let at = html.indexOf("`"); at !== -1; at = html.indexOf("`", at + 1)) count += 1;
+  for (const _match of html.matchAll(/&#0*96;|&#x0*60;/gi)) count += 1;
+  return count;
+}
+
+/** Options for one streaming projection. */
+export interface StreamingMarkdownOptions {
+  /**
+   * Stop (throwing {@link StreamingOutputBoundError}) once this many
+   * characters have been emitted. Omitted means no bound.
+   */
+  readonly maxOutputChars?: number;
+}
+
 /** Start a resumable streaming projection of one stored HTML body. */
-export function startStreamingMarkdown(html: string): StreamingMarkdownHandle {
-  const renderer = new StreamingMarkdownRenderer();
+export function startStreamingMarkdown(
+  html: string,
+  options: StreamingMarkdownOptions = {},
+): StreamingMarkdownHandle {
+  const fence = "`".repeat(Math.max(3, backtickUpperBound(html) + 1));
+  const renderer = new StreamingMarkdownRenderer({
+    ...(options.maxOutputChars === undefined ? {} : { maxOutputChars: options.maxOutputChars }),
+    preFence: fence,
+  });
   const walker = startReadonlyHtmlWalk(html, READONLY_HTML_LIMITS, renderer);
   return {
     step(maxTokens?: number): boolean {
@@ -485,8 +609,11 @@ export function startStreamingMarkdown(html: string): StreamingMarkdownHandle {
  * transport bound, or nested past its depth bound); the read path treats that
  * as its final unavailability rather than as a partial note.
  */
-export function noteHtmlStreamingMarkdown(html: string): string {
-  const handle = startStreamingMarkdown(html);
+export function noteHtmlStreamingMarkdown(
+  html: string,
+  options: StreamingMarkdownOptions = {},
+): string {
+  const handle = startStreamingMarkdown(html, options);
   while (!handle.step()) {
     // One whole-body step; the loop exists so the driver is the same one the
     // sliced caller uses.

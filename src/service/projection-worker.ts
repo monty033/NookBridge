@@ -32,6 +32,7 @@ import type {
   NoteDocumentErrorCode,
   NoteDocumentSerializationStage,
 } from "../core/note-document.js";
+import { READ_DEADLINE_PER_MIB_MS } from "../core/size-limits.js";
 import { createDeadSpanStore, fingerprintSpanBytes } from "./dead-span-store.js";
 import type {
   ProjectStoredContentInput,
@@ -116,6 +117,12 @@ export interface ProjectionWorkerHostOptions {
   readonly deathWindowMs?: number;
   /** How long the worker path stays unavailable once the breaker opens. */
   readonly cooldownMs?: number;
+  /**
+   * The clock for one span job, by its bytes. Defaults to the size-scaled
+   * budget (`jobTimeoutMs` plus a per-MiB allowance), because decode cost is
+   * linear in the span. Tests inject a small constant to exercise timeouts.
+   */
+  readonly spanJobTimeoutMs?: (bytes: number) => number;
 }
 
 /** Per-call options for one whole-job projection. */
@@ -353,6 +360,18 @@ export function createProjectionWorkerHost(
   const setDeadlineTimer = options.setDeadlineTimer ?? setTimer;
   const clearDeadlineTimer = options.clearDeadlineTimer ?? clearTimerHandle;
   const jobTimeoutMs = options.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+  const spanJobTimeoutMs = (bytes: number): number => {
+    if (options.spanJobTimeoutMs !== undefined) {
+      try {
+        const injected = options.spanJobTimeoutMs(bytes);
+        if (typeof injected === "number" && Number.isFinite(injected) && injected > 0)
+          return injected;
+      } catch {
+        // An unreadable policy is no policy: the default applies.
+      }
+    }
+    return jobTimeoutMs + Math.ceil(Math.max(0, bytes) / 1_048_576) * READ_DEADLINE_PER_MIB_MS;
+  };
   const maxDeaths = options.maxDeaths ?? DEFAULT_MAX_DEATHS;
   const deathWindowMs = options.deathWindowMs ?? DEFAULT_DEATH_WINDOW_MS;
   const cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
@@ -779,6 +798,7 @@ export function createProjectionWorkerHost(
           },
           read,
           fingerprint,
+          spanJobTimeoutMs(localBody.length),
         );
         if (read.cancelled) throw new ProjectionWorkerUnavailableError();
         if (reply === undefined) {

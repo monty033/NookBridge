@@ -16,11 +16,12 @@ release entries describe the supported boundary at the time of the release.
   tree), and bounded by nesting depth plus output, so it returns the whole
   note where the tree renderer ran out of memory. Transport and body buffers
   are 256 MiB (`STORED_CONTENT_READ_BYTES`, `RESPONSE_BODY_BYTES`,
-  `MCP_STDIO_MAX_BUFFER_BYTES`, the operator frame and the MCP note cache);
+  `MCP_STDIO_MAX_BUFFER_BYTES` and the MCP note cache);
   read deadlines, span job budgets and the negotiated request timeout scale
   with the row instead of refusing it; the projection worker's heap is 2 GiB.
   The single-frame response bound (65,536 bytes) stays for callers that do not
-  negotiate a body: that is framing, not a content limit. Guards that used to
+  negotiate a body: that is framing, not a content limit. The operator surface
+  (`nookctl`) stays single-frame at 64 KiB until it grows a body path. Guards that used to
   refuse a span (single table/div over 2 MiB, lists over 150,000 items) now
   route to the fallback, and a fingerprinted dead span routes there too instead
   of answering `unavailable`. Locks, read policy, the metadata-only path, the

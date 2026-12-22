@@ -296,10 +296,9 @@ export function createOperatorWriteRuntime(
     if (typeof observed.revision !== "string" || !REVISION_TOKEN.test(observed.revision)) {
       return fail("service_unavailable");
     }
-    // The operator surface keeps the pre-1 MiB read bound (see the view
-    // gate in operator-discovery-runtime.ts): refuse before the inline
-    // decode, fast. Follow-up: nookctl / the operator transport cannot
-    // fetch notes over 256 KiB.
+    // The operator response is one 64 KiB RPC frame, so a preimage the
+    // serializer cannot carry is refused before decoding; the write admission
+    // bound below is unchanged.
     if (
       typeof observed.content.data !== "string" ||
       byteLength(observed.content.data) > NON_NEGOTIATED_ROW_BYTES

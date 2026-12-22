@@ -91,7 +91,7 @@ describe("size limit registry", () => {
     // A change here is a deliberate limit change and belongs in a diff that
     // says so, together with the tests that exercise the new ceiling.
     expect(SIZE_LIMITS).toEqual({
-      OPERATOR_FRAME_BYTES: 268_435_456,
+      OPERATOR_FRAME_BYTES: 65_536,
       RPC_FRAME_BYTES: 65_536,
       RPC_RESPONSE_BYTES: 65_536,
       PROJECTION_MARKDOWN_BYTES: 65_536,
@@ -156,7 +156,7 @@ describe("size limit registry", () => {
       DOCUMENT_REFERENCE_URL_BYTES: 2_048,
       DOCUMENT_REFERENCE_LABEL_BYTES: 256,
       PROJECTION_HTML_BYTES: 268_435_456,
-      NOTES_GET_MARKDOWN_BYTES: 268_435_456,
+      NOTES_GET_MARKDOWN_BYTES: 262_144,
       NOTES_QUERY_BYTES: 4_194_304,
       DOCUMENT_MARKDOWN_BYTES: 4_194_304,
       EDITOR_MARKDOWN_BYTES: 4_194_304,

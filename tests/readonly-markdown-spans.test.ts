@@ -283,11 +283,15 @@ describe("read-only fallback span scan", () => {
   });
 
   it("refuses the same whole notes as the whole render", () => {
-    // The byte bound is the whole note's, not a span's. One long text run
-    // reaches it without producing millions of spans.
-    const byteOver = "a".repeat(PROJECTION_HTML_BYTES + 1);
-    expect(() => noteHtmlReadonlyMarkdown(byteOver)).toThrow("bounded HTML projection failed");
-    expect(() => scanReadonlySpans(byteOver, 1)).toThrow("bounded HTML projection failed");
+    // Production applies no input bound any more: the byte limit is a
+    // physical V8 string bound. The test-only entry can still inject one, and
+    // the refusal is the same in both walkers.
+    const body = "a".repeat(1_024);
+    expect(() => scanHtmlForTest(body, { maxBytes: 1_023, maxTokens: 1_000 })).toThrow(
+      "bounded HTML projection failed",
+    );
+    expect(scanReadonlySpans(body, 1).spans).toHaveLength(1);
+    expect(noteHtmlReadonlyMarkdown(body)).toBe(body);
 
     // The token count is accounting, not a budget: its stop is exercised with
     // the test-only injectable limits rather than 256 MiB of <br>. The byte

@@ -66,9 +66,10 @@ is bounded by the single response frame (65,536 bytes less the envelope and
 the note's charged metadata); over it the answer is `oversize` and the proxy
 retries with `accept`. A protocol-2 body read carries up to
 `RESPONSE_BODY_BYTES` (256 MiB, the transport buffer), and the time budgets
-scale with the row instead of refusing it. The operator surface
-(`nookctl notes get`, the operator view) reads the same notes; its frame and
-output bound are the same 256 MiB transport buffer.
+scale with the row instead of refusing it. The operator surface (`nookctl`) is
+still single-frame: an operator read or write is one 64 KiB frame, so a note's
+Markdown over that bound cannot be returned by `nookctl notes get` or the
+operator view until the operator socket grows a body path (a follow-up).
 
 Edits keep their own write bounds, which this change did not move: MCP tool
 content is capped at 27,000 bytes, the write admission bound is 262,144 bytes,

@@ -530,6 +530,9 @@ describe("dead-span fingerprints in the chunked host", () => {
       keyBytes: KEY,
       resourceLimits: limits,
       jobTimeoutMs: 8_000,
+      // The old span clock, so the fingerprint tests keep a dying shape now
+      // that the production clock scales with the span.
+      spanJobTimeoutMs: () => 8_000,
       audit: (event) => audits.push(event),
       createWorker,
     });
@@ -562,6 +565,9 @@ describe("dead-span fingerprints in the chunked host", () => {
       keyBytes: KEY,
       resourceLimits: limits,
       jobTimeoutMs: 8_000,
+      // The old span clock, so the fingerprint tests keep a dying shape now
+      // that the production clock scales with the span.
+      spanJobTimeoutMs: () => 8_000,
       audit: (event) => audits.push(event),
       createWorker,
     });
@@ -587,6 +593,9 @@ describe("dead-span fingerprints in the chunked host", () => {
       keyBytes: KEY,
       resourceLimits: limits,
       jobTimeoutMs: 8_000,
+      // The old span clock, so the fingerprint tests keep a dying shape now
+      // that the production clock scales with the span.
+      spanJobTimeoutMs: () => 8_000,
       audit: (event) => audits.push(event),
       createWorker,
     });
@@ -616,6 +625,9 @@ describe("dead-span fingerprints in the chunked host", () => {
         keyBytes: KEY,
         resourceLimits: limits,
         jobTimeoutMs: 8_000,
+        // The old span clock, so the fingerprint tests keep a dying shape now
+        // that the production clock scales with the span.
+        spanJobTimeoutMs: () => 8_000,
         audit: (event) => audits.push(event),
         createWorker,
       });
@@ -648,6 +660,9 @@ describe("dead-span fingerprints in the chunked host", () => {
       keyBytes: KEY,
       resourceLimits: limits,
       jobTimeoutMs: 8_000,
+      // The old span clock, so the fingerprint tests keep a dying shape now
+      // that the production clock scales with the span.
+      spanJobTimeoutMs: () => 8_000,
       audit: (event) => audits.push(event),
       createWorker,
     });
@@ -1032,6 +1047,11 @@ function deadlineHarness(
     audit: (event) => audits.push({ event: event.event, reason: event.reason }),
     ...(options.now === undefined ? {} : { now: options.now }),
     ...(options.jobTimeoutMs === undefined ? {} : { jobTimeoutMs: options.jobTimeoutMs }),
+    // The harness tests timeout mechanics, so the span clock is the injected
+    // budget rather than the size-scaled default.
+    ...(options.jobTimeoutMs === undefined
+      ? {}
+      : { spanJobTimeoutMs: () => options.jobTimeoutMs! }),
     ...(options.maxDeaths === undefined ? {} : { maxDeaths: options.maxDeaths }),
     ...(options.deathWindowMs === undefined ? {} : { deathWindowMs: options.deathWindowMs }),
     ...(options.cooldownMs === undefined ? {} : { cooldownMs: options.cooldownMs }),

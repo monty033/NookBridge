@@ -1130,24 +1130,27 @@ export async function startNookdServer(
           } else {
             handlerRequest = request;
           }
-          // A `notes.get` is sized by the note, not by the configured request
-          // timeout: even the first, non-negotiated read projects the row to
-          // decide what fits the single frame, and a fixed 10 s bound would
-          // refuse a big note by timing out rather than answering. The
-          // handler's own size-scaled deadlines bound the work; this only
-          // keeps the server's race from firing first. Every other method
-          // keeps the configured timeout exactly.
-          const effectiveRequestTimeoutMs =
-            request.method === "notes.get"
-              ? negotiatedRequestTimeoutMs(
-                  normalized.abuseBounds.requestTimeoutMs,
-                  acceptBodyBytes ?? RESPONSE_BODY_BYTES,
-                )
-              : normalized.abuseBounds.requestTimeoutMs;
+          // The request race starts at the configured timeout and is
+          // extended by the read itself once it knows its row: the note's
+          // size, not the transport maximum, is what a read may use. Every
+          // other method keeps the configured timeout exactly.
+          const effectiveRequestTimeoutMs = normalized.abuseBounds.requestTimeoutMs;
           let timeoutHandle: ReturnType<typeof scheduleTimeout> | undefined;
+          let timeoutBudgetMs = effectiveRequestTimeoutMs;
+          let resolveTimeout: (() => void) | undefined;
           const timeout = new Promise<"timeout">((resolve) => {
-            timeoutHandle = scheduleTimeout(() => resolve("timeout"), effectiveRequestTimeoutMs);
+            resolveTimeout = () => resolve("timeout");
           });
+          const armTimeout = (): void => {
+            timeoutHandle = scheduleTimeout(() => resolveTimeout?.(), timeoutBudgetMs);
+          };
+          armTimeout();
+          const extendRequestDeadline = (budgetMs: number): void => {
+            if (!Number.isFinite(budgetMs) || budgetMs <= timeoutBudgetMs) return;
+            timeoutBudgetMs = budgetMs;
+            if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+            armTimeout();
+          };
           const runtimeOp: Promise<RpcAnyResponseEnvelope> =
             request.method === "notes.capabilities"
               ? Promise.resolve({
@@ -1158,6 +1161,7 @@ export async function startNookdServer(
               : handleRpcRequest(handlerRequest, normalized.runtime, normalized.policy, {
                   requestDeadline: requestDeadline(effectiveRequestTimeoutMs),
                   bodyPath: usedBody,
+                  extendRequestDeadline,
                   ...(acceptBodyBytes === undefined ? {} : { markdownBodyBytes: acceptBodyBytes }),
                 });
           if (bodyLease !== undefined) {

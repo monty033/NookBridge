@@ -2198,6 +2198,21 @@ describe("parseRpcFrame — content cap (maxContentBytes)", () => {
     });
   }
 
+  it("an update carrying the cap and a frame-safe title fits one frame", () => {
+    const full = frame("notes.update", {
+      id: NOTE_ID,
+      expectedRevision: REV,
+      patch: {
+        content: "\n".repeat(STAGE5_RPC_LIMITS.maxContentBytes),
+        title: "T".repeat(1_024),
+        notebookId: NOTE_ID.repeat(8),
+        tags: Array.from({ length: 16 }, () => "t".repeat(STAGE5_RPC_LIMITS.maxIdentifierBytes)),
+      },
+    });
+    expect(full.length).toBeLessThanOrEqual(STAGE5_RPC_LIMITS.maxFrameBytes);
+    expect(() => parseRpcFrame(full)).not.toThrow();
+  });
+
   it("an update carrying the cap plus every optional field is bounded by the frame", () => {
     const full = frame("notes.update", {
       id: NOTE_ID,

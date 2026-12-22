@@ -73,11 +73,16 @@ import {
   MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
   CHUNKED_SPAN_TOKENS,
+  PROJECTION_JOB_BASE_MS,
+  PROJECTION_MARKDOWN_BYTES,
   STRUCTURED_PROJECTION_BYTES,
   chunkedReadDeadlineMs,
   projectionJobTimeoutMs,
 } from "../core/size-limits.js";
-import { startStreamingMarkdown } from "../core/note-html-streaming-markdown.js";
+import {
+  startStreamingMarkdown,
+  StreamingOutputBoundError,
+} from "../core/note-html-streaming-markdown.js";
 import { NOTE_DOCUMENT_MARKDOWN_HEADER } from "../core/note-document-markdown.js";
 import type { ChunkedProjectionOutcome } from "./projection-worker.js";
 import type { LargeRowPermit } from "./large-row-gate.js";
@@ -361,6 +366,13 @@ export interface RpcHandlerOptions {
    * deadline, or the default wait.
    */
   readonly requestDeadline?: number;
+  /**
+   * Extends the dispatching server's request race by `budgetMs` from now. A
+   * read knows its row only after the snapshot, so only then can its clock be
+   * sized by the note rather than by the transport maximum. Absent: the
+   * server's original race stands.
+   */
+  readonly extendRequestDeadline?: (budgetMs: number) => void;
 }
 
 export async function handleRpcRequest<T extends RpcRequest>(
@@ -406,6 +418,7 @@ export async function handleRpcRequest<T extends RpcRequest>(
           id,
           markdownBodyBytes,
           options.requestDeadline,
+          options.extendRequestDeadline,
         )) as unknown as RpcHandlerResponse<T>;
       }
 
@@ -443,6 +456,7 @@ export async function handleRpcRequest<T extends RpcRequest>(
             markdownBodyBytes,
             options.requestDeadline,
             notebookPaths,
+            options.extendRequestDeadline,
           )) as unknown as RpcHandlerResponse<T>;
         }
         const target = exactNotePathInput(structural.request.params);
@@ -491,6 +505,7 @@ export async function handleRpcRequest<T extends RpcRequest>(
           markdownBodyBytes,
           options.requestDeadline,
           notebookPaths,
+          options.extendRequestDeadline,
         )) as unknown as RpcHandlerResponse<T>;
       }
 
@@ -1158,6 +1173,7 @@ async function runAuthorizedRpcMethod(
   id: string,
   markdownBodyBytes?: number,
   requestDeadline?: number,
+  extendRequestDeadline?: (budgetMs: number) => void,
 ): Promise<RpcAnyResponseEnvelope> {
   switch (request.method) {
     case "notes.capabilities":
@@ -1169,7 +1185,16 @@ async function runAuthorizedRpcMethod(
     case "notes.list_notebooks":
       return runNotesListNotebooks(request, runtime, id);
     case "notes.get":
-      return runNotesGet(request, runtime, id, undefined, markdownBodyBytes, requestDeadline);
+      return runNotesGet(
+        request,
+        runtime,
+        id,
+        undefined,
+        markdownBodyBytes,
+        requestDeadline,
+        undefined,
+        extendRequestDeadline,
+      );
     case "notes.create":
       return runNotesCreate(request, runtime, id);
     case "notes.append":
@@ -2265,6 +2290,7 @@ async function runNotesGet(
   markdownBodyBytes?: number,
   requestDeadline?: number,
   notebookPaths?: NotebookPathSource,
+  extendRequestDeadline?: (budgetMs: number) => void,
 ): Promise<RpcAnyResponseEnvelope> {
   // Path-form requests reach here directly when no settings evaluator is
   // configured (the evaluator branch rewrites them to an id first). Resolve
@@ -2384,6 +2410,24 @@ async function runNotesGet(
 
     const first = await inspect();
     if (!isSnapshotView(first)) return first;
+    // The row is known now, so this request's clock is sized by the note: its
+    // chunked budget plus one whole-job allowance and the usual margin. A
+    // larger deadline the server already set is never shortened.
+    const rowBytes = storedDocumentBytes(first.content);
+    const sizeScaledDeadline =
+      clockNow() + chunkedReadDeadlineMs(rowBytes) + PROJECTION_JOB_BASE_MS + 2_000;
+    const originalDeadline = readRequestDeadline(runtime, requestDeadline);
+    const alreadyPassed = originalDeadline <= clockNow();
+    const readDeadline = alreadyPassed
+      ? originalDeadline
+      : Math.max(originalDeadline, sizeScaledDeadline);
+    if (!alreadyPassed) {
+      try {
+        extendRequestDeadline?.(readDeadline - clockNow());
+      } catch {
+        // A host that cannot extend its race keeps the original one.
+      }
+    }
 
     // Policy before the gate: a locked note and a refused envelope are decided
     // from metadata, so they neither wait for a permit nor take one. Reading the
@@ -2401,7 +2445,7 @@ async function runNotesGet(
         note,
         id,
         markdownBodyBytes,
-        requestDeadline,
+        readDeadline,
       );
       return noteReadEnvelope(id, note, read);
     }
@@ -2528,7 +2572,9 @@ async function streamProjectionInSlices(
     return { outcome: "unavailable", ...nothing };
   }
   try {
-    const handle = startStreamingMarkdown(data);
+    const handle = startStreamingMarkdown(data, {
+      maxOutputChars: input.bodyMarkdownBytes ?? PROJECTION_MARKDOWN_BYTES,
+    });
     while (!handle.step(STREAM_SLICE_TOKENS)) {
       await new Promise<void>((resolve) => setImmediate(resolve));
     }
@@ -2540,7 +2586,10 @@ async function streamProjectionInSlices(
         input.bodyMarkdownBytes,
       ),
     );
-  } catch {
+  } catch (error) {
+    if (error instanceof StreamingOutputBoundError) {
+      return { outcome: "oversize", ...nothing };
+    }
     return { outcome: "unavailable", ...nothing };
   }
 }

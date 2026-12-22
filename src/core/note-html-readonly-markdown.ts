@@ -5,12 +5,10 @@ import { PROJECTION_HTML_BYTES } from "./size-limits.js";
 // bounds how many tokens a body can hold (a token is at least one byte), so the
 // counter only has to not overflow.
 const MAX_TOKENS = Number.MAX_SAFE_INTEGER;
-// Heap-allocated stack frames, one per open element, so this is a memory bound
-// rather than a content rule. A million frames is tens of MiB, well inside the
-// worker heap, and no real note comes close; a body nested past it answers with
-// the fallback's refusal rather than exhausting memory.
-const MAX_DEPTH = 1_000_000;
-const MAX_BYTES = PROJECTION_HTML_BYTES;
+// Both are physical bounds, not content rules: the stack is heap frames (one
+// per open element, so depth costs no recursion) and the input is a V8 string.
+// No note is refused for its size or nesting.
+const MAX_DEPTH = Number.MAX_SAFE_INTEGER;
 type Node = { tag: string; attrs: Record<string, string>; children: Array<Node | string> };
 /**
  * The fallback's production caps. The span scanner takes the same object, so a
@@ -18,9 +16,12 @@ type Node = { tag: string; attrs: Record<string, string>; children: Array<Node |
  * are per note, not per span, and both are charged across every step.
  */
 export const READONLY_HTML_LIMITS: { maxBytes: number; maxTokens: number } = Object.freeze({
-  maxBytes: MAX_BYTES,
+  maxBytes: Number.MAX_SAFE_INTEGER,
   maxTokens: MAX_TOKENS,
 });
+
+/** Default limits for the test-only tree entry; production applies none. */
+const TEST_LIMITS = { maxBytes: PROJECTION_HTML_BYTES, maxTokens: 4_000_000 };
 const voidTags = new Set(["br", "hr", "img", "col", "source", "input"]);
 const cleanControls = (value: string, preserveNewline = false): string => {
   // Fast path: no control character means the string is returned as it is.
@@ -365,10 +366,7 @@ export function startReadonlyHtmlWalk(
  */
 export function scanHtmlForTest(
   html: string,
-  limits: { maxBytes: number; maxTokens: number } = {
-    maxBytes: MAX_BYTES,
-    maxTokens: MAX_TOKENS,
-  },
+  limits: { maxBytes: number; maxTokens: number } = TEST_LIMITS,
 ): Array<Node | string> {
   const walk = startReadonlyHtmlWalk(html, limits);
   while (!walk.step(Number.POSITIVE_INFINITY)) {
@@ -403,7 +401,9 @@ export const escapeSyntax = (value: string): string =>
   value.replace(/[\\`*_<>!~|]/g, (match: string, offset: number, whole: string) => {
     if (match === "\\") {
       const next = whole[offset + 1];
-      return next !== undefined && ASCII_PUNCTUATION.test(next) ? "\\\\" : "\\";
+      // At the end of a run the next character is unknown (a marker may
+      // follow in another node), so it is always doubled there.
+      return next === undefined || ASCII_PUNCTUATION.test(next) ? "\\\\" : "\\";
     }
     if (match === "_") {
       const previous = whole[offset - 1];

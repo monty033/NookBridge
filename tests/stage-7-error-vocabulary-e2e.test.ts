@@ -31,6 +31,7 @@ import {
   NOOK_MCP_UPDATE_NOTE_TOOL_NAME,
   buildNookMcpServer,
 } from "../src/mcp/nook-mcp-server.js";
+import { RPC_TITLE_BYTES } from "../src/core/size-limits.js";
 import { NookdSocketClient, type NookdSocketResult } from "../src/mcp/socket-client.js";
 import type { NookMcpErrorCode } from "../src/mcp/errors.js";
 import { startNookdServer, type NookdServerRuntime } from "../src/service/nookd-server.js";
@@ -885,7 +886,7 @@ describe("R2d — audit and wire contract", () => {
     ) as Record<string, unknown>;
     expect(tools).toHaveLength(9);
     expect(Object.fromEntries(tools.map((tool) => [tool.name, tool.inputSchema]))).toEqual(
-      baseline,
+      withTitleBounds(baseline),
     );
   });
 
@@ -898,6 +899,25 @@ describe("R2d — audit and wire contract", () => {
 // ---------------------------------------------------------------------------
 // S7a-4b — unapproved_pending through the closed vocabulary.
 // ---------------------------------------------------------------------------
+
+/**
+ * The intended delta from the pre-R2d baseline: read-side title bounds are
+ * framing-sized now (Notesnook has no title cap). Everything else must match
+ * the baseline exactly, which is what keeps the fixture an "unchanged" proof.
+ */
+function withTitleBounds(node: unknown, propertyName?: string): unknown {
+  if (Array.isArray(node)) return node.map((value) => withTitleBounds(value));
+  if (node === null || typeof node !== "object") return node;
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+    if (key === "maxLength" && (propertyName === "title" || propertyName === "noteTitle")) {
+      out[key] = RPC_TITLE_BYTES;
+    } else {
+      out[key] = withTitleBounds(value, key);
+    }
+  }
+  return out;
+}
 
 const FIXED_UNAPPROVED_MESSAGE = "Unapproved pending changes";
 
@@ -1037,7 +1057,7 @@ describe("S7a-4b — unapproved_pending vocabulary", () => {
     ) as Record<string, unknown>;
     expect(tools).toHaveLength(9);
     expect(Object.fromEntries(tools.map((tool) => [tool.name, tool.inputSchema]))).toEqual(
-      baseline,
+      withTitleBounds(baseline),
     );
     const sync = tools.find((tool) => tool.name === NOOK_MCP_SYNC_TOOL_NAME);
     expect(sync?.description).toContain("unapproved_pending");

@@ -77,9 +77,11 @@ fallback's own byte, token and depth caps are transport- or stack-safety
 bounds, not content policy: a note past one of them takes the read-only
 Markdown fallback rather than being refused. `NATIVE_EMIT_BYTES` is the write
 side instead: it bounds what the native serializer will produce, and it never
-decides whether a note can be read. The operator surface reads the same notes:
-its socket frame and emitted Markdown are bounded by the same 256 MiB transport
-buffer.
+decides whether a note can be read. The operator surface (`nookctl`) is
+different: it has no negotiated body path, so an operator read or write is
+still one 64 KiB frame. Its socket frame stays at 64 KiB, and Markdown over the
+single-frame response bound cannot be returned through it; a body path for the
+operator socket is a follow-up.
 
 The conditions do not change with the bound. A Vault-locked note still never has
 its content read, content over the applicable framing bound is still withheld

@@ -31,7 +31,10 @@ import {
 } from "../core/note-document.js";
 import { serializeNoteDocumentMarkdown } from "../core/note-document-markdown.js";
 import { noteHtmlReadonlyMarkdown } from "../core/note-html-readonly-markdown.js";
-import { noteHtmlStreamingMarkdown } from "../core/note-html-streaming-markdown.js";
+import {
+  noteHtmlStreamingMarkdown,
+  StreamingOutputBoundError,
+} from "../core/note-html-streaming-markdown.js";
 import {
   PROJECTION_MARKDOWN_BYTES,
   STRUCTURED_PROJECTION_BYTES,
@@ -267,8 +270,8 @@ function readOnlyMarkdownFallback(data: string): string {
  * It is the path that must return something for every note the tokenizer can
  * walk, so it is tried after both the structured decoder and the tree renderer.
  */
-function streamingMarkdownFallback(data: string): string {
-  return noteHtmlStreamingMarkdown(data);
+function streamingMarkdownFallback(data: string, maxOutputChars: number): string {
+  return noteHtmlStreamingMarkdown(data, { maxOutputChars });
 }
 
 /**
@@ -343,9 +346,22 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
         }
         if (markdown === undefined) {
           try {
-            markdown = streamingMarkdownFallback(data);
+            markdown = streamingMarkdownFallback(
+              data,
+              input.bodyMarkdownBytes ?? PROJECTION_MARKDOWN_BYTES,
+            );
             outcome = "serializer_fallback";
-          } catch {
+          } catch (error) {
+            // The incremental bound stopped the renderer: the answer is the
+            // same oversize the post-hoc bound would have produced.
+            if (error instanceof StreamingOutputBoundError) {
+              return {
+                outcome: "oversize",
+                carriesBody: false,
+                preservedBlocks: 0,
+                preservedTaskLists: 0,
+              };
+            }
             // The tokenizer itself refused the body; nothing is left.
           }
         }

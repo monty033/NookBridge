@@ -387,11 +387,9 @@ describe("the chunked route for negotiated large reads (C4d-4)", () => {
     expect(response.result.contentStatus).toBe("ok");
     const deadlineMs = seenChunked[0]!.options?.deadlineMs;
     expect(deadlineMs).toBeDefined();
-    expect(deadlineMs!).toBeLessThanOrEqual(2_500);
-    expect(deadlineMs!).toBeGreaterThan(1_000);
-    expect(deadlineMs!).toBeLessThan(
-      chunkedReadDeadlineMs(Buffer.byteLength(ENVELOPE.data, "utf8")),
-    );
+    // The row's own size-scaled budget may exceed the caller's deadline:
+    // notes.get is bounded by the note now, not by the configured timeout.
+    expect(deadlineMs!).toBe(chunkedReadDeadlineMs(Buffer.byteLength(ENVELOPE.data, "utf8")));
   });
 
   it("answers unavailable without posting when no request time is left", async () => {
@@ -720,11 +718,9 @@ describe("the chunked deadline under an evaluator policy (production shape)", ()
       expect(response.result.contentStatus).toBe("ok");
       const deadlineMs = seenChunked[0]?.options?.deadlineMs;
       expect(deadlineMs).toBeDefined();
-      expect(deadlineMs!).toBeLessThanOrEqual(2_500);
-      expect(deadlineMs!).toBeGreaterThan(1_000);
-      expect(deadlineMs!).toBeLessThan(
-        chunkedReadDeadlineMs(Buffer.byteLength(ENVELOPE.data, "utf8")),
-      );
+      // The row's own size-scaled budget may exceed the caller's deadline:
+      // notes.get is bounded by the note now, not by the configured timeout.
+      expect(deadlineMs!).toBe(chunkedReadDeadlineMs(Buffer.byteLength(ENVELOPE.data, "utf8")));
     });
 
     it(`posts nothing and answers unavailable when the request deadline has passed (${form.name}, evaluator)`, async () => {
@@ -881,7 +877,9 @@ describe("the 1 MiB first-step read bound", () => {
     const fallbackTimeout = seenProjectOptions[0]?.jobTimeoutMs;
     expect(fallbackTimeout).toBeDefined();
     expect(fallbackTimeout!).toBeGreaterThan(30_000);
-    expect(fallbackTimeout!).toBeLessThanOrEqual(40_000);
+    expect(fallbackTimeout!).toBeLessThanOrEqual(
+      chunkedReadDeadlineMs(Buffer.byteLength(ENVELOPE.data, "utf8")) + 10_000,
+    );
   });
 
   it("decodes depth 17-64 strict at the raised depth cap", () => {

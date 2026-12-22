@@ -247,7 +247,7 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
       }),
     });
 
-  it("daemon-level: every notes.get is bounded by its size, not the configured request timeout", async () => {
+  it("daemon-level: a slow snapshot dies on the configured bound, a negotiated retry extends it", async () => {
     // Client deadline (8 s) is well above every delay below. The configured
     // bound is 300 ms and both snapshots take 900 ms: a read is now bounded
     // by its own size-scaled deadline, so both answer instead of dying on the
@@ -270,8 +270,10 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
       projectionWorker: fakeChunkedPort(),
     });
     const client = new NookdSocketClient({ socketPath, ioTimeoutMs: 8_000 });
+    // The row is known only after the snapshot, so a snapshot slower than the
+    // configured bound still dies on it.
     const small = await client.getNote("small");
-    expect(small.ok).toBe(true);
+    expect(small).toEqual({ ok: false, code: "service_unavailable" });
 
     const big = await client.getNote("big");
     expect(big.ok).toBe(true);

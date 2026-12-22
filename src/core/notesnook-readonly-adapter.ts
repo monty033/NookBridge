@@ -777,7 +777,11 @@ function coerceNoteContent(value: unknown): NotesnookReadOnlyNoteContent {
   // Notesnook's own, and Notesnook has none.
   if (record.data.length === 0)
     throw readOnlyAdapterError("Notesnook read-only adapter: note content is invalid");
-  if (/\p{Cc}/u.test(record.data))
+  // Tab, LF and CR are ordinary stored HTML (code blocks are full of them).
+  // The other C0 bytes and DEL are not text a note carries, and the tokenizer
+  // would silently strip them, so they stay refused rather than smuggled.
+  // eslint-disable-next-line no-control-regex -- deliberate control-byte scan
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(record.data))
     throw readOnlyAdapterError("Notesnook read-only adapter: note content is invalid");
   return Object.freeze({ type: record.type, data: record.data });
 }

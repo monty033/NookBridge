@@ -51,12 +51,13 @@
  * Largest operator-socket frame, including its four-byte length prefix.
  *
  * This bounds one contiguous allocation the daemon reads off a connection, so
- * it is a memory bound, not a content bound. The operator surface has no
- * negotiated body path, so the frame is what carries a whole note read: it is
- * the largest transport buffer the read side needs. The operator socket is
- * local and trusted; the allocation is one frame at a time.
+ * it is a memory bound, not a content bound. It is the inbound request cap
+ * only: the operator response is still serialized as one RPC frame bounded by
+ * {@link RPC_RESPONSE_BYTES}, because the operator surface has no negotiated
+ * body path yet. The value stays where it was; raising it would widen the
+ * inbound allocation without making one operator read return more.
  */
-export const OPERATOR_FRAME_BYTES = 268_435_456;
+export const OPERATOR_FRAME_BYTES = 65_536;
 
 /**
  * Largest `notes.*` / `notesnook_*` RPC frame, including its four-byte prefix.
@@ -799,8 +800,14 @@ export const PROJECTION_HTML_BYTES = 268_435_456;
 // Operator CLI and journals.
 // ---------------------------------------------------------------------------
 
-/** Maximum Markdown body `nookctl notes get` will emit: the operator frame's payload. */
-export const NOTES_GET_MARKDOWN_BYTES = 268_435_456;
+/**
+ * Maximum Markdown body `nookctl notes get` will emit.
+ *
+ * The operator response is one RPC frame, so this cannot usefully exceed the
+ * single-frame response bound; it is kept at its historical value until the
+ * operator socket grows a body path.
+ */
+export const NOTES_GET_MARKDOWN_BYTES = 262_144;
 
 /**
  * Maximum search query text the operator CLI will read before refusing.
