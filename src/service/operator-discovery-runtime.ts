@@ -12,6 +12,7 @@ import type {
 import type { OperatorPeer } from "./operator-server.js";
 import { OperatorWriteError } from "./notes-operator-write-runtime.js";
 import { createNotesEditCensus } from "./notes-edit-census.js";
+import { NON_NEGOTIATED_ROW_BYTES } from "../core/size-limits.js";
 import type { StoredProjectionRoute } from "./stored-projection-route.js";
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -186,11 +187,16 @@ export function createOperatorDiscoveryRuntime(
         throw new Error("content unavailable");
       }
       const { metadata, content } = snapshot;
-      // No size gate: the operator frame can carry a whole note now, and the
-      // owner's ruling is that notes are not refused for being big. Only a
-      // body that is not a string is unreadable.
-      if (typeof content.data !== "string") {
-        throw new Error("content unavailable");
+      // The operator response is one 64 KiB frame and its serializer refuses
+      // Markdown over that. A stored row this large cannot be projected to a
+      // sendable answer in any useful time, so answer the existing categorical
+      // refusal before the inline tree build. Only a body that is not a string
+      // is unreadable for another reason.
+      if (
+        typeof content.data !== "string" ||
+        Buffer.byteLength(content.data, "utf8") > NON_NEGOTIATED_ROW_BYTES
+      ) {
+        throw new OperatorWriteError("too_large");
       }
       const revision = metadata.revision ?? `rev_${"0".repeat(32)}`;
       let markdown: string;

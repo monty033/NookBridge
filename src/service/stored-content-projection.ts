@@ -270,8 +270,8 @@ function readOnlyMarkdownFallback(data: string): string {
  * It is the path that must return something for every note the tokenizer can
  * walk, so it is tried after both the structured decoder and the tree renderer.
  */
-function streamingMarkdownFallback(data: string, maxOutputChars: number): string {
-  return noteHtmlStreamingMarkdown(data, { maxOutputChars });
+function streamingMarkdownFallback(data: string, maxOutputBytes: number): string {
+  return noteHtmlStreamingMarkdown(data, { maxOutputBytes });
 }
 
 /**

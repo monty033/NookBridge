@@ -72,10 +72,10 @@ connection closes with nothing sent. Either of them over the single-frame bound
 is answered `oversize`. A client only offers to accept a body after a
 single-frame `oversize`, so in that flow the answer is `oversize`.
 
-`NATIVE_DECODE_BYTES`, `PROJECTION_HTML_BYTES`, the `DOCUMENT_*` limits and the
-fallback's own byte, token and depth caps are transport- or stack-safety
-bounds, not content policy: a note past one of them takes the read-only
-Markdown fallback rather than being refused. `NATIVE_EMIT_BYTES` is the write
+`NATIVE_DECODE_BYTES` and the `DOCUMENT_*` limits are transport- or
+stack-safety bounds inside the structured decoder, not content policy: a note
+past one of them takes the streaming read-only fallback rather than being
+refused, and the fallback itself applies no byte or depth cap. `NATIVE_EMIT_BYTES` is the write
 side instead: it bounds what the native serializer will produce, and it never
 decides whether a note can be read. The operator surface (`nookctl`) is
 different: it has no negotiated body path, so an operator read or write is

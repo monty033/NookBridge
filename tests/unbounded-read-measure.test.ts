@@ -99,6 +99,9 @@ describe.skipIf(!enabled)("unbounded read measurements", () => {
           bodyMarkdownBytes: RESPONSE_BODY_BYTES,
         });
         const wallMs = Math.round(performance.now() - started);
+        // Retained heap after a collection when --expose-gc is available.
+        if (typeof globalThis.gc === "function") globalThis.gc();
+        const heapUsedMiB = Math.round(process.memoryUsage().heapUsed / 1_048_576);
         rows.push(
           JSON.stringify({
             sizeMiB,
@@ -107,6 +110,7 @@ describe.skipIf(!enabled)("unbounded read measurements", () => {
             outcome: projection.outcome,
             markdownBytes: projection.markdownBytes ?? 0,
             peakRssMiB: Math.round(process.resourceUsage().maxRSS / 1024),
+            heapUsedMiB,
           }),
         );
       }

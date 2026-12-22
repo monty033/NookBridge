@@ -19,6 +19,9 @@
  * yield between slices and keep the event loop responsive.
  */
 
+import { Buffer } from "node:buffer";
+import { TextDecoder, TextEncoder } from "node:util";
+
 import {
   READONLY_HTML_LIMITS,
   escapeLineStart,
@@ -72,6 +75,8 @@ interface OpenContext {
   readonly ordered?: boolean;
   index?: number;
   readonly level?: number;
+  /** The fence a `<pre>` chose at its open, reused at its close. */
+  readonly fence?: string;
 }
 
 /** A resumable streaming projection. */
@@ -97,10 +102,46 @@ function isLinkableHref(href: string): boolean {
   return /^nn:\/\//i.test(href) && !/^nn:\/\/[^/?#]*@/i.test(href);
 }
 
+/** First case-insensitive `</pre` at or after `from`, or undefined. */
+function indexOfClosingPre(html: string, from: number): number | undefined {
+  let at = html.indexOf("<", from);
+  while (at !== -1) {
+    if (html.slice(at, at + 5).toLowerCase() === "</pre") return at;
+    at = html.indexOf("<", at + 1);
+  }
+  return undefined;
+}
+
+/**
+ * An upper bound on the backticks the text of `html[start, end)` can decode to:
+ * literal ones plus the two numeric entity spellings the tokenizer decodes.
+ * A fence longer than this can never be closed by the block's own content.
+ */
+function countBacktickSources(html: string, start: number, end: number): number {
+  let count = 0;
+  for (let at = html.indexOf("`", start); at !== -1 && at < end; at = html.indexOf("`", at + 1))
+    count += 1;
+  for (let at = html.indexOf("&#", start); at !== -1 && at < end; at = html.indexOf("&#", at + 1)) {
+    const rest = html.slice(at, Math.min(at + 8, end)).toLowerCase();
+    if (rest.startsWith("&#96;") || rest.startsWith("&#x60;")) count += 1;
+  }
+  return count;
+}
+
 /** The streaming renderer, driven by the tokenizer's events. */
 class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
-  private readonly chunks: string[] = [];
+  private readonly encoder = new TextEncoder();
+  private readonly decoder = new TextDecoder();
+  /**
+   * Completed output as UTF-8 bytes, one compact buffer. Flattening each chunk
+   * to bytes as it completes is what keeps memory at the output: a retained
+   * string chunk would keep its whole cons-string tree alive.
+   */
+  private bytes = new Uint8Array(OUTPUT_CHUNK_CHARS);
+  private byteLength = 0;
+  /** The pending UTF-16 piece, flushed to bytes at OUTPUT_CHUNK_CHARS. */
   private chunk = "";
+  private outputBytes = 0;
   private trailingNewlines = 0;
   private lineStart = true;
   private wroteAnything = false;
@@ -115,21 +156,20 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
   private readonly stack: OpenContext[] = [];
   /** Last character appended, for whitespace de-duplication at boundaries. */
   private lastChar = "";
-  /** Characters emitted so far, the incremental output bound's counter. */
-  private outputChars = 0;
-  private readonly maxOutputChars: number | undefined;
-  private readonly preFence: string;
+  private readonly outputLimit: number | undefined;
+  /** The body, for the per-block fence scan (no copy is ever made of it). */
+  private readonly html: string;
   /** One buffer per open inline `<code>`: its literal content, then its fence. */
   private readonly codeBuffers: string[] = [];
 
-  constructor(options: { readonly maxOutputChars?: number; readonly preFence?: string } = {}) {
-    this.maxOutputChars = options.maxOutputChars;
-    this.preFence = options.preFence ?? "```";
+  constructor(html: string, options: { readonly outputLimit?: number } = {}) {
+    this.html = html;
+    this.outputLimit = options.outputLimit;
   }
 
   // --- tokenizer events -----------------------------------------------------
 
-  open(tag: string, token: string, _startOffset: number): void {
+  open(tag: string, token: string, startOffset: number): void {
     if (this.preDepth > 0 && tag !== "pre") {
       // Inside a code block everything is literal; only the nesting is tracked
       // so the matching close pops the right context.
@@ -208,12 +248,14 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
         if (this.cellIndex > 0) this.writeRaw(" | ");
         this.cellIndex += 1;
         return;
-      case "pre":
-        this.stack.push({ tag, kind: "pre" });
+      case "pre": {
+        const fence = this.fenceForPre(startOffset);
+        this.stack.push({ tag, kind: "pre", fence });
         this.blockBreak();
-        this.writeRaw(`${this.preFence}\n`);
+        this.writeRaw(`${fence}\n`);
         this.preDepth += 1;
         return;
+      }
       case "code": {
         this.stack.push({ tag, kind: "code" });
         if (this.preDepth === 0) {
@@ -342,7 +384,7 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
         return;
       case "pre":
         this.ensureNewline();
-        this.writeRaw(this.preFence);
+        this.writeRaw(context.fence ?? "```");
         this.preDepth = Math.max(0, this.preDepth - 1);
         this.blockBreak();
         return;
@@ -370,6 +412,17 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
       default:
         return;
     }
+  }
+
+  /**
+   * The fence for one pre block: longer than any backtick run its own content
+   * can produce. Scoped to the block, so backticks elsewhere in the note never
+   * lengthen it; the scan reads the body without copying it.
+   */
+  private fenceForPre(start: number): string {
+    if (start < 0 || start >= this.html.length) return "```";
+    const end = indexOfClosingPre(this.html, start + 4) ?? this.html.length;
+    return "`".repeat(Math.max(3, countBacktickSources(this.html, start, end) + 1));
   }
 
   // --- text -----------------------------------------------------------------
@@ -483,17 +536,43 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
 
   private append(value: string): void {
     if (value.length === 0) return;
-    this.chunk += value;
-    this.outputChars += value.length;
-    this.lastChar = value[value.length - 1]!;
-    this.wroteAnything = this.wroteAnything || value !== "\n";
-    this.noteAppended(value);
-    if (this.chunk.length >= OUTPUT_CHUNK_CHARS) this.flushChunk();
-    // Checked on every append, so the memory this renderer can take is the
-    // bound plus one chunk, not the whole document.
-    if (this.maxOutputChars !== undefined && this.outputChars > this.maxOutputChars) {
-      throw new StreamingOutputBoundError();
+    const collapsed = this.collapseNewlines(value);
+    if (collapsed.length === 0) return;
+    // Sliced so the pending chunk never holds a whole-body rope: each piece is
+    // encoded and dropped, and the bytes buffer is the only retained form.
+    for (let at = 0; at < collapsed.length; at += OUTPUT_CHUNK_CHARS) {
+      const piece = collapsed.slice(at, at + OUTPUT_CHUNK_CHARS);
+      this.chunk += piece;
+      this.outputBytes += Buffer.byteLength(piece);
+      if (this.chunk.length >= OUTPUT_CHUNK_CHARS) this.flushChunk();
+      if (this.outputLimit !== undefined && this.outputBytes > this.outputLimit) {
+        throw new StreamingOutputBoundError();
+      }
     }
+    this.lastChar = collapsed[collapsed.length - 1]!;
+    this.wroteAnything = this.wroteAnything || collapsed !== "\n";
+    this.noteAppended(collapsed);
+  }
+
+  /**
+   * Collapse runs of three or more newlines to two across append boundaries,
+   * so `take` never needs a whole-document regex (which would allocate a
+   * second copy of the output).
+   */
+  private collapseNewlines(value: string): string {
+    if (this.trailingNewlines > 0 && value.startsWith("\n")) {
+      // Keep only enough leading newlines to reach two, drop the rest.
+      let allowed = Math.max(0, 2 - this.trailingNewlines);
+      let kept = 0;
+      while (kept < value.length && value[kept] === "\n" && allowed > 0) {
+        kept += 1;
+        allowed -= 1;
+      }
+      let drop = kept;
+      while (drop < value.length && value[drop] === "\n") drop += 1;
+      value = value.slice(0, kept) + value.slice(drop);
+    }
+    return value.includes("\n\n\n") ? value.replace(/\n{3,}/g, "\n\n") : value;
   }
 
   private noteAppended(value: string): void {
@@ -510,8 +589,22 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
 
   private flushChunk(): void {
     if (this.chunk.length === 0) return;
-    this.chunks.push(this.chunk);
+    // Worst case UTF-8 is three bytes per UTF-16 code unit here (surrogate
+    // pairs are two units for four bytes).
+    this.ensureCapacity(this.byteLength + this.chunk.length * 3);
+    const { written } = this.encoder.encodeInto(this.chunk, this.bytes.subarray(this.byteLength));
+    this.byteLength += written;
     this.chunk = "";
+  }
+
+  /** Grow the byte buffer by 25% steps: bounded waste, amortised copying. */
+  private ensureCapacity(needed: number): void {
+    if (needed <= this.bytes.length) return;
+    let next = this.bytes.length;
+    while (next < needed) next = Math.ceil(next * 1.25) + 1;
+    const grown = new Uint8Array(next);
+    grown.set(this.bytes.subarray(0, this.byteLength));
+    this.bytes = grown;
   }
 
   private newline(): void {
@@ -542,38 +635,28 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
     this.ensureBlankLine();
   }
 
+  /**
+   * The Markdown as one string. This is the single flat allocation: the bytes
+   * are decoded once, and the newline collapse already happened on the way in.
+   * The byte buffer is the compact form; a caller that can take bytes (the
+   * response body writer) should be handed them rather than this string.
+   */
   take(): string {
     // Unclosed contexts at the end of the body still get their closing
     // markers, so a malformed body never leaves a dangling `[` or `**`.
     while (this.stack.length > 0) this.closeContext(this.stack.pop()!);
     this.flushChunk();
-    return this.chunks
-      .join("")
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
+    return this.decoder.decode(this.bytes.subarray(0, this.byteLength)).trim();
   }
-}
-
-/**
- * An upper bound on the number of backticks the body can decode to, used to
- * choose a code fence longer than any run inside it. It counts literal
- * backticks and the two numeric entity spellings the tokenizer decodes; a run
- * can never be longer than the total.
- */
-function backtickUpperBound(html: string): number {
-  let count = 0;
-  for (let at = html.indexOf("`"); at !== -1; at = html.indexOf("`", at + 1)) count += 1;
-  for (const _match of html.matchAll(/&#0*96;|&#x0*60;/gi)) count += 1;
-  return count;
 }
 
 /** Options for one streaming projection. */
 export interface StreamingMarkdownOptions {
   /**
-   * Stop (throwing {@link StreamingOutputBoundError}) once this many
-   * characters have been emitted. Omitted means no bound.
+   * Stop (throwing {@link StreamingOutputBoundError}) once this many UTF-8
+   * bytes of Markdown have been emitted. Omitted means no bound.
    */
-  readonly maxOutputChars?: number;
+  readonly maxOutputBytes?: number;
 }
 
 /** Start a resumable streaming projection of one stored HTML body. */
@@ -581,10 +664,8 @@ export function startStreamingMarkdown(
   html: string,
   options: StreamingMarkdownOptions = {},
 ): StreamingMarkdownHandle {
-  const fence = "`".repeat(Math.max(3, backtickUpperBound(html) + 1));
-  const renderer = new StreamingMarkdownRenderer({
-    ...(options.maxOutputChars === undefined ? {} : { maxOutputChars: options.maxOutputChars }),
-    preFence: fence,
+  const renderer = new StreamingMarkdownRenderer(html, {
+    ...(options.maxOutputBytes === undefined ? {} : { outputLimit: options.maxOutputBytes }),
   });
   const walker = startReadonlyHtmlWalk(html, READONLY_HTML_LIMITS, renderer);
   return {

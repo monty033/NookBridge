@@ -2573,7 +2573,7 @@ async function streamProjectionInSlices(
   }
   try {
     const handle = startStreamingMarkdown(data, {
-      maxOutputChars: input.bodyMarkdownBytes ?? PROJECTION_MARKDOWN_BYTES,
+      maxOutputBytes: input.bodyMarkdownBytes ?? PROJECTION_MARKDOWN_BYTES,
     });
     while (!handle.step(STREAM_SLICE_TOKENS)) {
       await new Promise<void>((resolve) => setImmediate(resolve));

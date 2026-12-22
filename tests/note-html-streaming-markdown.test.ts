@@ -91,6 +91,16 @@ describe("streaming HTML to Markdown", () => {
     expect(handle.take()).toBe(whole);
   });
 
+  it("chooses each code fence from its own block, not the document", () => {
+    // 200k backticks in prose must not lengthen the fence of a plain <pre>.
+    const html = `<p>${"&#96;".repeat(200_000)}</p><pre>x</pre>`;
+    const markdown = noteHtmlStreamingMarkdown(html);
+    expect(markdown).toContain("```\nx");
+    for (const run of markdown.match(/`+/g) ?? []) {
+      expect(run.length, run).toBeLessThanOrEqual(4);
+    }
+  });
+
   it("reads a deeply nested body iteratively", () => {
     const depth = 2_000;
     const html = `${"<div>".repeat(depth)}<p>deep</p>${"</div>".repeat(depth)}`;
