@@ -48,6 +48,26 @@ release entries describe the supported boundary at the time of the release.
 
 ### Added
 
+- Unbounded note reads (owner ruling, superseding the earlier #337 size
+  steps). NookBridge imposes no note-size limit stricter than Notesnook's
+  own, and Notesnook has no explicit note-size limit, so the stored-row P
+  gate and every read-side byte/count cap that could refuse an accepted note
+  are gone. A note the structured decoder cannot take is routed to a new
+  streaming read-only fallback: linear, iterative (no recursion, no document
+  tree), and bounded by nesting depth plus output, so it returns the whole
+  note where the tree renderer ran out of memory. Transport and body buffers
+  are 256 MiB (`STORED_CONTENT_READ_BYTES`, `RESPONSE_BODY_BYTES`,
+  `MCP_STDIO_MAX_BUFFER_BYTES` and the MCP note cache);
+  read deadlines, span job budgets and the negotiated request timeout scale
+  with the row instead of refusing it; the projection worker's heap is 2 GiB.
+  The single-frame response bound (65,536 bytes) stays for callers that do not
+  negotiate a body: that is framing, not a content limit. The operator surface
+  (`nookctl`) stays single-frame at 64 KiB until it grows a body path. Guards that used to
+  refuse a span (single table/div over 2 MiB, lists over 150,000 items) now
+  route to the fallback, and a fingerprinted dead span routes there too instead
+  of answering `unavailable`. Locks, read policy, the metadata-only path, the
+  raw by-id reader and the read-only sync boundary are unchanged. Write
+  admission bounds are unchanged.
 - The second #337 read-bound step: a negotiated read may now return a stored
   row up to `STAGING_READ_ROW_BYTES` (4,198,400 bytes of P, the serialized row
   as Notesnook syncs it), projected span by span in the worker under the same

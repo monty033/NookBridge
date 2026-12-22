@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   MAX_NOTE_DOCUMENT_BLOCKS,
   MAX_NOTE_DOCUMENT_DEPTH,
+  MAX_NOTE_DOCUMENT_INLINE_BYTES,
   MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST,
   NoteDocumentError,
   type NoteDocumentV1,
@@ -293,29 +294,24 @@ describe("T02 deterministic Markdown interchange", () => {
       "opaque_payload_forbidden",
     );
   });
-  it("enforces block, item and depth budgets, and accepts input above the retired 4 MiB bound", () => {
-    // Owner ruling (unbounded writes): the byte and inline caps are the write
-    // transport ceiling now, too large to exercise by building an over-cap
-    // string here (the registry pins their values). What is still cheap to
-    // exercise is a positive parse above the old 4 MiB input bound and the
-    // unchanged structural counts.
+  it("enforces inline budgets and accepts input above the retired 4 MiB bound", () => {
+    // Owner ruling (unbounded writes): the byte cap is the write transport
+    // ceiling now, too large to exercise by building an over-cap string here
+    // (the registry pins the value). What is cheap to exercise is a positive
+    // parse above the old 4 MiB input bound, the inline cap, and the depth
+    // bound below.
     // One 5 MiB paragraph: above the old 4 MiB input bound and a valid shape.
     expect(parse(md("a".repeat(5 * 1024 * 1024))).blocks.length).toBe(1);
     rejects(
-      () => parse(md(Array.from({ length: MAX_NOTE_DOCUMENT_BLOCKS + 1 }, () => "a").join("\n\n"))),
-      "oversize_document",
+      () => parse(md("é".repeat(MAX_NOTE_DOCUMENT_INLINE_BYTES / 2 + 1))),
+      "oversize_inline",
     );
-    rejects(
-      () =>
-        parse(
-          md(
-            Array.from({ length: MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST + 1 }, () => "- a").join(
-              "\n",
-            ),
-          ),
-        ),
-      "oversize_document",
-    );
+    // The block and list-item counts are above anything the Markdown input
+    // bound can carry (the smallest unit is eight bytes), so their over-cap
+    // cases are unreachable from this parser; the depth case below exercises
+    // the same bound path cheaply.
+    expect(MAX_NOTE_DOCUMENT_BLOCKS).toBeGreaterThanOrEqual(LIMIT / 8);
+    expect(MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST).toBeGreaterThanOrEqual(LIMIT / 8);
     rejects(
       () =>
         parse(

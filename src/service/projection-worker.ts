@@ -32,11 +32,7 @@ import type {
   NoteDocumentErrorCode,
   NoteDocumentSerializationStage,
 } from "../core/note-document.js";
-import {
-  CHUNKED_MAX_LIST_ITEMS,
-  CHUNKED_SINGLE_DIV_SPAN_BYTES,
-  CHUNKED_SINGLE_TABLE_SPAN_BYTES,
-} from "../core/size-limits.js";
+import { READ_DEADLINE_PER_MIB_MS } from "../core/size-limits.js";
 import { createDeadSpanStore, fingerprintSpanBytes } from "./dead-span-store.js";
 import type {
   ProjectStoredContentInput,
@@ -121,6 +117,12 @@ export interface ProjectionWorkerHostOptions {
   readonly deathWindowMs?: number;
   /** How long the worker path stays unavailable once the breaker opens. */
   readonly cooldownMs?: number;
+  /**
+   * The clock for one span job, by its bytes. Defaults to the size-scaled
+   * budget (`jobTimeoutMs` plus a per-MiB allowance), because decode cost is
+   * linear in the span. Tests inject a small constant to exercise timeouts.
+   */
+  readonly spanJobTimeoutMs?: (bytes: number) => number;
 }
 
 /** Per-call options for one whole-job projection. */
@@ -343,52 +345,6 @@ function storedBody(envelope: unknown): string {
   return typeof descriptor.value === "string" ? descriptor.value : "";
 }
 
-/**
- * First occurrence of `tag` (lowercase, e.g. `"<table"`) in
- * `html[start, end)`, compared case-insensitively. HTML tag names are
- * case-insensitive and a stored body may carry any case.
- */
-function indexOfTagIgnoreCase(html: string, tag: string, start: number, end: number): number {
-  let at = html.indexOf("<", start);
-  while (at !== -1 && at < end) {
-    const candidate = html.slice(at, Math.min(at + tag.length, end)).toLowerCase();
-    if (candidate === tag) return at;
-    at = html.indexOf("<", at + 1);
-  }
-  return -1;
-}
-
-/**
- * Count `<li` element opens in `html[start, end)`.  Matching mirrors what the
- * decoder accepts: HTML tag names are case-insensitive, and a tag name ends
- * at `>`, `/`, whitespace (space, tab, LF, CR) or a form feed.  `<link` is not
- * a list item.
- */
-function countListItems(html: string, start: number, end: number): number {
-  const asciiLower = (at: number): number => html.charCodeAt(at) | 0x20;
-  let count = 0;
-  let at = html.indexOf("<", start);
-  while (at !== -1 && at < end) {
-    if (at + 3 <= end && asciiLower(at + 1) === 0x6c && asciiLower(at + 2) === 0x69) {
-      const next = html.charCodeAt(at + 3);
-      if (
-        Number.isNaN(next) ||
-        next === 0x3e || // >
-        next === 0x2f || // /
-        next === 0x20 || // space
-        next === 0x09 || // tab
-        next === 0x0a || // LF
-        next === 0x0d || // CR
-        next === 0x0c // form feed
-      ) {
-        count += 1;
-      }
-    }
-    at = html.indexOf("<", at + 1);
-  }
-  return count;
-}
-
 export function createProjectionWorkerHost(
   options: ProjectionWorkerHostOptions = {},
 ): ProjectionWorkerHost {
@@ -404,6 +360,18 @@ export function createProjectionWorkerHost(
   const setDeadlineTimer = options.setDeadlineTimer ?? setTimer;
   const clearDeadlineTimer = options.clearDeadlineTimer ?? clearTimerHandle;
   const jobTimeoutMs = options.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+  const spanJobTimeoutMs = (bytes: number): number => {
+    if (options.spanJobTimeoutMs !== undefined) {
+      try {
+        const injected = options.spanJobTimeoutMs(bytes);
+        if (typeof injected === "number" && Number.isFinite(injected) && injected > 0)
+          return injected;
+      } catch {
+        // An unreadable policy is no policy: the default applies.
+      }
+    }
+    return jobTimeoutMs + Math.ceil(Math.max(0, bytes) / 1_048_576) * READ_DEADLINE_PER_MIB_MS;
+  };
   const maxDeaths = options.maxDeaths ?? DEFAULT_MAX_DEATHS;
   const deathWindowMs = options.deathWindowMs ?? DEFAULT_DEATH_WINDOW_MS;
   const cooldownMs = options.cooldownMs ?? DEFAULT_COOLDOWN_MS;
@@ -478,13 +446,18 @@ export function createProjectionWorkerHost(
     // duplicate can be dispatched: the read loop's own record would run a
     // microtask too late and let the next duplicate kill the worker again.
     const dying = inFlight;
-    if (dying !== undefined && dying.kind === "span" && dying.fingerprint !== undefined) {
-      deadSpans.record(dying.fingerprint);
+    const fingerprinted = dying !== undefined && dying.fingerprint !== undefined;
+    if (fingerprinted) {
+      deadSpans.record(dying.fingerprint!);
     }
     settleCurrent(undefined);
     stopWorker();
     emit(reason);
-    recordDeath();
+    // A fingerprinted death is contained by the dead-span record: the same
+    // bytes are never posted again, so counting it against the breaker would
+    // take every unrelated read down for a note the fallback can still
+    // render. Deaths without that containment (project jobs) count.
+    if (!fingerprinted) recordDeath();
     dispatch();
   };
 
@@ -555,7 +528,7 @@ export function createProjectionWorkerHost(
         job.settle(undefined);
         continue;
       }
-      if (job.kind === "span" && job.fingerprint !== undefined) {
+      if (job.fingerprint !== undefined) {
         // The one choke point before a span job is posted.  The same bytes may
         // already be dead: a concurrent read recorded the death while this job
         // waited, or an earlier read of the same note died.  Refuse here so a
@@ -637,11 +610,12 @@ export function createProjectionWorkerHost(
     input: ScanJobInput | SpanJobInput,
     read: ReadCancellation,
     fingerprint?: string,
+    jobTimeoutMs?: number,
   ): Promise<R | undefined> => {
     if (closed || read.cancelled || now() < unavailableUntil) return Promise.resolve(undefined);
-    if (kind === "span" && fingerprint !== undefined) {
-      // Known dead: refuse without a job.
-      if (deadSpans.has(fingerprint)) return Promise.resolve(undefined);
+    if (fingerprint !== undefined && deadSpans.has(fingerprint)) {
+      // Known dead: no job is posted; the caller routes to the fallback.
+      return Promise.resolve(undefined);
     }
     return new Promise((resolve) => {
       queue.push({
@@ -651,6 +625,7 @@ export function createProjectionWorkerHost(
         read,
         deadline: 0,
         ...(fingerprint === undefined ? {} : { fingerprint }),
+        ...(jobTimeoutMs === undefined ? {} : { jobTimeoutMs }),
         settle: (reply) => resolve(reply as R | undefined),
       });
       dispatch();
@@ -733,6 +708,14 @@ export function createProjectionWorkerHost(
         cancelRead(read);
         throw new ProjectionWorkerUnavailableError();
       }
+      // The scan's bytes are fingerprinted too: a scan that kills the worker
+      // is remembered, so the repeat routes to the fallback instead of killing
+      // it again. The body is read once here and reused for the spans.
+      const body = storedBody(input.envelope);
+      const bodyFingerprint = fingerprintSpanBytes(body);
+      if (deadSpans.has(bodyFingerprint)) {
+        return { ok: false, reason: "document_bounds_exceeded" };
+      }
       const scanReply = await runJob<ScanJobReply | JobRefusalReply>(
         "scan",
         {
@@ -742,49 +725,28 @@ export function createProjectionWorkerHost(
           ...(stepTokens === undefined ? {} : { stepTokens }),
         },
         read,
+        bodyFingerprint,
       );
       // A cancelled read's late reply is discarded: it neither answers nor posts
       // the next job.
       if (read.cancelled) throw new ProjectionWorkerUnavailableError();
-      if (scanReply === undefined) throw new ProjectionWorkerUnavailableError();
+      if (scanReply === undefined) {
+        // The worker could not answer the scan (died or the breaker is open):
+        // route the note to the caller's whole-job fallback.
+        return { ok: false, reason: "document_bounds_exceeded" };
+      }
       if (scanReply.ok !== true) {
         if (scanReply.reason !== undefined) return { ok: false, reason: scanReply.reason };
         // A refusal without a closed reason is outside the job's contract; it is
         // not an answer a read may turn into a verdict.
-        throw new ProjectionWorkerUnavailableError();
+        return { ok: false, reason: "document_bounds_exceeded" };
       }
 
       const scan: NativeSpanScanResult = scanReply.scan;
-      const body = storedBody(input.envelope);
-      // A single giant container span folds a whole container into memory at
-      // once.  The worker heap and the 8 s span budget are not sized for it at
-      // this read bound (measured: containers over 256 KiB time out or die by
-      // heap, tables over 2 MiB die by heap), and either death counts against
-      // the breaker for every read, so refuse before posting any span job.
-      // Container descent (S3) is what lifts this.
-      const refusedSpan = scan.spans.find((span) => {
-        const spanBytes = span.end - span.start;
-        if (spanBytes > CHUNKED_SINGLE_TABLE_SPAN_BYTES) {
-          // Stored text cannot contain a literal `<table` (it is escaped), so
-          // the substring is a real table tag.
-          if (indexOfTagIgnoreCase(body, "<table", span.start, span.end) !== -1) return true;
-        }
-        const head = body
-          .slice(span.start, span.start + 128)
-          .trimStart()
-          .toLowerCase();
-        const tagEnd = head.indexOf(">");
-        const tag = tagEnd === -1 ? head : head.slice(0, tagEnd + 1);
-        if (tag.startsWith("<ul") || tag.startsWith("<ol")) {
-          // Allocation is per item, not per byte: a list of hundreds of
-          // thousands of items dies even when its bytes are under the row
-          // threshold. Refuse pre-posting above the measured completing count.
-          return countListItems(body, span.start, span.end) > CHUNKED_MAX_LIST_ITEMS;
-        }
-        if (tag.startsWith("<div")) return spanBytes > CHUNKED_SINGLE_DIV_SPAN_BYTES;
-        return false;
-      });
-      if (refusedSpan !== undefined) throw new ProjectionWorkerUnavailableError();
+      // No span is refused for its size or shape any more: a span the
+      // structured fold cannot take is a routing signal, and the caller's
+      // whole-job path renders it with the streaming fallback. The span job's
+      // own clock scales with its bytes because decode cost is linear.
       const open =
         scan.container === undefined
           ? ""
@@ -816,11 +778,15 @@ export function createProjectionWorkerHost(
         // `postMessage` clones the record (and the body slice); the worker gets
         // its own copy and this read never sees a mutation.
         //
-        // A span whose bytes already killed the worker is refused here, before
-        // the job: the first attempt behaved exactly as base would at this
-        // load, and a repeat must not cost another death or a breaker count.
+        // A span whose bytes already killed the worker is routed to the
+        // caller's whole-job fallback instead of being posted again: the first
+        // attempt behaved exactly as base would at this load, and a repeat must
+        // not cost another death. The fingerprint is the containment, so this
+        // is an answer, not a refusal of the note.
         const fingerprint = fingerprintSpanBytes(localBody);
-        if (deadSpans.has(fingerprint)) throw new ProjectionWorkerUnavailableError();
+        if (deadSpans.has(fingerprint)) {
+          return { ok: false, reason: "document_bounds_exceeded" };
+        }
         const reply = await runJob<SpanJobReply | JobRefusalReply>(
           "span",
           {
@@ -832,12 +798,17 @@ export function createProjectionWorkerHost(
           },
           read,
           fingerprint,
+          spanJobTimeoutMs(localBody.length),
         );
         if (read.cancelled) throw new ProjectionWorkerUnavailableError();
-        if (reply === undefined) throw new ProjectionWorkerUnavailableError();
+        if (reply === undefined) {
+          // The worker could not answer: died, or the breaker is open. The
+          // caller's whole-job path is the answer, not an unavailable note.
+          return { ok: false, reason: "document_bounds_exceeded" };
+        }
         if (reply.ok !== true) {
           if (reply.reason !== undefined) return { ok: false, reason: reply.reason };
-          throw new ProjectionWorkerUnavailableError();
+          return { ok: false, reason: "document_bounds_exceeded" };
         }
         deferredBySpan.set(index, reply.deferred);
         pieces.push({

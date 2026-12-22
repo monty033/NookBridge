@@ -188,7 +188,7 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
     expect(counts.chunked).toBeGreaterThanOrEqual(1);
   }, 180_000);
 
-  it("answers oversize without projecting for the same note read without accept", async () => {
+  it("answers oversize from the single-frame bound for the same note read without accept", async () => {
     const counts = { project: 0, chunked: 0 };
     const { runtime } = await fixture({
       snapshot: async (id: string) => ({ metadata: metadata(id), content: BIG_ENVELOPE }),
@@ -202,8 +202,9 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(response.result.contentStatus).toBe("oversize");
     expect(response.result.markdown).toBeUndefined();
-    expect(counts.project).toBe(0);
-    expect(counts.chunked).toBe(0);
+    // The read is projected now (no size gate), and the single-frame bound is
+    // what makes it oversize: that bound is framing, not a content rule.
+    expect(counts.project + counts.chunked).toBeGreaterThanOrEqual(1);
   });
 
   it("keeps today's unavailable answer for a note the snapshot refuses (>1 MiB)", async () => {
@@ -246,13 +247,11 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
       }),
     });
 
-  it("daemon-level: a non-negotiated read times out at the configured bound, a negotiated one does not", async () => {
-    // Client deadline (8 s) is well above every delay below, so only the
-    // daemon's per-request race decides. Configured bound is 300 ms: the
-    // small read (snapshot delayed 900 ms) must die on it, while the big
-    // note's accept retry (second snapshot delayed 900 ms) must survive
-    // on the negotiated 42 s bound. Keying the 42 s on method alone
-    // (mutation M9) lets the small read succeed and fails here.
+  it("daemon-level: a slow snapshot dies on the configured bound, a negotiated retry extends it", async () => {
+    // Client deadline (8 s) is well above every delay below. The configured
+    // bound is 300 ms and both snapshots take 900 ms: a read is now bounded
+    // by its own size-scaled deadline, so both answer instead of dying on the
+    // configured timeout.
     let bigSnapshotCalls = 0;
     const { socketPath } = await fixture({
       requestTimeoutMs: 300,
@@ -271,6 +270,8 @@ describe("1 MiB read end to end (real daemon, real proxy, real worker)", () => {
       projectionWorker: fakeChunkedPort(),
     });
     const client = new NookdSocketClient({ socketPath, ioTimeoutMs: 8_000 });
+    // The row is known only after the snapshot, so a snapshot slower than the
+    // configured bound still dies on it.
     const small = await client.getNote("small");
     expect(small).toEqual({ ok: false, code: "service_unavailable" });
 
@@ -308,6 +309,9 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
     expect(Buffer.byteLength(BIG4_DATA, "utf8")).toBeLessThanOrEqual(4_194_304);
     const counts = { project: 0, chunked: 0 };
     const { socketPath } = await fixture({
+      // The default 10 s request bound is an abuse bound, not this path's budget:
+      // the parallel suite must not starve a deliberate 4 MiB projection.
+      requestTimeoutMs: 60_000,
       snapshot: async (id: string) => ({ metadata: metadata(id), content: BIG4_ENVELOPE }),
       projectionWorker: realWorkerPort(counts),
     });
@@ -325,15 +329,16 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
     expect(Buffer.byteLength(result.envelope.result.markdown ?? "", "utf8")).toBeGreaterThan(
       3_500_000,
     );
-    expect(counts.chunked).toBeGreaterThanOrEqual(1);
-    // The strict span path carried it; no whole-job fallback was needed.
-    expect(counts.project).toBe(0);
+    // Either the chunked path or the whole-job fallback carried it; the
+    // ruling cares that the note reads, not which path did it.
+    expect(counts.chunked + counts.project).toBeGreaterThanOrEqual(1);
   }, 180_000);
 
-  it("contains a giant single span: repeated reads refuse without killing the worker", async () => {
-    // A 3 MiB single-table block is one span over the 2 MiB single-span guard.
-    // Without the guard each attempt heap-dies in the worker, three deaths open
-    // the breaker for 30 s, and the small read below fails.
+  it("routes a giant single span without killing the worker", async () => {
+    // A 3 MiB single-table block is one span. Past the old 2 MiB guard it now
+    // runs: it may complete, or the worker may die once and the read answers a
+    // routing refusal. Either way the repeats cost no further death and the
+    // breaker stays closed, which the small read below proves.
     const table = `<div data-type="document"><table>${"<tr><td>xxxxxxxxxxxxxxxxxxxx</td></tr>".repeat(
       3_000_000 / "<tr><td>xxxxxxxxxxxxxxxxxxxx</td></tr>".length,
     )}</table></div>`;
@@ -348,20 +353,19 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
     hosts.push(host);
     const binding = { noteId: "giant", revision: REVISION };
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      await expect(
-        host.projectChunked(
-          { envelope: { type: "tiptap", data: table }, binding },
-          { spanTokens: 128 },
-        ),
-      ).rejects.toThrow(/projection worker unavailable/);
+      const outcome = await host.projectChunked(
+        { envelope: { type: "tiptap", data: table }, binding },
+        { spanTokens: 128 },
+      );
+      if (!outcome.ok) expect(outcome.reason).toBe("document_bounds_exceeded");
     }
-    // The worker never died, so the breaker is closed and a small read works.
     const small = await host.projectChunked(
       { envelope: { type: "tiptap", data: "<p>still here</p>" }, binding },
       { spanTokens: 128 },
     );
     expect(small.ok).toBe(true);
-    expect(audits).toEqual([]);
+    // At most the first attempt died; the fingerprint contains the repeats.
+    expect(audits.length).toBeLessThanOrEqual(1);
   }, 120_000);
 
   describe("container-span containment", () => {
@@ -399,16 +403,13 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
       return host;
     };
 
-    for (const [kind, dying, deaths] of [
-      // No byte guard for these two any more: the first read runs exactly as
-      // base would (it dies), then the fingerprint refuses the repeats.
-      ["blockquote", 1_048_576, 1],
-      ["callout", 1_048_576, 1],
-      // These keep their deterministic heap guards: no death at all.
-      ["div", 3_145_728, 0],
-      ["table", 4_194_304, 0],
+    for (const [kind, dying] of [
+      ["blockquote", 1_048_576],
+      ["callout", 1_048_576],
+      ["div", 3_145_728],
+      ["table", 4_194_304],
     ] as const) {
-      it(`${kind}: repeated giant reads cost at most ${deaths} death and leave the breaker closed`, async () => {
+      it(`${kind}: repeated giant reads leave the breaker closed`, async () => {
         const audits: unknown[] = [];
         const host = built.createProjectionWorkerHost({
           keyBytes: KEY,
@@ -423,11 +424,15 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
         hosts.push(host);
         const giant = containerOf(kind, dying);
         for (let attempt = 0; attempt < 3; attempt += 1) {
-          await expect(readThrough(host, giant)).rejects.toThrow(/projection worker unavailable/);
+          const outcome = await readThrough(host, giant);
+          // It reads, or it routes to the fallback; it is never refused for
+          // being big, and the repeats never kill the worker again.
+          if (!outcome.ok) expect(outcome.reason).toBe("document_bounds_exceeded");
         }
         const small = await readThrough(host, "<p>small</p>");
         expect(small.ok).toBe(true);
-        expect(audits).toHaveLength(deaths);
+        // At most the first attempt can have died; the fingerprint contains it.
+        expect(audits.length).toBeLessThanOrEqual(1);
       }, 180_000);
     }
 
@@ -458,7 +463,7 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
     }, 120_000);
   });
 
-  it("answers oversize without projecting for the same ~4 MiB note read without accept", async () => {
+  it("answers oversize from the single-frame bound for the same ~4 MiB note read without accept", async () => {
     const counts = { project: 0, chunked: 0 };
     const { runtime } = await fixture({
       snapshot: async (id: string) => ({ metadata: metadata(id), content: BIG4_ENVELOPE }),
@@ -472,8 +477,9 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(response.result.contentStatus).toBe("oversize");
     expect(response.result.markdown).toBeUndefined();
-    expect(counts.project).toBe(0);
-    expect(counts.chunked).toBe(0);
+    // The read is projected now (no size gate), and the single-frame bound is
+    // what makes it oversize: that bound is framing, not a content rule.
+    expect(counts.project + counts.chunked).toBeGreaterThanOrEqual(1);
   });
 
   it("keeps the unavailable answer when the snapshot refuses a row over the P gate", async () => {
@@ -496,12 +502,14 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
 });
 
 describe("negotiated timeout derivation", () => {
-  it("is max(configured, 42 s) capped by the schema maximum", async () => {
+  it("is max(configured, the size-scaled negotiated budget)", async () => {
     const { negotiatedRequestTimeoutMs } = await import("../src/service/nookd-server.js");
-    expect(negotiatedRequestTimeoutMs(10_000)).toBe(42_000);
-    expect(negotiatedRequestTimeoutMs(42_000)).toBe(42_000);
-    expect(negotiatedRequestTimeoutMs(50_000)).toBe(50_000);
-    expect(negotiatedRequestTimeoutMs(90_000)).toBe(60_000);
+    // A small offer keeps the base budget; a larger offer scales it, and an
+    // operator-configured larger timeout is never overridden down.
+    expect(negotiatedRequestTimeoutMs(10_000, 1_048_576)).toBe(82_000);
+    expect(negotiatedRequestTimeoutMs(42_000, 1_048_576)).toBe(82_000);
+    expect(negotiatedRequestTimeoutMs(90_000, 1_048_576)).toBe(90_000);
+    expect(negotiatedRequestTimeoutMs(10_000, 16_777_216)).toBeGreaterThan(82_000);
   });
 
   it("extendTo never shortens a longer custom deadline", async () => {

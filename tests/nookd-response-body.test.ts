@@ -95,19 +95,36 @@ async function exchange(
   const chunks: Buffer[] = [];
   let closed = false;
   let lastData = Date.now();
+  let total = 0;
   socket.on("data", (chunk: Buffer) => {
     chunks.push(chunk);
+    total += chunk.length;
     lastData = Date.now();
   });
   socket.once("close", () => {
     closed = true;
   });
   socket.write(frame);
+  // Stop as soon as the frame the header declares has arrived: at the 256 MiB
+  // wire bound a body can pause longer than a quiet-window heuristic tolerates,
+  // and concatenating the growing buffer every poll is quadratic.
+  let expected: number | undefined;
   for (;;) {
     await delay(10);
     if (closed) break;
-    const received = Buffer.concat(chunks);
-    if (received.length >= 4 && Date.now() - lastData >= quietMs) break;
+    if (expected === undefined && total >= 4) {
+      const headerLength = chunks[0]!.readUInt32BE(0);
+      if (total >= 4 + headerLength) {
+        const header = JSON.parse(
+          Buffer.concat(chunks)
+            .subarray(4, 4 + headerLength)
+            .toString("utf8"),
+        ) as { body?: { bytes?: number } };
+        expected = 4 + headerLength + (header.body?.bytes ?? 0);
+      }
+    }
+    if (expected !== undefined && total >= expected) break;
+    if (expected === undefined && total >= 4 && Date.now() - lastData >= quietMs) break;
   }
   return { bytes: Buffer.concat(chunks), closed };
 }

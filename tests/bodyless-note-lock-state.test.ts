@@ -13,6 +13,7 @@ import {
   isNotesnookReadOnlyProjectionError,
 } from "../src/core/notesnook-readonly-projection.js";
 import { LIVE_CONTENT, makeFakeCore, type FakeNote } from "./helpers/bodyless-fake-core.js";
+import { prepareNoteProjection } from "../src/service/note-content-projection.js";
 
 function projectionFor(
   note: Partial<FakeNote>,
@@ -40,6 +41,26 @@ async function rejection(promise: Promise<unknown>): Promise<unknown> {
 }
 
 describe("bodyless note lock state — three-signal rule", () => {
+  it("prepareNoteProjection answers locked before any content work", () => {
+    // The metadata flag and the snapshot refusal both suppress the read. A
+    // fallback that bypassed either would project a locked note.
+    const input = {
+      contentRefusal: undefined,
+      envelope: { type: "tiptap", data: "<p>x</p>" },
+      noteId: "n1",
+      note: { id: "n1", title: "t", locked: true },
+      requestId: "r1",
+    };
+    expect(prepareNoteProjection(input)).toEqual({ kind: "locked" });
+    expect(
+      prepareNoteProjection({
+        ...input,
+        note: { id: "n1", title: "t" },
+        contentRefusal: "locked",
+      }),
+    ).toEqual({ kind: "locked" });
+  });
+
   it("1. no content record, no contentId, zero vault links is unlocked", async () => {
     await expect(lockState({})).resolves.toBe("unlocked");
   });

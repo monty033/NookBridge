@@ -52,14 +52,15 @@ describe("read-only Notesnook HTML Markdown projection", () => {
     expect(result).not.toMatch(/<\/?[a-z]/i);
   });
   it("bounds input and nesting with a failure signal", () => {
-    // Byte bound is the derived read threshold (#337 second step).
+    // Byte bound is the transport bound.
     expect(() =>
       noteHtmlReadonlyMarkdown("<" + "p>" + "x".repeat(PROJECTION_HTML_BYTES)),
     ).toThrow();
-    expect(() =>
-      noteHtmlReadonlyMarkdown("<div>".repeat(66) + "x" + "</div>".repeat(66)),
-    ).toThrow();
-  });
+    // Nesting is a memory bound (one heap frame per open element), not a
+    // content rule; past a million frames the walk refuses rather than growing
+    // without bound.
+    expect(() => noteHtmlReadonlyMarkdown("<div>".repeat(1_000_001))).toThrow();
+  }, 120_000);
   it("degrades malformed markup without throwing", () => {
     expect(() => noteHtmlReadonlyMarkdown("<p>unfinished <b>mark")).not.toThrow();
   });

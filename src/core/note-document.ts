@@ -290,29 +290,32 @@ export function normaliseNoteDocumentListKind(value: unknown): NoteListKind {
  *   (T02/T03 own payload handling).
  */
 /**
- * Structural count caps: kept as array-allocation guards.
+ * Structural count caps: array-allocation guards, shared with the read path.
  *
- * These are counts, not byte budgets, and they are shared with the read path,
- * where the per-list item cap is also the chunked reader's scheduling guard.
- * They are not the note-size rule: the byte rule is the write transport
- * (owner ruling), and a document write is measured against it. A pathologically
- * tiny-block document can still reach a count cap first; that is a structural
- * guard on an in-memory AST, not a limit on how large a note may be.
+ * These are counts, not byte budgets, and they are sized from the transport
+ * bound: the smallest tokenisable unit is eight bytes (`<p>x</p>` for a block,
+ * `<b>x</b>` for an inline), so a body at the 256 MiB bound holds at most
+ * 33,554,432 of them. A count below that would refuse a note on structure
+ * alone. A pathologically tiny-block document can still reach one first; that
+ * is a structural guard on an in-memory AST, not a limit on how large a note
+ * may be.
  */
-export const MAX_NOTE_DOCUMENT_BLOCKS = 2_097_152;
+export const MAX_NOTE_DOCUMENT_BLOCKS = 33_554_432;
 export const MAX_NOTE_DOCUMENT_BLOCK_BYTES = DOCUMENT_BLOCK_BYTES;
 export const MAX_NOTE_DOCUMENT_INLINE_BYTES = DOCUMENT_INLINE_BYTES;
-export const MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK = 2_097_152;
-export const MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST = 2_097_152;
-export const MAX_NOTE_DOCUMENT_TASK_CHILDREN = 2_097_152;
+export const MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK = 33_554_432;
+export const MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST = 33_554_432;
+export const MAX_NOTE_DOCUMENT_TASK_CHILDREN = 33_554_432;
 /**
  * Nesting depth cap.
  *
  * A stack-safety bound, not a note-size rule: the validator and the parser
- * recurse once per level. 512 is far beyond any nesting a note carries while
- * staying well inside Node's default stack, so it cannot be the reason a real
- * note is refused.
+ * recurse once per level, and a note nested past it still reads through the
+ * iterative streaming fallback in `note-html-streaming-markdown.ts`, which has
+ * no depth cap of its own. 512 is far beyond any nesting a real note carries
+ * while staying well inside Node's default stack.
  */
+export const MAX_NOTE_DOCUMENT_DEPTH = 512;
 /**
  * Largest node count one snapshot walk of a document may inspect.
  *
@@ -324,7 +327,6 @@ export const MAX_NOTE_DOCUMENT_TASK_CHILDREN = 2_097_152;
  * hostile shape this guard exists for.
  */
 export const MAX_NOTE_DOCUMENT_WALK_NODES = MAX_NOTE_DOCUMENT_BLOCKS * 16;
-export const MAX_NOTE_DOCUMENT_DEPTH = 512;
 export const MAX_NOTE_DOCUMENT_OPAQUE_SENTINEL_BYTES = DOCUMENT_OPAQUE_SENTINEL_BYTES;
 /** Derived readable Markdown is capped per preserved block; see the registry. */
 export const MAX_NOTE_DOCUMENT_OPAQUE_TEXT_BYTES = DOCUMENT_OPAQUE_TEXT_BYTES;

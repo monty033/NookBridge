@@ -16,11 +16,9 @@
  * meant to be able to move first. Entries that do derive from one of them say
  * which: `PROJECTION_MARKDOWN_BYTES` is `RPC_RESPONSE_BYTES` permanently,
  * because a read without `accept` is bounded by the frame it has to fit;
- * `REQUEST_BODY_BYTES` follows admission and `RESPONSE_BODY_BYTES` follows the
- * read threshold, so each direction's wire sizing tracks its own rule;
- * `PROJECTION_HTML_BYTES` follows `STAGING_READ_ROW_BYTES` because a stored
- * `data` string is never longer than the P of the row carrying it, so the
- * fallback's cap cannot bind before the read threshold. `COMPOSITION_RELAY_BYTES` is the larger of the inbound cap and
+ * `REQUEST_BODY_BYTES` follows admission and `RESPONSE_BODY_BYTES` is the read
+ * transport bound, so each direction's wire sizing tracks its own rule.
+ * `COMPOSITION_RELAY_BYTES` is the larger of the inbound cap and
  * admission, because a composed result's byte count is the caller's text for a
  * Markdown write but the produced row for a native one; `LARGE_BODY_SLOT_BYTES`
  * is the larger of the two wire directions, because the shared slot holds one
@@ -73,9 +71,11 @@ export const WRITE_TRANSPORT_BYTES = 268_435_456;
  * Largest operator-socket frame, including its four-byte length prefix.
  *
  * This bounds one contiguous allocation the daemon reads off a connection, so
- * it is a memory bound, not a content bound. It is smaller than what one large
- * note needs, which is why the size work replaces the one-frame-per-connection
- * path rather than only raising this number.
+ * it is a memory bound, not a content bound. It is the inbound request cap
+ * only: the operator response is still serialized as one RPC frame bounded by
+ * {@link RPC_RESPONSE_BYTES}, because the operator surface has no negotiated
+ * body path yet. The value stays where it was; raising it would widen the
+ * inbound allocation without making one operator read return more.
  */
 export const OPERATOR_FRAME_BYTES = 65_536;
 
@@ -157,12 +157,19 @@ export const RPC_QUERY_BYTES = 512;
 /**
  * Largest note title on the RPC surface, in bytes.
  *
+ * Pure framing: a title travels inside the frame that carries it, so the only
+ * bound it can have is that frame. Notesnook has no title cap, and a title over
+ * the old 256-byte value made a writable note unreadable or invisible to list
+ * and search, which the owner's ruling forbids. The request frame bounds a
+ * selector; the response frame (or a body read's header frame) bounds a
+ * returned title.
+ *
  * Also the bound the MCP layer applies to the same title, on both the server
  * and the client — the client has to accept what the daemon may send. It is
  * not the bound on a title inside a note's own body: that is
  * `DOCUMENT_TASK_TITLE_BYTES`.
  */
-export const RPC_TITLE_BYTES = 256;
+export const RPC_TITLE_BYTES = RPC_FRAME_BYTES;
 
 /**
  * Largest title on a task-list block inside a note body, in bytes.
@@ -211,7 +218,7 @@ export const MCP_MESSAGE_BYTES = 65_536;
  * The owner ruling puts this at the write transport ceiling: it must never be
  * the binding limit for a note the daemon can hold.
  */
-export const MCP_STDIO_MAX_BUFFER_BYTES = WRITE_TRANSPORT_BYTES;
+export const MCP_STDIO_MAX_BUFFER_BYTES = 268_435_456;
 
 /**
  * Markdown size at or below which `notesnook_get_note` keeps its historical
@@ -242,10 +249,11 @@ export const MCP_OUTLINE_MAX_ENTRIES = 256;
 /**
  * Total Markdown bytes the proxy's in-memory note cache may hold.
  *
- * OD7 bound: 64 MiB across entries, with the outline and page indexes charged
- * inside the same budget.
+ * OD7 bound: the 256 MiB transport bound plus 8 MiB, so one maximum-size body
+ * and its outline and page indexes fit together (both indexes are charged
+ * inside the same budget), across at most 8 notes.
  */
-export const MCP_CACHE_TOTAL_BYTES = 67_108_864;
+export const MCP_CACHE_TOTAL_BYTES = 276_824_064;
 
 /** Largest number of notes the proxy's in-memory cache may hold (OD7). */
 export const MCP_CACHE_MAX_ENTRIES = 8;
@@ -309,80 +317,20 @@ export const MCP_QUERY_BYTES = 512;
 export const STORED_CONTENT_BYTES = WRITE_TRANSPORT_BYTES;
 
 /**
- * Largest stored content row the read path will decode.
+ * Largest stored content the read transport is sized for, in bytes.
  *
- * The row the read path will accept. It is never below `ADMISSION_ROW_BYTES`
- * (what the write path may still create) nor below the inbound
- * `STORED_CONTENT_BYTES` (which keep-both conflict resolution writes verbatim,
- * without passing through the admission guard); the registry test asserts both
- * orderings. They are stated as orderings rather than recorded as an equality
- * because the read side is allowed to rise first.
+ * A transport and body buffer, not a content rule: the owner's ruling is that
+ * NookBridge imposes no note-size limit stricter than Notesnook's own, and
+ * Notesnook has no explicit note-size limit. The value bounds the buffers that
+ * must exist to carry a note (the MCP stdio read buffer, the single body slot,
+ * the socket client's response accumulation), so a note above it is a transport
+ * question, not a refusal this number is allowed to make.
  *
- * The check on what is written is `ADMISSION_ROW_BYTES`, not this value: the
- * adapter measures the row it produced — after encoding, on create, update and
- * the composed result of an append — and refuses it as `too_large` before any
- * mutator runs. This entry only describes what the reader can open.
- *
- * Where a write is bounded somewhere else instead, that bound is never looser
- * than this one, and the refusal carries that layer's own code:
- *
- *   - the native stored envelope is caller-supplied: the contract refuses one
- *     above the inbound `STORED_CONTENT_BYTES` as `invalid_input` before the
- *     adapter sees it, and the adapter then measures the row it would write
- *     against `ADMISSION_ROW_BYTES` and refuses an empty one;
- *   - a native document is bounded by `NATIVE_EMIT_BYTES` inside the
- *     serializer, and the row it produces is then measured against
- *     `ADMISSION_ROW_BYTES` like any other; its `document_too_large` reason is
- *     reported as `too_large`, its other refusals as `unsupported_content`;
- *   - conflict keep-both bounds each side by the Stage 4 content cap, which is
- *     the inbound `STORED_CONTENT_BYTES`, and refuses the whole conflict as
- *     `unsupported_content` rather than diagnosing one row. It writes an
- *     existing side verbatim and never passes through admission, so the ordering
- *     that keeps its rows readable — `read >= inbound` — is what this path
- *     relies on, not an admission rule.
- *
- * An empty row is refused on every channel except compensation, because the
- * reader rejects it and this threshold only describes the upper end. Two writes
- * hand back a row that already exists rather than composing a new one: a
- * projection or headerless echo writes the stored row back verbatim, and
- * compensation restores the pre-mutation row. Neither is measured against
- * admission, because refusing them would strand an existing note rather than
- * prevent a new oversized one.
- *
- * It is a refusal threshold, not an allowance: a larger row is refused
- * categorically, it is not partially read.
- *
- * Both orderings above are asserted by the registry test; neither is an
- * equality, because the three bounds move at different times.
- *
- * Staging value: 4 MiB is the second #337 step (negotiated reads only, via
- * the chunked worker path — see {@link NON_NEGOTIATED_ROW_BYTES}); the #337
- * ceiling step replaces it with Notesnook's own limit. The row gate itself
- * judges P against {@link STAGING_READ_ROW_BYTES}; this entry is the
- * data-size companion the wire and decoder derivations below are sized
- * from.
+ * The single-frame response (`RPC_RESPONSE_BYTES`) is still the bound for a
+ * caller that does not negotiate a body: that is framing, not a content limit.
+ * A caller that negotiates one may receive up to `RESPONSE_BODY_BYTES`.
  */
-export const STORED_CONTENT_READ_BYTES = 4_194_304;
-
-/**
- * Largest P (see {@link NOTESNOOK_ROW_BYTES}) the read path will open, in
- * bytes of the sync collector's serialized row form. Staging.
- *
- * The snapshot readers judge this, not `data` bytes: the row they hold is
- * the plugin-shaped record, and this is the exact quantity the sync server
- * will measure if the row is ever pushed. 4,198,400 = 4 × 1,048,576 +
- * 4,096: four MiB of plain `data` plus the 4 KiB allowance for the row
- * overhead (measured at 287 B for a plain plugin-shaped row) and field-form
- * drift. Escape-dense rows refuse by P by design: a row whose `data` is
- * under 4 MiB but whose JSON escaping pushes P over this bound is refused
- * `unavailable` rather than decoded.
- *
- * Staging value: the #337 ceiling step replaces it with
- * {@link NOTESNOOK_ROW_BYTES}. Kept separate from
- * {@link STORED_CONTENT_READ_BYTES} because one is a P gate on the row and
- * the other sizes the wire and decoder derivations from `data` bytes.
- */
-export const STAGING_READ_ROW_BYTES = 4_198_400;
+export const STORED_CONTENT_READ_BYTES = 268_435_456;
 
 /**
  * Largest produced row the write path will hold, in bytes.
@@ -509,20 +457,16 @@ export const REQUEST_BODY_BYTES = WRITE_TRANSPORT_BYTES;
 /**
  * Largest declared raw body the daemon may send back for one read.
  *
- * Derived from `STORED_CONTENT_READ_BYTES` for the same budget reason as the
- * request bound, and kept separate from it on purpose: the read side is allowed
- * to move before admission does, and a shared constant would drag one along
- * with the other. For a note read that carries `accept`, Markdown the body path
- * can carry is bounded by `min(accept.bodyBytes, RESPONSE_BODY_BYTES)` —
- * refused `oversize` above that, never truncated — and then travels as a
- * declared response body of at most this many bytes. Markdown a body cannot
- * carry, and every read without `accept`, is bounded by
- * `PROJECTION_MARKDOWN_BYTES`.
- *
- * Staging value: derived from the 4 MiB second-step read bound; the #337
- * ceiling step re-derives it from Notesnook's own limit.
+ * A transport and body buffer, not a content rule: it is the size of the one
+ * shared assembly buffer and of the MCP client's response accumulation, and it
+ * is the same 256 MiB as {@link STORED_CONTENT_READ_BYTES} because a buffer
+ * that can receive a note must be able to send the same note back. For a note
+ * read that carries `accept`, Markdown the body path can carry is bounded by
+ * `min(accept.bodyBytes, RESPONSE_BODY_BYTES)` and then travels as a declared
+ * response body of at most this many bytes. Markdown a body cannot carry, and
+ * every read without `accept`, is bounded by {@link PROJECTION_MARKDOWN_BYTES}.
  */
-export const RESPONSE_BODY_BYTES = 2 * STORED_CONTENT_READ_BYTES;
+export const RESPONSE_BODY_BYTES = 268_435_456;
 
 /**
  * Largest raw body the one shared body slot will hold at a time.
@@ -547,6 +491,26 @@ export const LARGE_BODY_SLOT_BYTES = Math.max(REQUEST_BODY_BYTES, RESPONSE_BODY_
 export const WORKER_ROUTING_CHARS = 32_768;
 
 /**
+ * Stored `data` bytes up to which the structured decoder is attempted.
+ *
+ * Routing, never refusal: above it the projection goes straight to the
+ * streaming fallback, which returns the whole note in linear time and bounded
+ * memory. 4 MiB is the largest size the structured path was measured at; the
+ * owner's ruling removed the refusal that used to sit at that size, and this
+ * keeps the measured envelope rather than pretending an unmeasured one.
+ */
+export const STRUCTURED_PROJECTION_BYTES = 4_194_304;
+
+/**
+ * Stored `data` bytes up to which the tree-building fallback is attempted.
+ *
+ * Routing, never refusal: the tree renderer is richer but holds one object per
+ * element, so above this the streaming renderer is used instead. Both return
+ * the note; only the detail of the Markdown differs.
+ */
+export const TREE_FALLBACK_BYTES = 8_388_608;
+
+/**
  * Scanner-token budget for one span job of a chunked negotiated read.
  *
  * A scheduling quantity, never a refusal: a top-level block over the budget is a
@@ -556,100 +520,98 @@ export const WORKER_ROUTING_CHARS = 32_768;
  * entry instead of restating the number).
  *
  * The chunked route sits at {@link WORKER_ROUTING_CHARS} (32,768 code units),
- * below {@link STAGING_READ_ROW_BYTES}, so negotiated rows between the two
- * bounds exercise the chunked path.
- * Staging value: #337/C6 re-measures the budget together with the ceiling.
+ * so every row above it exercises the chunked path whatever its size.
  */
 export const CHUNKED_SPAN_TOKENS = 128;
 
 /**
- * Largest number of list items (`<li` opens) in one `<ul>`/`<ol>` span that a
- * chunked read will hand to a worker span job; over it, the span is refused
- * `unavailable` before posting.
+ * Base wall-clock budget for one negotiated chunked read, in milliseconds,
+ * before the per-size allowance.
  *
- * Allocation in a list fold is per item, not per byte, so item count
- * discriminates where a byte bound cannot: the repo-shape item
- * (`<li><p>list item word</p></li>`, 29 B) completes at 139,810 items /
- * 4,194,341 B, while a 17 B item heap-dies at 243,000 items / 4,131,041 B,
- * under the P row threshold. Measured on the real worker host (256/32/8,
- * 8 s budget, load ~2): 139,810 items completes (3.6 s), 150,000 completes
- * (4.1 s), 155,000 heap-dies (4.8 s), 160,000 heap-dies (5.0 s). 150,000 is
- * the largest measured completing count, 10k above the repo-shape maximum
- * the P gate can admit and 5k below the first measured death.
- */
-export const CHUNKED_MAX_LIST_ITEMS = 150_000;
-
-/**
- * Largest single plain-`<div>` span that a chunked read will hand to a worker
- * span job, in stored bytes; over it, the span is refused `unavailable`
- * before posting.
- *
- * Measured through the real worker host (256/32/8, 8 s budget, load ~2):
- * 1 MiB completes in 1.8 s, 2 MiB in 2.6 s, 3 MiB heap-dies in 2.6 s,
- * 4 MiB heap-dies in 2.5 s.  Base can read a div only up to its 1 MiB read
- * bound (ok 0.8 s; above it the base decode and renderer caps refuse), so a
- * 2 MiB bound refuses nothing base can read while keeping the measured-dead
- * sizes away from the worker.
- */
-export const CHUNKED_SINGLE_DIV_SPAN_BYTES = 2_097_152;
-
-/**
- * Largest single table-bearing span, in stored bytes, that a chunked read
- * will hand to a worker span job. A span over it that contains a table is
- * refused `unavailable` before any span job is posted.
- *
- * Measured through the real worker host (256/32/8, 8 s budget, load
- * 6.2-6.4): 1 MiB completes in 1.4 s; 2 MiB completes in 3.0 s; 3 MiB dies by
- * heap in 5.2 s; 4 MiB dies by heap in ~2.4 s.  Base reads a table up to its
- * 1 MiB read bound (0.5 s), so the 2 MiB bound refuses nothing base can read.
- * A repeated heap death counts against the breaker, taking every worker read
- * down for the cooldown.  Container descent (S3) lifts this.
- */
-export const CHUNKED_SINGLE_TABLE_SPAN_BYTES = 2_097_152;
-
-/**
- * Wall-clock bound for one negotiated chunked read, in milliseconds. Staging.
- *
- * Provisional: chosen for the 1 MiB first step and kept at the 4 MiB second
- * step (dense shapes answer `unavailable` inside it); the step that raises the
- * bound to the ceiling sets the final value. Callers must clamp the value they
- * pass to the time left before the daemon's request timeout, so the effective
- * deadline never exceeds that time left. A negotiated `notes.get` is given
- * {@link NEGOTIATED_READ_REQUEST_TIMEOUT_MS} by the daemon, so the clamp
- * leaves the full 30 s available to a negotiated read; every other request
- * keeps the 10 s `requestTimeoutMs`.
+ * The effective deadline scales with the row: a read of `bytes` stored bytes
+ * gets `chunkedReadDeadlineMs(bytes)` = this base plus
+ * {@link READ_DEADLINE_PER_MIB_MS} per MiB, because decode cost is roughly
+ * linear in the note. Callers still clamp the value they pass to the time left
+ * before the daemon's request timeout.
  */
 export const CHUNKED_READ_DEADLINE_MS = 30_000;
 
 /**
- * Request timeout for a negotiated `notes.get` (one that carried `accept`),
- * in milliseconds. Staging.
+ * Milliseconds added to a read time budget per MiB of stored content.
  *
- * 30 s for the chunked read itself ({@link CHUNKED_READ_DEADLINE_MS}), plus
- * a 10 s allowance for the whole-job fallback a strict refusal may run,
- * plus the 2 s margin the ordinary request deadline carries. The server
- * applies it only to a `notes.get` that offered to accept a body, as
- * `max(configured requestTimeoutMs, this value)` capped by the schema
- * maximum: a configured bound below 42 s does not bound a negotiated
- * read (that is the point of the floor), and a larger configured bound
- * is never overridden down. Every other request keeps
- * `SERVICE_ABUSE_BOUNDS.requestTimeoutMs` (10 s) exactly. It needs no
- * abuse-bounds schema field: the server derives it where the accept
- * offer is already known, before the request race is armed.
+ * The measured structured-decode cost of the worst shape (many tiny blocks) is
+ * about 10 s/MiB; a budget that did not scale would make every note above a
+ * few MiB answer `unavailable` for being big, which the owner's ruling
+ * forbids. The streaming fallback is far faster than this; the allowance exists
+ * so the structured path gets a fair chance at any size.
+ */
+export const READ_DEADLINE_PER_MIB_MS = 20_000;
+
+/**
+ * The size-scaled whole-read budget for a row of `bytes` stored bytes.
  *
- * Staging value: sized for the read steps so far (1 MiB, now 4 MiB); the #337
- * ceiling step re-measures it with the final deadline.
+ * A non-finite or non-positive size is the base budget: a caller that does not
+ * know the size gets no allowance rather than an unbounded one.
+ */
+export function chunkedReadDeadlineMs(bytes: number): number {
+  const mib = Number.isFinite(bytes) && bytes > 0 ? Math.ceil(bytes / 1_048_576) : 0;
+  return CHUNKED_READ_DEADLINE_MS + mib * READ_DEADLINE_PER_MIB_MS;
+}
+
+/** Base budget for one whole-job projection, in milliseconds. */
+export const PROJECTION_JOB_BASE_MS = 8_000;
+
+/**
+ * The size-scaled budget for one whole-job projection of `bytes` stored bytes.
+ * Same linear cost model as {@link chunkedReadDeadlineMs}; the base covers a
+ * small row's fixed work.
+ */
+export function projectionJobTimeoutMs(bytes: number): number {
+  const mib = Number.isFinite(bytes) && bytes > 0 ? Math.ceil(bytes / 1_048_576) : 0;
+  return PROJECTION_JOB_BASE_MS + mib * READ_DEADLINE_PER_MIB_MS;
+}
+
+/**
+ * Base request timeout for a negotiated `notes.get` (one that carried
+ * `accept`), in milliseconds.
+ *
+ * The server applies `negotiatedReadTimeoutMs(bodyBytes)` only to a
+ * `notes.get` that offered to accept a body, as
+ * `max(configured requestTimeoutMs, that value)`: a configured bound below it
+ * does not bound a negotiated read, and a larger configured bound is never
+ * overridden down. Every other request keeps
+ * `SERVICE_ABUSE_BOUNDS.requestTimeoutMs` exactly. It needs no abuse-bounds
+ * schema field: the server derives it where the accept offer is already known,
+ * before the request race is armed.
  */
 export const NEGOTIATED_READ_REQUEST_TIMEOUT_MS = 42_000;
 
 /**
- * Whole-request deadline the proxy's socket client uses, in milliseconds.
+ * The request timeout a negotiated read gets for a body of `bodyBytes`:
+ * the size-scaled chunked budget plus the same allowance again for the
+ * whole-job fallback a strict refusal may run, on top of the base.
+ */
+export function negotiatedReadTimeoutMs(bodyBytes: number): number {
+  return (
+    NEGOTIATED_READ_REQUEST_TIMEOUT_MS +
+    2 * (chunkedReadDeadlineMs(bodyBytes) - CHUNKED_READ_DEADLINE_MS)
+  );
+}
+
+/**
+ * Whole-request deadline the proxy's socket client uses for a read whose body
+ * may reach `bodyBytes`, in milliseconds.
  *
  * A negotiated `notes.get` may legitimately run for
- * {@link NEGOTIATED_READ_REQUEST_TIMEOUT_MS} daemon-side, so a shorter client
+ * `negotiatedReadTimeoutMs(bodyBytes)` daemon-side, so a shorter client
  * deadline would abandon reads the daemon is still answering. Two seconds of
  * margin keep the client from racing the daemon's own reply.
  */
+export function mcpSocketIoTimeoutMs(bodyBytes: number): number {
+  return negotiatedReadTimeoutMs(bodyBytes) + 2_000;
+}
+
+/** The socket deadline for an ordinary call; a note read extends its own. */
 export const MCP_SOCKET_IO_TIMEOUT_MS = NEGOTIATED_READ_REQUEST_TIMEOUT_MS + 2_000;
 
 /**
@@ -661,23 +623,16 @@ export const MCP_SOCKET_IO_TIMEOUT_MS = NEGOTIATED_READ_REQUEST_TIMEOUT_MS + 2_0
  * answers `expired`.
  */
 export const MCP_PREPARING_HANDLE_TTL_MS =
-  NEGOTIATED_READ_REQUEST_TIMEOUT_MS + MCP_CACHE_ABSOLUTE_TTL_MS;
+  mcpSocketIoTimeoutMs(RESPONSE_BODY_BYTES) + MCP_CACHE_ABSOLUTE_TTL_MS;
 
 /**
- * Stored-row size above which a read that did **not** offer to accept a
- * body answers `oversize` without projecting, in bytes.
+ * Stored-row size above which an operator write holds its observed preimage
+ * under the large-row path, in bytes.
  *
- * This is the read bound before the 1 MiB first step, kept as a separate
- * number on purpose: a non-negotiated read over it would otherwise pay a
- * full projection — in the worker, or inline on a miss — only to be
- * refused by the single-frame markdown bound, or worse, return small
- * markdown (a clamped table) for a row today's readers refuse. Answering
- * `oversize` from the row size alone is also the signal the MCP proxy
- * retries on with `accept`, which is what makes a large note readable at
- * all through that proxy.
- *
- * Staging value: the #337 ceiling step replaces this early exit with
- * Notesnook's own limit and the read profile's early-exit rule.
+ * No longer a read bound: the read path projects every row and lets the
+ * single-frame response bound decide what fits, because refusing a note by
+ * its size was the owner's ruling's target. The remaining use is the write
+ * path's preimage check, which is not this change's surface.
  */
 export const NON_NEGOTIATED_ROW_BYTES = 262_144;
 
@@ -691,20 +646,18 @@ export const NON_NEGOTIATED_ROW_BYTES = 262_144;
  * daemon instead of the worker dying alone as a `heap` worker death (which the
  * host already classifies and the breaker already counts).
  *
- * Sized from measurements, not from the note ceiling. The worst row the read
- * path accepts today (~4,096 dense blocks, ~262 KB) needs ~22 MiB of worker
- * heap; a chunked span at a 4,096-token budget needs at most ~57 MiB; a whole
- * dense decode at Notesnook's ceiling needs 4–7.5 GiB and is deliberately not
- * something one job may do. 256 MiB is ~4.5× the measured chunked span at a
- * 4,096-token budget (~57 MiB) and ~2.4× the lifted one-block 11.79 MB span
- * (~108 MiB).
- *
- * Staging value: #337/C6 re-measures it once C1's span budget `N` is fixed.
+ * Sized from the transport bound, not from a note ceiling. A 256 MiB note
+ * travels to the worker as a structured-cloned string (up to 256 MiB for
+ * ASCII, 512 MiB for UTF-16), and the streaming fallback's Markdown output is
+ * of the same order again; the structured path's tree can be several times
+ * the input. 2 GiB covers a maximum-size note through the streaming path with
+ * room for the structured path's worse constant, and stays under the
+ * daemon's 4 GiB cgroup together with the main thread's own copy.
  */
-export const PROJECTION_WORKER_OLD_GENERATION_MB = 256;
+export const PROJECTION_WORKER_OLD_GENERATION_MB = 2_048;
 
 /** V8 young-generation heap cap for the one projection worker, in MiB. */
-export const PROJECTION_WORKER_YOUNG_GENERATION_MB = 32;
+export const PROJECTION_WORKER_YOUNG_GENERATION_MB = 64;
 
 /**
  * Stack cap for the one projection worker, in MiB.
@@ -807,15 +760,15 @@ export function scaleDeadlineForBytes(
  * check after decoding. The serializer has its own entry: reading a document
  * that is already written and producing a new one are different decisions.
  *
- * This is the read path's default. A write path that has to decode the stored
- * row it is replacing passes its own transport-sized bound explicitly to
+ * It is the read path's default and equals the transport bound: it measures
+ * the JSON envelope while the transport measures the stored body, and the
+ * envelope is never smaller than the body it carries, so it cannot bind
+ * before the transport does. A write path that has to decode the stored row
+ * it is replacing passes its own transport-sized bound explicitly to
  * `decodeNoteDocumentNative`, so a large note can be updated without widening
  * what a read attempt may walk.
- *
- * Staging value: twice the 4 MiB second-step read bound. The #337 ceiling step
- * replaces it with Notesnook's own limit.
  */
-export const NATIVE_DECODE_BYTES = 8_388_608;
+export const NATIVE_DECODE_BYTES = 268_435_456;
 
 /**
  * Largest native document the serializer will emit.
@@ -877,24 +830,32 @@ export const FRAGMENT_BYTES = WRITE_TRANSPORT_BYTES;
  * `NATIVE_DECODE_BYTES`: the validator's whole-document check multiplies the
  * block count by this cap, so raising this one raises that product too.
  *
- * Shared by the read and write validators (one NoteDocument code path), so it
- * is deliberately left at its current value while the write-side bounds move:
- * raising it changes which refusal a read reports, which is the parallel
- * read-bound work. The write-side rule is the transport ceiling below.
+ * Shared by the read and write validators (one NoteDocument code path), and
+ * kept at its measured value: a block over it is not refused, it is re-folded
+ * as a preserved block (the per-block retry), so the note still reads. Raising
+ * it to the transport bound would make the retry unreachable and the bound
+ * unmeasurable. The write-side rule is the transport ceiling below.
  */
 export const DOCUMENT_BLOCK_BYTES = 8_388_608;
 
 /**
  * Largest single inline run in a decoded document.
  *
- * Same shared-validator rule as {@link DOCUMENT_BLOCK_BYTES}.
+ * Kept beside {@link DOCUMENT_BLOCK_BYTES}: an inline run over it is carried
+ * as preserved content, never refused.
  */
 export const DOCUMENT_INLINE_BYTES = 8_388_608;
 
 /** Largest opaque-block sentinel the decoder will carry. */
 export const DOCUMENT_OPAQUE_SENTINEL_BYTES = 128;
 
-/** Largest derived readable text a single preserved block may carry. */
+/**
+ * Largest derived readable text a single preserved block may carry.
+ *
+ * A decoder budget for synthesized text, not a note-size limit: past it the
+ * region keeps its reference and carries no text, and the note still reads.
+ * It never refuses a note.
+ */
 export const DOCUMENT_OPAQUE_TEXT_BYTES = 8_192;
 
 /**
@@ -902,7 +863,9 @@ export const DOCUMENT_OPAQUE_TEXT_BYTES = 8_192;
  *
  * Decoder-only: the validator does not enforce it, because a document read
  * from a client legitimately carries text the decoder minted under this
- * budget. The per-block cap above is the one the schema checks.
+ * budget. The per-block cap above is the one the schema checks. Past it the
+ * remaining regions keep their reference and simply carry no text; the note
+ * still reads.
  */
 export const DOCUMENT_OPAQUE_TEXT_TOTAL_BYTES = 16_384;
 
@@ -919,19 +882,22 @@ export const DOCUMENT_REFERENCE_LABEL_BYTES = 256;
  * strict decoder rejected: the discovery and write-runner paths project
  * stored content directly, and only the read path reaches it as a fallback.
  *
- * Derived from {@link STAGING_READ_ROW_BYTES} rather than repeating the
- * literal: the row gate judges P, and stored `data` bytes are never more than
- * P, so this cap cannot bind before the read threshold. As an independent
- * literal it would start refusing HTML that passes the threshold the moment
- * that threshold rises.
+ * The transport bound: the fallback is the path that must render every note,
+ * so its input bound must not be tighter than what the wire can carry.
  */
-export const PROJECTION_HTML_BYTES = STAGING_READ_ROW_BYTES;
+export const PROJECTION_HTML_BYTES = 268_435_456;
 
 // ---------------------------------------------------------------------------
 // Operator CLI and journals.
 // ---------------------------------------------------------------------------
 
-/** Maximum Markdown body `nookctl notes get` will emit. */
+/**
+ * Maximum Markdown body `nookctl notes get` will emit.
+ *
+ * The operator response is one RPC frame, so this cannot usefully exceed the
+ * single-frame response bound; it is kept at its historical value until the
+ * operator socket grows a body path.
+ */
 export const NOTES_GET_MARKDOWN_BYTES = 262_144;
 
 /**
@@ -1015,7 +981,6 @@ export const SIZE_LIMITS = Object.freeze({
   MCP_PREPARING_HANDLE_TTL_MS,
   STORED_CONTENT_BYTES,
   STORED_CONTENT_READ_BYTES,
-  STAGING_READ_ROW_BYTES,
   ADMISSION_ROW_BYTES,
   NOTESNOOK_ROW_BYTES,
   NOTESNOOK_ROW_GUARD_BYTES,
@@ -1026,10 +991,9 @@ export const SIZE_LIMITS = Object.freeze({
   LARGE_BODY_SLOT_BYTES,
   MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
+  STRUCTURED_PROJECTION_BYTES,
+  TREE_FALLBACK_BYTES,
   CHUNKED_SPAN_TOKENS,
-  CHUNKED_MAX_LIST_ITEMS,
-  CHUNKED_SINGLE_DIV_SPAN_BYTES,
-  CHUNKED_SINGLE_TABLE_SPAN_BYTES,
   CHUNKED_READ_DEADLINE_MS,
   NEGOTIATED_READ_REQUEST_TIMEOUT_MS,
   NON_NEGOTIATED_ROW_BYTES,

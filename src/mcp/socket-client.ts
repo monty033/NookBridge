@@ -66,7 +66,7 @@ import {
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "../service/service-abuse-bounds.js";
 import {
   MARKDOWN_CODEC_STORED_BYTES,
-  NEGOTIATED_READ_REQUEST_TIMEOUT_MS,
+  mcpSocketIoTimeoutMs,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   RPC_RESPONSE_BYTES,
@@ -471,6 +471,10 @@ export class NookdSocketClient {
     acceptFrame: Uint8Array,
     deadline: RequestDeadline,
   ): Promise<NookdSocketResult> {
+    // Even the first read projects the row now (there is no row-size early
+    // exit), so it gets the size-scaled envelope too, not the ordinary call
+    // deadline. It is a deadline, not a wait: a small read returns at once.
+    deadline.extendTo(mcpSocketIoTimeoutMs(RESPONSE_BODY_BYTES));
     const single = await this.#exchange(id, method, frame, deadline);
     if (!isOversizeNoteResult(single)) return single;
     let protocol: NookdProtocolVersion | undefined;
@@ -480,14 +484,9 @@ export class NookdSocketClient {
       return single;
     }
     if (protocol !== 2) return single;
-    // The accept exchange is the one phase allowed past this call's
-    // ordinary deadline: the daemon budgets a negotiated read at
-    // NEGOTIATED_READ_REQUEST_TIMEOUT_MS from the accept frame, and this
-    // deadline — measured from the call's start, so a slow first read
-    // cannot push the total past the MCP client's own timeout — is
-    // extended to cover it plus the usual 2 s margin. Every other phase
-    // of every other call keeps the per-call deadline untouched.
-    deadline.extendTo(NEGOTIATED_READ_REQUEST_TIMEOUT_MS + 2_000);
+    // The accept exchange repeats the same size-scaled envelope for the
+    // daemon's negotiated budget; extending again never shortens it.
+    deadline.extendTo(mcpSocketIoTimeoutMs(RESPONSE_BODY_BYTES));
     return this.#exchange(id, method, acceptFrame, deadline, undefined, RESPONSE_BODY_BYTES);
   }
 
