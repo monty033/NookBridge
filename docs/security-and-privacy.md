@@ -106,9 +106,21 @@ of them — the budget is the frame every client has to accept and
 negotiate a body stays bound by the frame whatever #337 does. One surface
 keeps the earlier bound deliberately: the operator view and edit preimage
 refuse stored rows over 262,144 bytes before decoding (the operator
-transport cannot fetch larger notes today), and the write path refuses a
-content update against such a row before any decode, as it did before the
-read bound moved.
+transport cannot fetch larger notes today).
+
+The write path has no note-size rule below Notesnook's own, and Notesnook
+has none (owner ruling, unbounded writes). A create, append or update is
+bounded only by the transport buffers that must exist whole, all sized at
+`WRITE_TRANSPORT_BYTES` (256 MiB): the MCP stdio buffer, the declared
+request body, the produced row and the daemon operation record. Content
+larger than one RPC frame travels through the existing protocol-2
+declared-body path; the frame itself stays as framing. Deadlines scale
+with the byte count, so a large write gets more time instead of a
+refusal. A produced row whose P exceeds the Notesnook sync server's own
+limit is written locally and simply cannot be pushed: the bridge does not
+turn the server's limit into a local note-size rule, and the batch-jam
+budget governs what a push batch may carry when sync runs rather than
+whether a note may be written.
 
 The conditions do not change with the bound. A Vault-locked note still never has
 its content read, content over the applicable bound is still withheld rather

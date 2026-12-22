@@ -22,6 +22,7 @@ import { Buffer } from "node:buffer";
 import { types } from "node:util";
 import { URL } from "node:url";
 import { DOCUMENT_MARKDOWN_BYTES } from "./size-limits.js";
+import { MAX_NOTE_DOCUMENT_WALK_NODES } from "./note-document.js";
 import {
   NoteDocumentError,
   isNoteDocumentError,
@@ -100,7 +101,11 @@ function snapshot(value: unknown): unknown {
   let count = 0;
   let size = 0;
   function visit(v: unknown, depth: number): unknown {
-    if (++count > 200_000) fail("oversize_document");
+    // Object nodes, not bytes: the walk counts every node but sums only string
+    // bytes, so a graph of many small objects with empty strings stays under
+    // the byte budget while the count grows. The cap is derived from the
+    // document model's block allowance, not from the transport.
+    if (++count > MAX_NOTE_DOCUMENT_WALK_NODES) fail("oversize_document");
     if (typeof v === "string") {
       clean(v);
       size += bytes(v);
@@ -115,7 +120,8 @@ function snapshot(value: unknown): unknown {
     if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) fail();
     active.add(v);
     const descriptors = Object.getOwnPropertyDescriptors(v);
-    if (Reflect.ownKeys(descriptors).length > 200_000) fail("oversize_document");
+    if (Reflect.ownKeys(descriptors).length > MAX_NOTE_DOCUMENT_WALK_NODES)
+      fail("oversize_document");
     const out: Record<string, unknown> | unknown[] = array
       ? []
       : (Object.create(null) as Record<string, unknown>);

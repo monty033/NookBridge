@@ -342,7 +342,8 @@ describe("nookctl write — parser", () => {
       ["create", "--title", "a", "--title", "b"],
       ["create", "--title", "a", "--unknown", "x"],
       ["create", "--title", "a", "--notebook-id", "not a valid id"],
-      ["create", "--title", `${"x".repeat(300)}`],
+      // 300 bytes is a valid title under the owner ruling (the old 256-byte
+      // rule is gone), so it is no longer in the malformed set.
       ["create", "--title", "line\u0000break"],
     ]) {
       expect(parseWriteCommand(argv, {}), argv.join(" ")).toMatchObject({
@@ -1365,7 +1366,10 @@ describe("Stage 4 deterministic markdown codec", () => {
   it("refuses non-strings, control characters, and over-long input", () => {
     expect(() => DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(42 as never)).toThrow();
     expect(() => DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("bad\u0000byte")).toThrow();
-    expect(() => DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("x".repeat(300_000))).toThrow();
+    // 300,000 bytes is a valid body under the owner ruling; what the codec
+    // still refuses is content it cannot represent, such as a lone surrogate.
+    expect(() => DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("x".repeat(300_000))).not.toThrow();
+    expect(() => DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown("bad\uD800byte")).toThrow();
     expect(() =>
       DETERMINISTIC_MARKDOWN_CODEC.appendMarkdownToStoredContent({
         storedType: "pdf" as never,

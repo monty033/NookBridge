@@ -221,10 +221,11 @@ describe("write invalidation", () => {
 });
 
 describe("stdio transport buffer (OD9)", () => {
-  it("constructs the stdio transport with the registry's 32 MiB bound", () => {
+  it("constructs the stdio transport with the registry's write transport bound", () => {
     const source = readFileSync(join(ROOT, "src/mcp/cli.ts"), "utf8");
     expect(source).toContain("maxBufferSize: MCP_STDIO_MAX_BUFFER_BYTES");
-    expect(MCP_STDIO_MAX_BUFFER_BYTES).toBe(33_554_432);
+    // Owner ruling: 256 MiB, so one whole write call fits in one stdio message.
+    expect(MCP_STDIO_MAX_BUFFER_BYTES).toBe(268_435_456);
     expect(MCP_STDIO_MAX_BUFFER_BYTES).toBeGreaterThan(10 * 1024 * 1024);
   });
 });

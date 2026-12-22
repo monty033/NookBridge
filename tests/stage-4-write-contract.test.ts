@@ -549,7 +549,10 @@ describe("Stage 4 write contract — categorical error identity and redaction", 
       "/home/patrick/.config/nookbridge/token",
     ];
     const attempts: Array<() => unknown> = [
-      () => planCreateNote({ title: secrets[0]!.repeat(50), content: secrets[1]! }),
+      // A title is no longer size-refused below the frame bound (owner
+      // ruling), so this case exercises the redaction of a categorical
+      // failure instead: an empty title is still refused.
+      () => planCreateNote({ title: "", content: secrets[1]! }),
       () => planCreateNote({ title: "t", content: `<script>${secrets[1]!}</script>` }),
       () => planCreateNote({ title: "t", content: "x", tags: [secrets[2]!, ""] }),
       () =>

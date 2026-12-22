@@ -660,7 +660,10 @@ describe("createNotesUndoJournal — record", () => {
     expect(cipher.encryptCalls).toBe(0);
   });
 
-  it("rejects an oversized content body (>4 MiB UTF-8 bytes) categorically BEFORE encryption / store", async () => {
+  it("accepts a content body above the retired 4 MiB cap (owner ruling)", async () => {
+    // The undo record is a transport buffer at WRITE_TRANSPORT_BYTES now; the
+    // 4 MiB refusal this test used to pin is gone. One byte over the old value
+    // is the smallest body that proves the old cap no longer binds.
     const store = createFakeStore();
     const cipher = createRealAesGcmCipher(zeroKey());
     const journal = createNotesUndoJournal({
@@ -668,17 +671,15 @@ describe("createNotesUndoJournal — record", () => {
       cipher,
       tokenFactory: createFakeTokenFactory().mint,
     });
-    const oversized = "x".repeat(4 * 1024 * 1024 + 1);
+    const formerlyOversized = "x".repeat(4 * 1024 * 1024 + 1);
     const result = await journal.record({
       handle: "note_abcdefgh",
       revision: "rev_0123456789abcdef0123456789abcdef",
       title: "T",
-      content: oversized,
+      content: formerlyOversized,
       metadata: {},
     });
-    expect(result.kind).toBe("invalid-input");
-    expect(store.putCalls).toEqual([]);
-    expect(cipher.encryptCalls).toBe(0);
+    expect(result.kind).toBe("stored");
   });
 
   it("accepts a content body of exactly 4 MiB UTF-8 bytes", async () => {

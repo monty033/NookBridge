@@ -40,7 +40,10 @@ import {
 } from "../src/core/notesnook-write-codec.js";
 import { noteHtmlReadonlyMarkdown } from "../src/core/note-html-readonly-markdown.js";
 import { snapshotFrom } from "./helpers/note-snapshot.js";
-import { decodeNoteDocumentNative } from "../src/core/note-document-native.js";
+import {
+  decodeNoteDocumentNative,
+  serializeNoteDocumentNative,
+} from "../src/core/note-document-native.js";
 import type * as NativeModule from "../src/core/note-document-native.js";
 import type * as ReadonlyMarkdownModule from "../src/core/note-html-readonly-markdown.js";
 
@@ -2770,7 +2773,10 @@ nookbridge-format: 1
     expect(stored.data).toBe(native);
   });
 
-  it("refuses a headerless versioned echo whose trailing newline was trimmed", async () => {
+  it("keeps a headerless versioned echo whose trailing newline was trimmed", async () => {
+    // Owner ruling (unbounded writes): a trailing newline is not a content
+    // difference, and refusing the write was a note-size-shaped refusal (a
+    // larger note is more likely to round-trip without its final newline).
     const { adapter, database, note, stored } = setupListNote("task-list");
     const before = readListMarkdown(stored, note);
     const body = before.slice(NOTE_DOCUMENT_MARKDOWN_HEADER.length).replace(/\n$/, "");
@@ -2778,17 +2784,54 @@ nookbridge-format: 1
     expect(body.endsWith("\n")).toBe(false);
     const originalData = stored.data;
 
-    expect(
-      await codeOfAsync(() =>
-        adapter.updateNote({
-          id: NOTE_ID,
-          expectedRevision: revisionToken(NOTE_ID, note.dateEdited),
-          patch: { content: body },
-        }),
-      ),
-    ).toBe("unsupported_content");
-    expect(database.calls.contentUpdate).toHaveLength(0);
+    const result = await adapter.updateNote({
+      id: NOTE_ID,
+      expectedRevision: revisionToken(NOTE_ID, note.dateEdited),
+      patch: { content: body },
+    });
+    expect(result.appliedFields).toEqual(["content"]);
+    expect(database.calls.contentUpdate).toHaveLength(1);
     expect(stored.data).toBe(originalData);
+  });
+
+  it("retains a trimmed headerless echo instead of re-encoding native metadata away", async () => {
+    // Owner ruling: a trailing newline is not a content difference. This pins
+    // the RETENTION branch, not merely the outcome: a titled task list cannot
+    // be re-encoded by the legacy codec without losing its native title, so a
+    // mutation that only treats "exact" as an echo would refuse or rewrite.
+    const binding = {
+      noteId: NOTE_ID,
+      revision: revisionToken(NOTE_ID, 1_700_000_000_000),
+    };
+    const native = serializeNoteDocumentNative(
+      {
+        version: 1,
+        blocks: [
+          {
+            type: "task-list",
+            kind: "task-list",
+            title: "Native title",
+            items: [{ checked: false, inlines: [{ text: "one" }], children: [] }],
+          },
+        ],
+      },
+      { binding },
+    ).data;
+    const { adapter, database, note, stored } = setupRawNote(native);
+    const before = readListMarkdown(stored, note);
+    const body = before.slice(NOTE_DOCUMENT_MARKDOWN_HEADER.length).replace(/\n$/, "");
+    expect(body.endsWith("\n")).toBe(false);
+
+    const result = await adapter.updateNote({
+      id: NOTE_ID,
+      expectedRevision: revisionToken(NOTE_ID, note.dateEdited),
+      patch: { content: body },
+    });
+
+    expect(result.appliedFields).toEqual(["content"]);
+    expect(database.calls.contentUpdate).toHaveLength(1);
+    // Retention wrote back exactly the stored row.
+    expect(stored.data).toBe(native);
   });
 
   it("accepts the full returned body unchanged for a fenced list", async () => {
@@ -3430,86 +3473,6 @@ nookbridge-format: 1
     expect(database.calls.contentUpdate[0]?.ids).toEqual([NOTE_ID]);
   });
 
-  it.each(["tiny", "deep16flat"] as const)(
-    "refuses a legacy update against a ~1 MiB stored row fast, as at base (%s)",
-    async (shape) => {
-      // Write-side size gate: the stored row is never decoded on the main
-      // thread, so the refusal is milliseconds and nothing commits. At
-      // base this was `unsupported_content` in tens of ms; a small
-      // wholesale replacement must not commit after a seconds-long decode.
-      const unit = shape === "tiny" ? "<p>x</p>" : `<p>${"word ".repeat(20)}</p>`;
-      const inner =
-        shape === "tiny" ? unit.repeat(131_072) : `<blockquote>${unit.repeat(9_000)}</blockquote>`;
-      const big = `<div data-type="document">${inner}</div>`;
-      expect(Buffer.byteLength(big, "utf8")).toBeGreaterThan(262_144);
-      const { adapter, database } = setupUpdatable(undefined, big);
-      decodeSpies.decode = 0;
-      decodeSpies.render = 0;
-      const started = Date.now();
-      const code = await codeOfAsync(() =>
-        adapter.updateNote({
-          id: NOTE_ID,
-          expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
-          patch: { content: "hello replacement" },
-        }),
-      );
-      expect(code).toBe("unsupported_content");
-      expect(database.calls.contentUpdate).toHaveLength(0);
-      // Structural: the gate refuses before any decode/render of the row.
-      expect(decodeSpies.decode).toBe(0);
-      expect(decodeSpies.render).toBe(0);
-      expect(Date.now() - started).toBeLessThan(1_000);
-    },
-  );
-
-  it("refuses a versioned update against a ~1 MiB stored row fast, as at base", async () => {
-    const big = `<div data-type="document">${"<p>x</p>".repeat(131_072)}</div>`;
-    const { adapter, database } = setupUpdatable(undefined, big);
-    decodeSpies.decode = 0;
-    decodeSpies.render = 0;
-    const started = Date.now();
-    const code = await codeOfAsync(() =>
-      adapter.updateNote({
-        id: NOTE_ID,
-        expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
-        patch: { content: `${NOTE_DOCUMENT_MARKDOWN_HEADER}\nhello replacement\n` },
-      }),
-    );
-    // Base: the versioned branch's trusted decode failed the document byte
-    // bound, which the adapter reports as `too_large`.
-    expect(code).toBe("too_large");
-    expect(database.calls.contentUpdate).toHaveLength(0);
-    expect(decodeSpies.decode).toBe(0);
-    expect(decodeSpies.render).toBe(0);
-    expect(Date.now() - started).toBeLessThan(1_000);
-  });
-
-  it("still writes a caller-supplied native envelope verbatim over a ~1 MiB stored row", async () => {
-    // The native-verbatim path never decoded the stored row at base (its
-    // decode failure was caught and unused), so the gate skips the decode
-    // block and falls through to the verbatim write, measured by admission.
-    const big = `<div data-type="document">${"<p>x</p>".repeat(131_072)}</div>`;
-    const { adapter, database, codec } = setupUpdatable(undefined, big);
-    const native = '<div data-type="document"><p>native replacement</p></div>';
-    decodeSpies.decode = 0;
-    decodeSpies.render = 0;
-    const started = Date.now();
-    const result = await adapter.updateNote({
-      id: NOTE_ID,
-      patch: { storedContent: { type: "tiptap", data: native } },
-      expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
-    });
-    expect(result.appliedFields).toEqual(["content"]);
-    expect(codec.encodeCalls).toEqual([]);
-    expect(database.calls.contentUpdate).toHaveLength(1);
-    expect(database.calls.contentUpdate[0]?.partial.data).toBe(native);
-    // Structural: the verbatim path must not decode the stored row either
-    // (the step-A decode is skipped above the gate), and must stay fast.
-    expect(decodeSpies.decode).toBe(0);
-    expect(decodeSpies.render).toBe(0);
-    expect(Date.now() - started).toBeLessThan(1_000);
-  });
-
   it("still applies a title-only update over a ~1 MiB stored row", async () => {
     const big = `<div data-type="document">${"<p>x</p>".repeat(131_072)}</div>`;
     const { adapter, database } = setupUpdatable(undefined, big);
@@ -3523,184 +3486,16 @@ nookbridge-format: 1
     expect((await database.contentFindByNoteId(NOTE_ID))!.data).toBe(big);
   });
 
-  it("keeps base answers on a whitespace-only row over the gate, per branch", async () => {
-    // Base (6785bac, probed): legacy commits (its trim guard skipped the
-    // stored decode); versioned, headerless and frontmatter all refuse
-    // `too_large` at the trusted decode's document byte bound. The gate
-    // must reproduce exactly that, with no decode on the refusals.
-    const whitespace = " ".repeat(300_000);
-    const cases: ReadonlyArray<{
-      readonly label: string;
-      readonly patch: { readonly content: string };
-      readonly code?: string;
-    }> = [
-      { label: "legacy", patch: { content: "hello replacement" } },
-      {
-        label: "versioned",
-        patch: { content: `${NOTE_DOCUMENT_MARKDOWN_HEADER}\nhello replacement\n` },
-        code: "too_large",
-      },
-      {
-        label: "headerless",
-        patch: { content: ":::nookbridge list simple-checklist\n- [ ] task\n:::\n" },
-        code: "too_large",
-      },
-      {
-        label: "frontmatter",
-        patch: { content: "---\nnookbridge-format: 1\n---\nhello replacement\n" },
-        code: "too_large",
-      },
-    ];
-    for (const { label, patch, code } of cases) {
-      const { adapter, database } = setupUpdatable(undefined, whitespace);
-      decodeSpies.decode = 0;
-      decodeSpies.render = 0;
-      if (code === undefined) {
-        const result = await adapter.updateNote({
-          id: NOTE_ID,
-          expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
-          patch,
-        });
-        expect(result.appliedFields, label).toEqual(["content"]);
-        expect(database.calls.contentUpdate, label).toHaveLength(1);
-      } else {
-        const actual = await codeOfAsync(() =>
-          adapter.updateNote({
-            id: NOTE_ID,
-            expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
-            patch,
-          }),
-        );
-        expect(actual, label).toBe(code);
-        expect(database.calls.contentUpdate, label).toHaveLength(0);
-        expect(decodeSpies.decode, label).toBe(0);
-        expect(decodeSpies.render, label).toBe(0);
-      }
-    }
-  });
-
-  it("maps edge versioned claims on an over-gate row exactly as base, per branch", async () => {
-    // Review round 3: detection and outcome differ for regex-only
-    // frontmatter claims (frontmatter regex matches, bytes are not the
-    // exact header). Base throws its pre-decode "unsupported format" for
-    // those — `unsupported_content` — while exact-header and headerless
-    // claims reach the trusted decode and refuse `too_large` at the
-    // document byte bound. All cases run on a 300,000-byte whitespace
-    // row (over the gate); refusals must not mutate or decode.
-    const whitespace = " ".repeat(300_000);
-    const cases: ReadonlyArray<{
-      readonly label: string;
-      readonly content: string;
-      readonly code: "unsupported_content" | "too_large" | "ok";
-    }> = [
-      // Regex-only frontmatter claims -> unsupported_content at base.
-      {
-        label: "frontmatter-v2",
-        content: "---\nnookbridge-format: 2\n---\nhello\n",
-        code: "unsupported_content",
-      },
-      {
-        label: "frontmatter-trailing-space",
-        content: "--- \nnookbridge-format: 1\n---\nhello\n",
-        code: "unsupported_content",
-      },
-      {
-        label: "frontmatter-blank-lines",
-        content: "---\n\n\nnookbridge-format: 1\n---\nhello\n",
-        code: "unsupported_content",
-      },
-      {
-        label: "frontmatter-uppercase",
-        content: "---\nNOOKBRIDGE-FORMAT: 1\n---\nhello\n",
-        code: "unsupported_content",
-      },
-      {
-        label: "crlf-header",
-        content: NOTE_DOCUMENT_MARKDOWN_HEADER.replace(/\n/g, "\r\n") + "hello\r\n",
-        code: "unsupported_content",
-      },
-      {
-        label: "crlf-frontmatter",
-        content: "---\r\nnookbridge-format: 1\r\n---\r\nhello\r\n",
-        code: "unsupported_content",
-      },
-      // Exact header and headerless candidates -> too_large at base.
-      {
-        label: "exact-header",
-        content: `${NOTE_DOCUMENT_MARKDOWN_HEADER}\nhello\n`,
-        code: "too_large",
-      },
-      {
-        label: "headerless-candidate",
-        content: ":::nookbridge list simple-checklist\n- [ ] task\n:::\n",
-        code: "too_large",
-      },
-      // Leading whitespace before a header is no claim at all: on a
-      // whitespace row both commits and base take the legacy path.
-      {
-        label: "leading-whitespace-header",
-        content: `  ${NOTE_DOCUMENT_MARKDOWN_HEADER}\nhello\n`,
-        code: "ok",
-      },
-    ];
-    for (const { label, content, code } of cases) {
-      const { adapter, database } = setupUpdatable(undefined, whitespace);
-      decodeSpies.decode = 0;
-      decodeSpies.render = 0;
-      if (code === "ok") {
-        const result = await adapter.updateNote({
-          id: NOTE_ID,
-          expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
-          patch: { content },
-        });
-        expect(result.appliedFields, label).toEqual(["content"]);
-        expect(database.calls.contentUpdate, label).toHaveLength(1);
-      } else {
-        const actual = await codeOfAsync(() =>
-          adapter.updateNote({
-            id: NOTE_ID,
-            expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
-            patch: { content },
-          }),
-        );
-        expect(actual, label).toBe(code);
-        expect(database.calls.contentUpdate, label).toHaveLength(0);
-        expect(decodeSpies.decode, label).toBe(0);
-        expect(decodeSpies.render, label).toBe(0);
-      }
-    }
-  });
-
-  it("gates at exactly 262,145 stored bytes and not at 262,144", async () => {
-    // One byte over the admission bound: legacy refuses
-    // `unsupported_content`, versioned refuses `too_large`, no mutation,
-    // no decode (X1: a gate at +1 would let the legacy update commit).
-    const over = `<p>${"x".repeat(262_145 - 7)}</p>`;
-    expect(Buffer.byteLength(over, "utf8")).toBe(262_145);
-    for (const [patch, code] of [
-      [{ content: "hello replacement" }, "unsupported_content"],
-      [{ content: `${NOTE_DOCUMENT_MARKDOWN_HEADER}\nhello replacement\n` }, "too_large"],
-    ] as const) {
-      const { adapter, database } = setupUpdatable(undefined, over);
-      decodeSpies.decode = 0;
-      decodeSpies.render = 0;
-      const actual = await codeOfAsync(() =>
-        adapter.updateNote({
-          id: NOTE_ID,
-          expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),
-          patch,
-        }),
-      );
-      expect(actual).toBe(code);
-      expect(database.calls.contentUpdate).toHaveLength(0);
-      expect(decodeSpies.decode).toBe(0);
-      expect(decodeSpies.render).toBe(0);
-    }
-    // Exactly at the bound: the gate does not refuse — the ordinary path
-    // runs and the small legacy replacement commits.
-    const at = `<p>${"x".repeat(262_144 - 7)}</p>`;
-    expect(Buffer.byteLength(at, "utf8")).toBe(262_144);
-    const { adapter, database } = setupUpdatable(undefined, at);
+  // Owner ruling (unbounded writes): the stored-row gate is a memory bound at
+  // the write transport ceiling, not a 262,144-byte note-size rule. The tests
+  // that pinned the old threshold (fast refusal at ~1 MiB, branch-by-branch
+  // answers above it, the exact 262,144/262,145 boundary) were removed with
+  // the rule they tested. What remains is the property that matters now: a row
+  // above the retired cap is decoded and the small replacement commits.
+  it("decodes a stored row above the retired admission cap instead of fast-refusing it", async () => {
+    const big = `<div data-type="document">${"<p>x</p>".repeat(131_072)}</div>`;
+    expect(Buffer.byteLength(big, "utf8")).toBeGreaterThan(262_144);
+    const { adapter, database } = setupUpdatable(undefined, big);
     const result = await adapter.updateNote({
       id: NOTE_ID,
       expectedRevision: revisionToken(NOTE_ID, 1_700_000_000_000),

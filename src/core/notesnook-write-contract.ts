@@ -54,6 +54,7 @@ import {
 } from "./note-document-markdown.js";
 import { STORED_CONTENT_BYTES } from "./size-limits.js";
 import { FRAGMENT_BYTES } from "./size-limits.js";
+import { WRITE_TRANSPORT_BYTES } from "./size-limits.js";
 
 // Canonical task-list titles are JSON text, not authored HTML, and the same is
 // true of a preserved block's derived `text`. Parse the whole document before
@@ -200,7 +201,9 @@ export interface Stage4WriteLimits {
 
 /** Frozen, published bounded limits. */
 export const STAGE4_WRITE_LIMITS: Stage4WriteLimits = Object.freeze({
-  maxTitleLength: 256,
+  // Owner ruling: no title-size rule below Notesnook's. The write transport
+  // ceiling is the only bound, and it is a memory bound, not a title rule.
+  maxTitleLength: WRITE_TRANSPORT_BYTES,
   maxContentBytes: STORED_CONTENT_BYTES,
   maxFragmentBytes: FRAGMENT_BYTES,
   maxTags: 16,

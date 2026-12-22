@@ -114,7 +114,7 @@ import {
   type SyncPendingMarker,
 } from "./notesnook-sync-coordinator.js";
 import { withMutex } from "./notesnook-database-mutex.js";
-import { COMPOSITION_RELAY_BYTES, NOTESNOOK_ROW_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
+import { COMPOSITION_RELAY_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
 
 // ---------------------------------------------------------------------------
 // Bounds.
@@ -898,7 +898,10 @@ function copySyncRowBytes(record: Record<string, unknown>): number | undefined {
   }
   if (descriptor === undefined) return undefined;
   if (!Object.prototype.hasOwnProperty.call(descriptor, "value")) fail("invalid_input");
-  const value = requireByteCount(descriptor.value, NOTESNOOK_ROW_BYTES);
+  // Owner ruling (unbounded writes): P is accounting metadata, not a content
+  // rule, so it is no longer measured against the sync server's ceiling here.
+  // A row larger than that ceiling is a legitimate local write.
+  const value = requireByteCount(descriptor.value, Number.MAX_SAFE_INTEGER);
   if (value < 1) fail("invalid_input");
   return value;
 }

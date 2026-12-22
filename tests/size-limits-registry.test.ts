@@ -91,6 +91,7 @@ describe("size limit registry", () => {
     // A change here is a deliberate limit change and belongs in a diff that
     // says so, together with the tests that exercise the new ceiling.
     expect(SIZE_LIMITS).toEqual({
+      WRITE_TRANSPORT_BYTES: 268_435_456,
       OPERATOR_FRAME_BYTES: 65_536,
       RPC_FRAME_BYTES: 65_536,
       RPC_RESPONSE_BYTES: 65_536,
@@ -98,12 +99,12 @@ describe("size limit registry", () => {
       RPC_CONTENT_BYTES: 27_000,
       RPC_QUERY_BYTES: 512,
       RPC_TITLE_BYTES: 256,
-      DOCUMENT_TASK_TITLE_BYTES: 256,
+      DOCUMENT_TASK_TITLE_BYTES: 268_435_456,
       RPC_IDENTIFIER_BYTES: 256,
       RPC_REVISION_BYTES: 64,
       MCP_MESSAGE_BYTES: 65_536,
       MCP_QUERY_BYTES: 512,
-      MCP_STDIO_MAX_BUFFER_BYTES: 33_554_432,
+      MCP_STDIO_MAX_BUFFER_BYTES: 268_435_456,
       MCP_SOCKET_IO_TIMEOUT_MS: 44_000,
       MCP_PAGING_THRESHOLD_BYTES: 65_536,
       MCP_PAGE_BYTES: 32_768,
@@ -118,19 +119,19 @@ describe("size limit registry", () => {
       MCP_PREPARING_MAX_CONCURRENT_FETCHES: 2,
       MCP_PREPARING_MAX_QUEUED_FETCHES: 16,
       MCP_PREPARING_HANDLE_TTL_MS: 3_642_000,
-      STORED_CONTENT_BYTES: 262_144,
+      STORED_CONTENT_BYTES: 268_435_456,
       STORED_CONTENT_READ_BYTES: 4_194_304,
       STAGING_READ_ROW_BYTES: 4_198_400,
-      ADMISSION_ROW_BYTES: 262_144,
+      ADMISSION_ROW_BYTES: 268_435_456,
       NOTESNOOK_ROW_BYTES: 12_533_744,
       NOTESNOOK_ROW_GUARD_BYTES: 4_096,
       NOTESNOOK_ROW_ADMISSION_BYTES: 12_529_648,
       SYNC_ROW_PENDING_BUDGET_BYTES: 67_108_864,
       LEGACY_SYNC_ROW_CHARGE_BYTES: 262_144,
-      REQUEST_BODY_BYTES: 2 * SIZE_LIMITS.ADMISSION_ROW_BYTES,
+      REQUEST_BODY_BYTES: 268_435_456,
       RESPONSE_BODY_BYTES: 2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
-      COMPOSITION_RELAY_BYTES: 262_144,
-      LARGE_BODY_SLOT_BYTES: 8_388_608,
+      COMPOSITION_RELAY_BYTES: 268_435_456,
+      LARGE_BODY_SLOT_BYTES: 268_435_456,
       MAIN_THREAD_ROW_CHARS: 262_144,
       WORKER_ROUTING_CHARS: 32_768,
       CHUNKED_SPAN_TOKENS: 128,
@@ -145,10 +146,10 @@ describe("size limit registry", () => {
       PROJECTION_WORKER_STACK_MB: 8,
       BODY_RECEIVE_TIMEOUT_MS: 30_000,
       NATIVE_DECODE_BYTES: 8_388_608,
-      NATIVE_EMIT_BYTES: 262_144,
-      STORED_TITLE_BYTES: 1_024,
-      FRAGMENT_BYTES: 32_768,
-      MARKDOWN_CODEC_STORED_BYTES: 1_048_576,
+      NATIVE_EMIT_BYTES: 268_435_456,
+      STORED_TITLE_BYTES: 268_435_456,
+      FRAGMENT_BYTES: 268_435_456,
+      MARKDOWN_CODEC_STORED_BYTES: 1_610_612_736,
       CONFLICT_RESOLVE_PAYLOAD_BYTES: 65_536,
       DOCUMENT_BLOCK_BYTES: 8_388_608,
       DOCUMENT_INLINE_BYTES: 8_388_608,
@@ -160,12 +161,12 @@ describe("size limit registry", () => {
       PROJECTION_HTML_BYTES: 4_198_400,
       NOTES_GET_MARKDOWN_BYTES: 262_144,
       NOTES_QUERY_BYTES: 4_194_304,
-      DOCUMENT_MARKDOWN_BYTES: 4_194_304,
-      EDITOR_MARKDOWN_BYTES: 4_194_304,
+      DOCUMENT_MARKDOWN_BYTES: 268_435_456,
+      EDITOR_MARKDOWN_BYTES: 268_435_456,
       NOTES_READ_QUERY_BYTES: 4_194_304,
-      NOTES_UNDO_CONTENT_BYTES: 4_194_304,
-      UNDO_RECORD_BYTES: 65_536,
-      UNDO_TOTAL_BYTES: 8_388_608,
+      NOTES_UNDO_CONTENT_BYTES: 268_435_456,
+      UNDO_RECORD_BYTES: 268_435_456,
+      UNDO_TOTAL_BYTES: 536_870_912,
     });
   });
 
@@ -216,24 +217,16 @@ describe("size limit registry", () => {
   });
 
   it("keeps the invariants that make the caps safe to reason about", () => {
-    // The read threshold must not be tighter than what admission accepts: a row
-    // the write path admitted has to stay openable. Asserted as an ordering, not
-    // an equality, because the two move at different times by design — the read
-    // side can rise first, admission never gets ahead of it.
-    expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
-      SIZE_LIMITS.ADMISSION_ROW_BYTES,
-    );
-    // The inbound contract cap is the entry-point bound and stays at least as
-    // loose as the rule applied to what the path produces.
-    expect(SIZE_LIMITS.STORED_CONTENT_BYTES).toBeGreaterThanOrEqual(
-      SIZE_LIMITS.ADMISSION_ROW_BYTES,
-    );
-    // Keep-both conflict resolution writes a side verbatim, bounded only by the
-    // inbound cap and never through the admission guard, so the read threshold
-    // has to cover the inbound cap as well as admission.
-    expect(SIZE_LIMITS.STORED_CONTENT_READ_BYTES).toBeGreaterThanOrEqual(
-      SIZE_LIMITS.STORED_CONTENT_BYTES,
-    );
+    // Owner ruling (unbounded writes): the write side has one ceiling, the
+    // transport, and it is not a note-size rule. The read threshold is
+    // deliberately allowed to be smaller: the write path must not be capped by
+    // what the read path can open, and the read side is lifted on its own
+    // branch. These are equalities because the write entries are all sized
+    // from the same transport number, not independent rules that happen to
+    // agree.
+    expect(SIZE_LIMITS.ADMISSION_ROW_BYTES).toBe(SIZE_LIMITS.WRITE_TRANSPORT_BYTES);
+    expect(SIZE_LIMITS.STORED_CONTENT_BYTES).toBe(SIZE_LIMITS.WRITE_TRANSPORT_BYTES);
+    expect(SIZE_LIMITS.REQUEST_BODY_BYTES).toBe(SIZE_LIMITS.WRITE_TRANSPORT_BYTES);
     // The content cap has to survive JSON escaping of the whole body plus the
     // rest of the envelope: 2x the body for escaping, and roughly 5 KiB of id,
     // revision, title and tag fields. This is the assertion that fails if the
@@ -241,13 +234,11 @@ describe("size limit registry", () => {
     expect(2 * SIZE_LIMITS.RPC_CONTENT_BYTES + 5_200).toBeLessThanOrEqual(
       SIZE_LIMITS.RPC_FRAME_BYTES,
     );
-    // Wire bodies retain the deliberate 2x projection/escape allowance, and each
-    // direction tracks its own rule: a request body follows admission, a response
-    // body follows the read threshold. Kept as two relationships rather than one
-    // value so the read side can be widened without widening what may be sent.
-    expect(SIZE_LIMITS.REQUEST_BODY_BYTES).toBe(2 * SIZE_LIMITS.ADMISSION_ROW_BYTES);
+    // Each wire direction tracks its own rule: the request body is the write
+    // transport, the response body follows the read threshold. There is no
+    // ordering between them any more; the shared slot takes whichever is
+    // larger.
     expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBe(2 * SIZE_LIMITS.STORED_CONTENT_READ_BYTES);
-    expect(SIZE_LIMITS.RESPONSE_BODY_BYTES).toBeGreaterThanOrEqual(SIZE_LIMITS.REQUEST_BODY_BYTES);
     // The shared slot holds one operation of either direction, so it must be able
     // to hold whichever is larger. Asserted both ways round rather than as an
     // equality with one of them, which is what the old single constant did.
@@ -292,11 +283,10 @@ describe("size limit registry", () => {
     expect(SIZE_LIMITS.STAGING_READ_ROW_BYTES).toBeGreaterThanOrEqual(
       SIZE_LIMITS.STORED_CONTENT_READ_BYTES,
     );
-    // And what the serializer emits, the decoder must be able to open again —
-    // otherwise the bridge writes a document it cannot read back. This is the
-    // property the two entries exist to express, and neither bound against the
-    // read threshold implies it.
-    expect(SIZE_LIMITS.NATIVE_EMIT_BYTES).toBeLessThanOrEqual(SIZE_LIMITS.NATIVE_DECODE_BYTES);
+    // Deliberately not asserted any more: that the write serializer's bound is
+    // below the read decoder's. Owner ruling, the write path is not capped by
+    // the read path; a document larger than today's read decode bound is a
+    // legitimate write, and the read side lifts its own bound on its branch.
     // The codec's guard is looser than the admission rule on purpose: it bounds
     // allocation, and the adapter measures the produced row against admission
     // afterwards. `tests/write-implies-readable.test.ts` proves that
@@ -332,7 +322,8 @@ describe("size limit registry", () => {
     // The legacy charge is fixed at today's admission bound and does not
     // derive from ADMISSION_ROW_BYTES, which rises in later steps.
     expect(SIZE_LIMITS.LEGACY_SYNC_ROW_CHARGE_BYTES).toBe(262_144);
-    expect(SIZE_LIMITS.LEGACY_SYNC_ROW_CHARGE_BYTES).toBe(SIZE_LIMITS.ADMISSION_ROW_BYTES);
+    // Deliberately no longer equal to ADMISSION_ROW_BYTES: the legacy charge is
+    // fixed at the pre-ruling row size and must not rise with the transport.
     // Deliberately not asserted: that a single-frame response can carry a
     // maximum-size stored row. It cannot, which is why a large note is refused
     // `oversize` there rather than returned whole; a protocol-2 body read up to

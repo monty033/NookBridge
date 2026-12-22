@@ -290,12 +290,14 @@ export function normaliseNoteDocumentListKind(value: unknown): NoteListKind {
  *   (T02/T03 own payload handling).
  */
 /**
- * Staging counts for the 4 MiB second step: a 4 MiB row of the smallest
- * blocks (`<p>x</p>`) already holds ~524k top-level blocks, so the counts
- * sit at 2,097,152 (the read bound in bytes over two) — above any count a
- * ≤4 MiB row can tokenise into. The #337 ceiling step replaces them with
- * Notesnook's own limits (the read profile's scheduling budgets, never
- * refusals).
+ * Structural count caps: kept as array-allocation guards.
+ *
+ * These are counts, not byte budgets, and they are shared with the read path,
+ * where the per-list item cap is also the chunked reader's scheduling guard.
+ * They are not the note-size rule: the byte rule is the write transport
+ * (owner ruling), and a document write is measured against it. A pathologically
+ * tiny-block document can still reach a count cap first; that is a structural
+ * guard on an in-memory AST, not a limit on how large a note may be.
  */
 export const MAX_NOTE_DOCUMENT_BLOCKS = 2_097_152;
 export const MAX_NOTE_DOCUMENT_BLOCK_BYTES = DOCUMENT_BLOCK_BYTES;
@@ -304,12 +306,25 @@ export const MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK = 2_097_152;
 export const MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST = 2_097_152;
 export const MAX_NOTE_DOCUMENT_TASK_CHILDREN = 2_097_152;
 /**
- * Staging depth for the 4 MiB second step (owner decision, #337): matches
- * the read-only fallback's own depth cap, so the strict and fallback
- * decoders refuse the same nesting. The #337 ceiling step re-justifies
- * depth against Notesnook's own nesting.
+ * Nesting depth cap.
+ *
+ * A stack-safety bound, not a note-size rule: the validator and the parser
+ * recurse once per level. 512 is far beyond any nesting a note carries while
+ * staying well inside Node's default stack, so it cannot be the reason a real
+ * note is refused.
  */
-export const MAX_NOTE_DOCUMENT_DEPTH = 64;
+/**
+ * Largest node count one snapshot walk of a document may inspect.
+ *
+ * Derived from the document model's block cap with an allowance of sixteen
+ * nodes per block (the block, its arrays, its inline runs and their marks).
+ * Deliberately not derived from the byte transport: the walk counts object
+ * nodes but sums only string bytes, so a graph of many small objects holding
+ * empty strings is tiny in bytes and large in count - which is exactly the
+ * hostile shape this guard exists for.
+ */
+export const MAX_NOTE_DOCUMENT_WALK_NODES = MAX_NOTE_DOCUMENT_BLOCKS * 16;
+export const MAX_NOTE_DOCUMENT_DEPTH = 512;
 export const MAX_NOTE_DOCUMENT_OPAQUE_SENTINEL_BYTES = DOCUMENT_OPAQUE_SENTINEL_BYTES;
 /** Derived readable Markdown is capped per preserved block; see the registry. */
 export const MAX_NOTE_DOCUMENT_OPAQUE_TEXT_BYTES = DOCUMENT_OPAQUE_TEXT_BYTES;

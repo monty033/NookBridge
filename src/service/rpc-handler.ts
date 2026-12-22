@@ -68,6 +68,7 @@ import {
 } from "./rpc-protocol.js";
 import {
   REQUEST_BODY_BYTES,
+  RPC_FRAME_BYTES,
   RESPONSE_BODY_BYTES,
   MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
@@ -792,8 +793,11 @@ function validateRequestStructurally(input: unknown, maxContentBytes: number): S
     if (
       rawTitle === undefined ||
       rawTitle.length === 0 ||
-      rawTitle.length > STAGE5_RPC_LIMITS.maxTitleBytes ||
-      bufferByteLength(rawTitle, "utf8") > STAGE5_RPC_LIMITS.maxTitleBytes ||
+      // Owner ruling: a title is not size-limited below Notesnook. The frame
+      // that carries it is the only bound (a title travels inline, never in a
+      // body), so this is framing, not a title rule.
+      rawTitle.length > RPC_FRAME_BYTES ||
+      bufferByteLength(rawTitle, "utf8") > RPC_FRAME_BYTES ||
       hasControlCharacter(rawTitle) ||
       rawContent === undefined ||
       rawContent.length === 0 ||
@@ -897,7 +901,8 @@ function validateRequestStructurally(input: unknown, maxContentBytes: number): S
       const value = readOwnDataField(rawPatch, key);
       if (value === undefined) return { kind: "err", code: "invalid_request" };
       if (key === "title") {
-        if (!isBoundedRpcText(value, STAGE5_RPC_LIMITS.maxTitleBytes)) {
+        // Framing only: the title travels in the request frame.
+        if (!isBoundedRpcText(value, RPC_FRAME_BYTES)) {
           return { kind: "err", code: "invalid_request" };
         }
       } else if (key === "content") {
@@ -3197,7 +3202,10 @@ function normaliseNoteMetadata(value: unknown): Record<string, unknown> | undefi
     id.length === 0 ||
     title.length === 0 ||
     id.length > STAGE5_RPC_LIMITS.maxIdentifierBytes ||
-    title.length > STAGE5_RPC_LIMITS.maxTitleBytes ||
+    // Owner ruling: a title is bounded by the frame that carries it, never by
+    // a 256-byte rule. This normaliser gates append/update authorization too,
+    // so a note with a longer title must stay addressable.
+    title.length > RPC_FRAME_BYTES ||
     hasControlCharacter(id) ||
     hasControlCharacter(title) ||
     (revision !== undefined && !isRevisionToken(revision))

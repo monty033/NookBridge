@@ -233,13 +233,15 @@ describe("daemon operator write runtime", () => {
     expect(f.state.writes).toBe(0);
   });
 
-  it("refuses a preimage over the 256 KiB operator bound before decoding", async () => {
-    // The operator surface keeps the pre-1 MiB bound (#337 first step):
-    // load() refuses before the inline strict decode.
+  it("accepts a preimage above the retired 256 KiB operator bound", async () => {
+    // Owner ruling (unbounded writes): the stored-row gate is gone. The
+    // operator transport is still single-frame, so the 64 KiB wire bounds an
+    // operator edit in practice, but the runtime no longer refuses the row for
+    // its size and decodes it under the write transport bound.
     const f = await fixture({ native: `<p>${"x".repeat(300_000)}</p>` });
-    await expect(runtime(f).editPreimage({ id: HANDLE }, PEER)).rejects.toMatchObject({
-      code: "service_unavailable",
-    });
+    const preimage = await runtime(f).editPreimage({ id: HANDLE }, PEER);
+    expect(preimage.kind).toBe("preimage");
+    expect(Buffer.byteLength(preimage.markdown, "utf8")).toBeGreaterThan(262_144);
     expect(f.state.writes).toBe(0);
   });
 

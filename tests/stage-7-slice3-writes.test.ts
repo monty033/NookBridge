@@ -426,8 +426,24 @@ describe("rpc protocol — notes.update admission", () => {
     ).toThrow();
   });
 
-  it("rejects an oversize title in the patch", () => {
-    const oversized = "x".repeat(STAGE5_RPC_LIMITS.maxTitleBytes + 1);
+  it("accepts a title above the old 256-byte rule but still refuses one the frame cannot carry", () => {
+    // Owner ruling: a title has no size rule below Notesnook's; the frame is
+    // the only bound.
+    const long = "x".repeat(STAGE5_RPC_LIMITS.maxTitleBytes + 1);
+    expect(() =>
+      parseRpcFrame(
+        encodeFrame({
+          id: "update-long-title",
+          method: "notes.update",
+          params: {
+            id: "note-1",
+            expectedRevision: REVISION_A,
+            patch: { title: long },
+          },
+        }),
+      ),
+    ).not.toThrow();
+    const unframeable = "x".repeat(STAGE5_RPC_LIMITS.maxFrameBytes + 1);
     expect(() =>
       parseRpcFrame(
         encodeFrame({
@@ -436,7 +452,7 @@ describe("rpc protocol — notes.update admission", () => {
           params: {
             id: "note-1",
             expectedRevision: REVISION_A,
-            patch: { title: oversized },
+            patch: { title: unframeable },
           },
         }),
       ),

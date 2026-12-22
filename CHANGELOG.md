@@ -5,6 +5,47 @@ release entries describe the supported boundary at the time of the release.
 
 ## Unreleased
 
+### Changed
+
+- Unbounded writes (owner ruling; supersedes the earlier write-size rulings).
+  NookBridge imposes no note-size limit stricter than Notesnook's own, and the
+  vendored `@notesnook/core` 8.1.3 has none, so every write-side bound that
+  refused content or a title for its size is gone: the 27,000-byte MCP content
+  cap (schemas, zod shapes and the appendable-Markdown gate), the 262,144-byte
+  write admission and stored-row gate, the P admission and pending-budget
+  refusals on the write path, the 1 MiB codec guard as a refusal, the 32,768-byte
+  append fragment cap and the 256-byte title rules. What remains is transport
+  memory, all at `WRITE_TRANSPORT_BYTES` (256 MiB): the MCP stdio buffer, the
+  declared request body, the produced row, the operation record and the editor
+  input. Content above one RPC frame still uses the protocol-2 body path, and
+  time bounds now scale with the byte count (`scaleDeadlineForBytes`) instead of
+  refusing a large write. Behaviour at the Notesnook sync server is unchanged:
+  a row too large to push stays local, and the push batch budget still governs
+  what a sync may upload.
+
+### Performance
+
+- Large writes no longer pay for work whose answer cannot matter. The update
+  path projects the stored row to Markdown only when the caller's text could
+  actually be that projection (an exact first-block pre-test), so a 1 MiB
+  update fell from 9.3 s to 2.2 s through nook-mcp, an 8 MiB update from 34 s
+  to 18.6 s and a 32 MiB update from 139 s to 84 s (one process, real core).
+  The per-block Markdown round-trip probe the native decoder runs for every
+  block is skipped for plain paragraph and heading text, which the grammar
+  represents by construction (1 MiB decode 1.6 s -> 0.4 s). A headerless echo
+  whose final newline was trimmed is retained instead of refused: a trailing
+  newline is not a content difference and the refusal was size-shaped. The
+  Markdown parser's inline 200,000-node walk caps now read the write
+  transport, so a multi-megabyte versioned document is no longer refused as
+  `oversize_document`. The socket body is copied with a typed-array
+  constructor instead of `Uint8Array.from`, which iterated every byte and
+  could exhaust the heap.
+- The measured main-thread block is still the whole write: a 1 MiB update
+  blocks ~2 s, an 8 MiB update ~18 s and a 32 MiB update ~70-85 s, and a small
+  `notesnook_status` issued during them answered in 56-252 ms (1 MiB),
+  0.3-18.2 s (8 MiB) and 1.2-11.4 s (32 MiB). Moving the remaining
+  proportional work off the main thread is still open.
+
 ### Added
 
 - The second #337 read-bound step: a negotiated read may now return a stored

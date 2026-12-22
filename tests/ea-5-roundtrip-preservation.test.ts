@@ -206,7 +206,10 @@ describe("EA-5: preserve native blocks the Markdown codec cannot represent", () 
       const fresh = (await import("../src/core/note-document-native.js")) as typeof NativeModule;
       let failure: unknown;
       try {
-        fresh.decodeNoteDocumentNative(envelope("<p>plain</p>"), BINDING);
+        // A marked paragraph: plain text takes the decoder's cheap
+        // representable-by-construction path, so it would never call the
+        // serializer this test sabotages.
+        fresh.decodeNoteDocumentNative(envelope("<p><strong>plain</strong></p>"), BINDING);
       } catch (error) {
         failure = error;
       }
