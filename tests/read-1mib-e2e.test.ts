@@ -309,6 +309,9 @@ describe("4 MiB read end to end (real daemon, real proxy, real worker)", () => {
     expect(Buffer.byteLength(BIG4_DATA, "utf8")).toBeLessThanOrEqual(4_194_304);
     const counts = { project: 0, chunked: 0 };
     const { socketPath } = await fixture({
+      // The default 10 s request bound is an abuse bound, not this path's budget:
+      // the parallel suite must not starve a deliberate 4 MiB projection.
+      requestTimeoutMs: 60_000,
       snapshot: async (id: string) => ({ metadata: metadata(id), content: BIG4_ENVELOPE }),
       projectionWorker: realWorkerPort(counts),
     });
