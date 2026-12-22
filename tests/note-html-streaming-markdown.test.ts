@@ -91,6 +91,27 @@ describe("streaming HTML to Markdown", () => {
     expect(handle.take()).toBe(whole);
   });
 
+  it("never splits a surrogate pair at a flush boundary", () => {
+    const emoji = "\u{1F600}";
+    // Odd and even prefixes shift where the 65,536-code-unit flush lands.
+    for (const prefix of ["a", "ab", "abc"]) {
+      const markdown = noteHtmlStreamingMarkdown(`<p>${prefix}${emoji.repeat(40_000)}</p>`);
+      expect(markdown, prefix).not.toContain("\uFFFD");
+      expect(markdown, prefix).toBe(`${prefix}${emoji.repeat(40_000)}`);
+    }
+  });
+
+  it.each([
+    ["entity forms", "<pre>&#x000060;&#x000060;&#x000060;</pre>", 3],
+    ["a close tag in an attribute", '<pre data-x="</pre>">````</pre>', 4],
+    ["a close tag in a comment", "<pre><!-- </pre> -->````</pre>", 4],
+  ])("fences %s from the decoded content", (_name, html, longest) => {
+    const markdown = noteHtmlStreamingMarkdown(html);
+    const fence = markdown.split("\n")[0]!;
+    expect(fence).toMatch(/^`+$/);
+    expect(fence.length).toBeGreaterThan(longest);
+  });
+
   it("chooses each code fence from its own block, not the document", () => {
     // 200k backticks in prose must not lengthen the fence of a plain <pre>.
     const html = `<p>${"&#96;".repeat(200_000)}</p><pre>x</pre>`;
