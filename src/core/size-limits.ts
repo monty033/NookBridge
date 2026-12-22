@@ -518,7 +518,7 @@ export const CHUNKED_READ_DEADLINE_MS = 30_000;
  * forbids. The streaming fallback is far faster than this; the allowance exists
  * so the structured path gets a fair chance at any size.
  */
-export const READ_DEADLINE_PER_MIB_MS = 10_000;
+export const READ_DEADLINE_PER_MIB_MS = 20_000;
 
 /**
  * The size-scaled whole-read budget for a row of `bytes` stored bytes.

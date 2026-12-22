@@ -503,10 +503,10 @@ describe("negotiated timeout derivation", () => {
     const { negotiatedRequestTimeoutMs } = await import("../src/service/nookd-server.js");
     // A small offer keeps the base budget; a larger offer scales it, and an
     // operator-configured larger timeout is never overridden down.
-    expect(negotiatedRequestTimeoutMs(10_000, 1_048_576)).toBe(62_000);
-    expect(negotiatedRequestTimeoutMs(42_000, 1_048_576)).toBe(62_000);
+    expect(negotiatedRequestTimeoutMs(10_000, 1_048_576)).toBe(82_000);
+    expect(negotiatedRequestTimeoutMs(42_000, 1_048_576)).toBe(82_000);
     expect(negotiatedRequestTimeoutMs(90_000, 1_048_576)).toBe(90_000);
-    expect(negotiatedRequestTimeoutMs(10_000, 16_777_216)).toBeGreaterThan(62_000);
+    expect(negotiatedRequestTimeoutMs(10_000, 16_777_216)).toBeGreaterThan(82_000);
   });
 
   it("extendTo never shortens a longer custom deadline", async () => {
