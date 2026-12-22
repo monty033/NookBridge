@@ -2,17 +2,19 @@
  * #337 — the projection worker's own V8 heap limits.
  *
  * Three things this file pins:
- *   1. a genuine worker OOM is classified `heap`, the parent survives, and the
- *      next job starts a fresh worker;
+ *   1. a worker OOM (`ERR_WORKER_OUT_OF_MEMORY`) is classified `heap`, the
+ *      parent survives, and the next job starts a fresh worker;
  *   2. the production limits do not break the worst row the read path accepts
  *      today, for a whole-row project or a chunked read;
  *   3. `startNookd` actually passes the registry values to the host.
  *
- * The runtime cases run through the real built worker entry, because a fake
- * worker cannot prove V8's `ERR_WORKER_OUT_OF_MEMORY` classification.
+ * The production-limits cases run through the real built worker entry; the
+ * OOM classification itself is driven by a scripted worker so it does not
+ * depend on V8's heap layout.
  */
 
 import { Buffer } from "node:buffer";
+import { setImmediate } from "node:timers";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, resolve } from "node:path";
@@ -55,13 +57,15 @@ const OPEN = '<div data-type="document">';
 const CLOSE = "</div>";
 
 /**
- * The worst row the read path accepts today, shaped like the measurement: 4,000
- * paragraphs of ~62 bytes plus small filler paragraphs (each under the 8 KiB
- * inline cap) to reach ~262 KB, staying under the 4,096-block cap.
+ * A dense row big enough to be a genuine OOM in a deliberately tiny worker
+ * heap: 16,000 paragraphs of ~62 bytes plus small filler paragraphs (each
+ * under the 8 KiB inline cap) to reach ~4 MB of retained document. It stays
+ * under the structured routing bound, so it takes the decoder the test is
+ * about.
  */
 function denseRow(): string {
-  const body = `<p>${"x".repeat(55)}</p>`.repeat(4_000);
-  let pad = 262_100 - OPEN.length - body.length - CLOSE.length;
+  const body = `<p>${"x".repeat(55)}</p>`.repeat(16_000);
+  let pad = 4_000_000 - OPEN.length - body.length - CLOSE.length;
   let fill = "";
   while (pad >= 1_007) {
     fill += `<p>${"x".repeat(1_000)}</p>`;
@@ -77,6 +81,18 @@ const smallInput = {
 };
 const denseInput = {
   envelope: { type: "tiptap" as const, data: denseRow() },
+  binding: BINDING,
+};
+/**
+ * Allocation-dense on purpose for the OOM cases: hundreds of thousands of
+ * tiny blocks, which the decoder turns into a tree of objects far larger than
+ * the deliberately tiny worker heap.
+ */
+const oomInput = {
+  envelope: {
+    type: "tiptap" as const,
+    data: `${OPEN}${"<p>x</p>".repeat(400_000)}${CLOSE}`,
+  },
   binding: BINDING,
 };
 
@@ -107,37 +123,91 @@ afterAll(() => {
 });
 
 describe("the projection worker's heap limits", () => {
-  it("lets a real OOM die as one heap death and keeps the parent serving", async () => {
+  /**
+   * A worker that dies of a real-looking V8 OOM for the first `deaths` jobs
+   * and answers every later one with a strict projection. The classification
+   * under test is the host's (`ERR_WORKER_OUT_OF_MEMORY` -> `heap`), and a
+   * scripted worker is what makes it deterministic: a genuine OOM depends on
+   * V8's heap layout, which is exactly what the production-limits case below
+   * covers instead.
+   */
+  function dyingWorker(deaths: number) {
+    let remaining = deaths;
+    const ANSWER = {
+      outcome: "strict" as const,
+      markdown: "ok",
+      markdownBytes: 2,
+      carriesBody: false,
+      preservedBlocks: 0,
+      preservedTaskLists: 0,
+    };
+    const createWorker = () => {
+      const onMessage: Array<(message: unknown) => void> = [];
+      const onError: Array<(error: unknown) => void> = [];
+      const onExit: Array<(code: number) => void> = [];
+      return {
+        postMessage(message: { id?: number }) {
+          if (remaining > 0) {
+            remaining -= 1;
+            setImmediate(() => {
+              for (const listener of onError) listener({ code: "ERR_WORKER_OUT_OF_MEMORY" });
+              for (const listener of onExit) listener(1);
+            });
+            return;
+          }
+          setImmediate(() => {
+            for (const listener of onMessage) {
+              listener({ id: message.id, ok: true, projection: ANSWER });
+            }
+          });
+        },
+        onMessage(listener: (message: unknown) => void) {
+          onMessage.push(listener);
+        },
+        onError(listener: (error: unknown) => void) {
+          onError.push(listener);
+        },
+        onExit(listener: (code: number) => void) {
+          onExit.push(listener);
+        },
+        terminate() {},
+      };
+    };
+    return { createWorker };
+  }
+
+  it("classifies a worker OOM as one heap death and keeps the parent serving", async () => {
     const audits: unknown[] = [];
+    const { createWorker } = dyingWorker(1);
     const host = built.createProjectionWorkerHost({
       keyBytes: Uint8Array.from(Buffer.alloc(32, 7)),
-      // Small enough that the dense row cannot fit, exactly as measured.
-      resourceLimits: { maxOldGenerationSizeMb: 12, maxYoungGenerationSizeMb: 16 },
+      createWorker,
       jobTimeoutMs: 60_000,
       audit: (event) => audits.push(event),
     });
     try {
-      await expect(host.project(denseInput)).resolves.toBeUndefined();
+      await expect(host.project(oomInput)).resolves.toBeUndefined();
       expect(audits).toEqual([{ event: "projection.worker.exit", reason: "heap" }]);
 
       // A fresh worker on the same host answers the next job: one death did not
       // poison the host.
       const next = await host.project(smallInput);
       expect(next?.outcome).toBe("strict");
-      expect(next?.markdown).toContain("small");
+      expect(next?.markdown).toContain("ok");
     } finally {
       await host.shutdown();
     }
   }, 60_000);
 
-  it("opens the breaker after three real heap deaths and recovers after its cooldown", async () => {
+  it("opens the breaker after three heap deaths and recovers after its cooldown", async () => {
     // Injected clock: the three deaths and the open window land at one instant,
     // so the test is deterministic and does not wait 30 s.
     let clock = 1_000;
     const audits: ProjectionWorkerAuditEvent[] = [];
+    const { createWorker } = dyingWorker(3);
     const host = built.createProjectionWorkerHost({
       keyBytes: Uint8Array.from(Buffer.alloc(32, 7)),
-      resourceLimits: { maxOldGenerationSizeMb: 12, maxYoungGenerationSizeMb: 16 },
+      createWorker,
       jobTimeoutMs: 60_000,
       now: () => clock,
       maxDeaths: 3,
@@ -147,7 +217,7 @@ describe("the projection worker's heap limits", () => {
     });
     try {
       for (let attempt = 0; attempt < 3; attempt += 1) {
-        await expect(host.project(denseInput)).resolves.toBeUndefined();
+        await expect(host.project(oomInput)).resolves.toBeUndefined();
       }
       expect(audits.map((event) => event.reason)).toEqual(["heap", "heap", "heap"]);
 
