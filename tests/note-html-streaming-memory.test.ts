@@ -41,11 +41,11 @@ describe("streaming fallback memory", () => {
     rmSync(OUT, { recursive: true, force: true });
   });
 
-  it("retains at most about twice the output at 16 MiB of output", () => {
+  /** Retained heap and output bytes of one projection, measured in a child. */
+  function measure(htmlExpression: string): { heapUsed: number; outputBytes: number } {
     const script = `
       import { noteHtmlStreamingMarkdown } from ${JSON.stringify(`file://${MODULE}`)};
-      const target = 16 * 1024 * 1024;
-      const html = "<div data-type=\\"document\\"><p>" + "*_[]\\\\\`~|".repeat(Math.floor(target / 8)) + "</p></div>";
+      const html = ${htmlExpression};
       const markdown = noteHtmlStreamingMarkdown(html);
       const outputBytes = Buffer.byteLength(markdown, "utf8");
       globalThis.gc();
@@ -57,13 +57,24 @@ describe("streaming fallback memory", () => {
       ["--expose-gc", "--max-old-space-size=2048", "--input-type=module", "-e", script],
       { encoding: "utf8", timeout: 300_000 },
     );
-    const { heapUsed, outputBytes } = JSON.parse(output) as {
-      heapUsed: number;
-      outputBytes: number;
-    };
+    return JSON.parse(output) as { heapUsed: number; outputBytes: number };
+  }
+
+  it("retains at most about twice the output at 16 MiB of escaped text", () => {
+    const { heapUsed, outputBytes } = measure(
+      `"<div data-type=\\"document\\"><p>" + "*_[]\\\\\`~|".repeat(Math.floor((16 * 1024 * 1024) / 8)) + "</p></div>"`,
+    );
     expect(outputBytes).toBeGreaterThan(16 * 1024 * 1024);
     // The input, the retained output and the renderer's buffer: bounded by the
     // output, never by a rope per escaped character.
+    expect(heapUsed).toBeLessThanOrEqual(2.0 * outputBytes + 16 * 1024 * 1024);
+  }, 600_000);
+
+  it("retains at most about twice the output for one 16 MiB code block", () => {
+    const { heapUsed, outputBytes } = measure(
+      `"<div data-type=\\"document\\"><pre>" + "x".repeat(16 * 1024 * 1024) + "</pre></div>"`,
+    );
+    expect(outputBytes).toBeGreaterThan(16 * 1024 * 1024);
     expect(heapUsed).toBeLessThanOrEqual(2.0 * outputBytes + 16 * 1024 * 1024);
   }, 600_000);
 });

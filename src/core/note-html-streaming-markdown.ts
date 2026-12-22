@@ -102,21 +102,6 @@ function isLinkableHref(href: string): boolean {
   return /^nn:\/\//i.test(href) && !/^nn:\/\/[^/?#]*@/i.test(href);
 }
 
-/** Longest run of backticks in a string. */
-function longestBacktickRun(value: string): number {
-  let run = 0;
-  let longest = 0;
-  for (let at = 0; at < value.length; at += 1) {
-    if (value.charCodeAt(at) === 0x60) {
-      run += 1;
-      if (run > longest) longest = run;
-    } else {
-      run = 0;
-    }
-  }
-  return longest;
-}
-
 /** The streaming renderer, driven by the tokenizer's events. */
 class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
   private readonly encoder = new TextEncoder();
@@ -139,8 +124,15 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
   private listStack: { ordered: boolean; index: number }[] = [];
   private pendingMarker: string | undefined;
   private preDepth = 0;
-  /** The decoded text of the open `<pre>`, bounded by that block. */
-  private preText: string | undefined = undefined;
+  /**
+   * The decoded text of the open `<pre>`, one array entry per tokenizer text
+   * event. An array, not `+=`: appending built a cons-string rope for the whole
+   * block. Joined once at the close.
+   */
+  private prePieces: string[] | undefined = undefined;
+  /** Backtick run at the end of the buffered text so far, and the longest run. */
+  private preRun = 0;
+  private preLongestRun = 0;
   private tableDepth = 0;
   private cellIndex = 0;
   private rowIndex = 0;
@@ -239,7 +231,9 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
       case "pre":
         this.stack.push({ tag, kind: "pre" });
         this.blockBreak();
-        this.preText = "";
+        this.prePieces = [];
+        this.preRun = 0;
+        this.preLongestRun = 0;
         this.preDepth += 1;
         return;
       case "code": {
@@ -317,7 +311,17 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
   text(value: string, _startOffset: number): void {
     if (this.preDepth > 0) {
       // Literal code: kept for this block only, then fenced and emitted.
-      this.preText = (this.preText ?? "") + value;
+      this.prePieces!.push(value);
+      // Track the longest backtick run across piece boundaries as it arrives,
+      // so the fence never needs a second pass over the joined block.
+      for (let at = 0; at < value.length; at += 1) {
+        if (value.charCodeAt(at) === 0x60) {
+          this.preRun += 1;
+          if (this.preRun > this.preLongestRun) this.preLongestRun = this.preRun;
+        } else {
+          this.preRun = 0;
+        }
+      }
       return;
     }
     // Cells use the same inline path; a cell's close clears the held space so
@@ -369,12 +373,12 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
         this.rowIndex += 1;
         return;
       case "pre": {
-        const content = this.preText ?? "";
-        this.preText = undefined;
+        const content = this.prePieces?.join("") ?? "";
+        this.prePieces = undefined;
         this.preDepth = Math.max(0, this.preDepth - 1);
         // The fence is chosen from the decoded content itself, so it is longer
         // than any backtick run the rendered block can contain.
-        const fence = "`".repeat(Math.max(3, longestBacktickRun(content) + 1));
+        const fence = "`".repeat(Math.max(3, this.preLongestRun + 1));
         this.writeRaw(fence);
         this.appendVerbatim(
           `\n${content}${content.length > 0 && !content.endsWith("\n") ? "\n" : ""}`,
