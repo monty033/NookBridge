@@ -428,8 +428,11 @@ describe("rpc protocol — notes.update admission", () => {
 
   it("accepts a title above the old 256-byte rule but still refuses one the frame cannot carry", () => {
     // Owner ruling: a title has no size rule below Notesnook's; the frame is
-    // the only bound.
-    const long = "x".repeat(STAGE5_RPC_LIMITS.maxTitleBytes + 1);
+    // the only bound. `maxTitleBytes` IS the frame, so a title of that length
+    // cannot ride in it beside the rest of the envelope: the largest title a
+    // frame can carry is below it. This one is far above the retired 256-byte
+    // rule and still comfortably framed.
+    const long = "x".repeat(STAGE5_RPC_LIMITS.maxContentBytes);
     expect(() =>
       parseRpcFrame(
         encodeFrame({

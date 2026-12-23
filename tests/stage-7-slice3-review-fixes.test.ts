@@ -24,13 +24,15 @@ describe("Stage 7 Slice 3 review regressions", () => {
 
   // Owner ruling (unbounded writes): these are accounting counts, so a value
   // above the old inline cap is accepted. The old test pinned the refusal.
+  // A title is bounded only by the frame that carries it, so its byte count is
+  // accepted at that bound and refused one byte above it.
   it.each([
     [
       "create",
       {
         kind: "create",
         id: "note-1",
-        titleBytes: STAGE5_RPC_LIMITS.maxTitleBytes + 1,
+        titleBytes: STAGE5_RPC_LIMITS.maxTitleBytes,
         contentBytes: 1,
       },
     ],
@@ -59,6 +61,23 @@ describe("Stage 7 Slice 3 review regressions", () => {
         id: "rpc-1",
         ok: true,
         result: { kind: "create", id: "note-1", titleBytes: -1, contentBytes: 1 },
+      }),
+    ).toThrow();
+  });
+
+  it("still rejects a title byte count the frame cannot carry", () => {
+    // The bound is framing, not a title rule: one byte over the frame is the
+    // most a title could ever be refused for.
+    expect(() =>
+      serializeRpcResponse({
+        id: "rpc-1",
+        ok: true,
+        result: {
+          kind: "create",
+          id: "note-1",
+          titleBytes: STAGE5_RPC_LIMITS.maxTitleBytes + 1,
+          contentBytes: 1,
+        },
       }),
     ).toThrow();
   });

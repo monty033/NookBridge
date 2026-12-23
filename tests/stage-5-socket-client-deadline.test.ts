@@ -100,9 +100,14 @@ describe("R9a — whole-operation deadline", () => {
       })
       .catch(() => undefined);
 
-    await vi.advanceTimersByTimeAsync(999);
+    // The deadline's own timer runs on the fake clock, but RequestDeadline
+    // measures elapsed time with node:perf_hooks, which these fake timers do
+    // not replace: real time spent between arming and extending shortens the
+    // timer. A 1 ms boundary therefore races a loaded machine; check well
+    // inside the deadline and well past it instead.
+    await vi.advanceTimersByTimeAsync(900);
     expect(settled).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(200);
     expect(settled).toBe(true);
     await expect(pending).resolves.toEqual({ ok: false, code: "service_unavailable" });
     expect(fake.destroyCount).toBeGreaterThan(0);
@@ -161,9 +166,10 @@ describe("R9a — whole-operation deadline", () => {
       })
       .catch(() => undefined);
 
-    await vi.advanceTimersByTimeAsync(999);
+    // Same mixed-clock margin as above: 100 ms inside, 100 ms past.
+    await vi.advanceTimersByTimeAsync(900);
     expect(settled).toBe(false);
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(200);
     expect(settled).toBe(true);
     await expect(pending).resolves.toEqual({ ok: false, code: "service_unavailable" });
     expect(fake.destroyCount).toBeGreaterThan(0);
