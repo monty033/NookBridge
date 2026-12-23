@@ -302,10 +302,7 @@ describe("T02 deterministic Markdown interchange", () => {
     // bound below.
     // One 5 MiB paragraph: above the old 4 MiB input bound and a valid shape.
     expect(parse(md("a".repeat(5 * 1024 * 1024))).blocks.length).toBe(1);
-    rejects(
-      () => parse(md("é".repeat(MAX_NOTE_DOCUMENT_INLINE_BYTES / 2 + 1))),
-      "oversize_inline",
-    );
+    rejects(() => parse(md("é".repeat(MAX_NOTE_DOCUMENT_INLINE_BYTES / 2 + 1))), "oversize_inline");
     // The block and list-item counts are above anything the Markdown input
     // bound can carry (the smallest unit is eight bytes), so their over-cap
     // cases are unreachable from this parser; the depth case below exercises
