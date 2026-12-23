@@ -140,7 +140,14 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
   /** Last character appended, for whitespace de-duplication at boundaries. */
   private lastChar = "";
   private readonly outputLimit: number | undefined;
-  /** One buffer per open inline `<code>`: its literal content, then its fence. */
+  /**
+   * Nesting depth of the open inline `<code>` elements outside a `<pre>`.
+   *
+   * One buffer belongs to the outermost span: a `<code>` opened inside
+   * another joins its text, and only the outermost close picks the fence.
+   */
+  private codeDepth = 0;
+  /** The outermost open inline `<code>`'s literal content, then its fence. */
   private readonly codeBuffers: string[] = [];
 
   constructor(options: { readonly outputLimit?: number } = {}) {
@@ -153,6 +160,13 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
     if (this.preDepth > 0 && tag !== "pre") {
       // Inside a code block everything is literal; only the nesting is tracked
       // so the matching close pops the right context.
+      this.stack.push({ tag, kind: "transparent" });
+      return;
+    }
+    if (this.codeDepth > 0 && tag !== "code") {
+      // The same rule inside an inline code span: its text is literal and
+      // buffered until the span closes, so a nested element must not write
+      // markers (or a block) ahead of text that came before it.
       this.stack.push({ tag, kind: "transparent" });
       return;
     }
@@ -244,9 +258,14 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
       case "code": {
         this.stack.push({ tag, kind: "code" });
         if (this.preDepth === 0) {
-          // The space before the span belongs before it, not inside it.
-          this.flushPendingSpace();
-          this.codeBuffers.push("");
+          this.codeDepth += 1;
+          // One span, one buffer, one fence: a nested <code> joins the outer
+          // span instead of starting its own.
+          if (this.codeDepth === 1) {
+            // The space before the span belongs before it, not inside it.
+            this.flushPendingSpace();
+            this.codeBuffers.push("");
+          }
         }
         return;
       }
@@ -397,7 +416,12 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
         return;
       }
       case "code":
-        if (this.preDepth === 0) this.emitCodeSpan();
+        if (this.preDepth === 0) {
+          // Only the outermost close ends the span; a nested close leaves the
+          // buffered text and the fence decision to it.
+          this.codeDepth = Math.max(0, this.codeDepth - 1);
+          if (this.codeDepth === 0) this.emitCodeSpan();
+        }
         return;
       case "link":
         if (context.href !== undefined) {
@@ -444,8 +468,9 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
    * (`**bold **`).
    */
   private writeInlineText(value: string): void {
-    if (this.codeBuffers.length > 0) {
-      // Inline code is literal: kept until its close can choose a fence.
+    if (this.codeDepth > 0) {
+      // Inline code is literal: kept until the outermost close can choose a
+      // fence. The buffer exists for as long as the depth is positive.
       this.codeBuffers[this.codeBuffers.length - 1] += value;
       return;
     }

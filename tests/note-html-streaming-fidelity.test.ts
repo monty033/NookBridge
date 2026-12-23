@@ -262,6 +262,16 @@ describe("streaming fallback text fidelity", () => {
     ["triple-nested pre", "<pre>a<pre>b<pre>c</pre>d</pre>e</pre>"],
     ["unmatched pre close", "<pre>a</pre></pre>"],
     ["unclosed pre with backticks", "<pre>a ```` b"],
+    ["nested code", "<code>a<code>b</code>c</code>"],
+    ["triple-nested code", "<code>a<code>b<code>c</code>d</code>e</code>"],
+    ["nested code with backticks", "<code>a<code>`b`</code>c</code>"],
+    // No flanking text outside the nested pre: a block boundary inside a code
+    // span makes the source-text oracle insert a word separator, while a code
+    // span keeps the text literal. The ordering case (text on both sides) is
+    // asserted exactly in note-html-streaming-markdown.test.ts.
+    ["code inside pre inside code", "<code><pre>abc</pre></code>"],
+    ["unmatched code close", "<code>a</code></code>"],
+    ["unclosed code", "<code>a `b"],
     ["script and style", "<p>kept</p><script>hidden()</script><style>.x{}</style>"],
     ["malformed nesting", "<p>alpha<div>beta<span>gamma</p>delta</span>epsilon"],
     ["unicode", "<p>déjà 日本語 😀 <b>gras</b> fin</p>"],

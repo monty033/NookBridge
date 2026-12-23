@@ -155,6 +155,42 @@ describe("streaming HTML to Markdown", () => {
     expect(fence.length).toBeGreaterThan(longestBacktickRun(content));
   });
 
+  /** The whole answer as one inline code span: its fence and content. */
+  function onlyCodeSpan(markdown: string): { fence: string; content: string } {
+    const match = /^(`+)([\s\S]*)\1$/.exec(markdown);
+    expect(match, markdown).not.toBeNull();
+    return { fence: match![1]!, content: match![2]! };
+  }
+
+  // A <code> opened inside another belongs to the outer span: one buffer,
+  // one fence at the outermost close, and inner text joins in document order.
+  it.each([
+    ["a nested code", "<code>a<code>b</code>c</code>", "abc"],
+    ["triple nesting", "<code>a<code>b<code>c</code>d</code>e</code>", "abcde"],
+    ["nested code with backticks", "<code>a<code>`b`</code>c</code>", "a`b`c"],
+    ["code inside pre inside code", "<code>a<pre>b<code>c</code>d</pre>e</code>", "abcde"],
+    ["an unmatched close", "<code>a</code></code>", "a"],
+    ["an unclosed code", "<code>a `b", "a `b"],
+  ])("keeps %s as one span", (_name, html, text) => {
+    const markdown = noteHtmlStreamingMarkdown(html);
+    const { fence, content } = onlyCodeSpan(markdown);
+    expect(content).toBe(text);
+    expect(fence.length).toBeGreaterThan(longestBacktickRun(content));
+  });
+
+  it("loses no text of a nested table", () => {
+    const markdown = noteHtmlStreamingMarkdown(
+      "<table><tr><td>a<table><tr><td>b</td></tr></table>c</td><td>d</td></tr></table>",
+    );
+    // Separator rows may be imperfect under nesting; the text may not be lost
+    // or reordered.
+    const positions = ["a", "b", "c", "d"].map((word) => markdown.indexOf(word));
+    for (const [index, position] of positions.entries()) {
+      expect(position, `word ${index}`).toBeGreaterThanOrEqual(0);
+      if (index > 0) expect(position).toBeGreaterThan(positions[index - 1]!);
+    }
+  });
+
   it("reads a deeply nested body iteratively", () => {
     const depth = 2_000;
     const html = `${"<div>".repeat(depth)}<p>deep</p>${"</div>".repeat(depth)}`;
