@@ -82,7 +82,7 @@ describe("streaming HTML to Markdown", () => {
   }, 120_000);
 
   it("gives the same answer sliced as whole", () => {
-    const html = `<div>${"<blockquote><p>a b</p><ul><li><p>c</p></li></ul></blockquote>".repeat(50)}</div>`;
+    const html = `<div>${"<blockquote><p>a b</p><ul><li><p>c</p></li></ul></blockquote><pre>a<pre>b</pre>c</pre>".repeat(50)}</div>`;
     const whole = noteHtmlStreamingMarkdown(html);
     const handle = startStreamingMarkdown(html);
     while (!handle.step(7)) {
@@ -120,6 +120,39 @@ describe("streaming HTML to Markdown", () => {
     for (const run of markdown.match(/`+/g) ?? []) {
       expect(run.length, run).toBeLessThanOrEqual(4);
     }
+  });
+
+  /** The first fenced block: its fence line, and the content between fences. */
+  function firstFencedBlock(markdown: string): { fence: string; content: string } {
+    const lines = markdown.split("\n");
+    const openAt = lines.findIndex((line) => /^`{3,}$/.test(line));
+    expect(openAt, markdown).toBeGreaterThanOrEqual(0);
+    const fence = lines[openAt]!;
+    const closeAt = lines.indexOf(fence, openAt + 1);
+    expect(closeAt, markdown).toBeGreaterThan(openAt);
+    return { fence, content: lines.slice(openAt + 1, closeAt).join("\n") };
+  }
+
+  function longestBacktickRun(value: string): number {
+    return Math.max(0, ...(value.match(/`+/g) ?? []).map((run) => run.length));
+  }
+
+  // A <pre> opened inside another belongs to the outer block: nesting must
+  // never lose the buffer or the text, only the outermost close decides the
+  // fence, an unmatched close is harmless, and an unclosed pre still emits.
+  it.each([
+    ["a nested pre", "<pre>a<pre>b</pre>c</pre>", "abc"],
+    ["a pre nested at the start", "<pre><pre>x</pre>y</pre>", "xy"],
+    ["a nested pre inside code", "<pre><code>a<pre>b</pre>c</code></pre>", "abc"],
+    ["triple nesting", "<pre>a<pre>b<pre>c</pre>d</pre>e</pre>", "abcde"],
+    ["an unmatched close", "<pre>a</pre></pre>", "a"],
+    ["an unclosed pre with backticks", "<pre>a ```` b", "a ```` b"],
+  ])("fences %s as one block", (_name, html, text) => {
+    const markdown = noteHtmlStreamingMarkdown(html);
+    const { fence, content } = firstFencedBlock(markdown);
+    expect(content).toBe(text);
+    // The fence is longer than any backtick run inside the block.
+    expect(fence.length).toBeGreaterThan(longestBacktickRun(content));
   });
 
   it("reads a deeply nested body iteratively", () => {

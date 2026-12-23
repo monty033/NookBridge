@@ -230,11 +230,16 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
         return;
       case "pre":
         this.stack.push({ tag, kind: "pre" });
-        this.blockBreak();
-        this.prePieces = [];
-        this.preRun = 0;
-        this.preLongestRun = 0;
         this.preDepth += 1;
+        // One block, one buffer, one fence: a <pre> opened inside another is
+        // part of the outer block, so it must not reset the text gathered so
+        // far (the inner close would then leave the outer with no buffer).
+        if (this.preDepth === 1) {
+          this.blockBreak();
+          this.prePieces = [];
+          this.preRun = 0;
+          this.preLongestRun = 0;
+        }
         return;
       case "code": {
         this.stack.push({ tag, kind: "code" });
@@ -373,9 +378,13 @@ class StreamingMarkdownRenderer implements ReadonlyHtmlWalkSink {
         this.rowIndex += 1;
         return;
       case "pre": {
+        // Only the outermost close ends the block: a nested close leaves the
+        // buffered text and the fence decision to it. An unmatched </pre>
+        // never reaches here (close() ignores a tag with no open context).
+        this.preDepth = Math.max(0, this.preDepth - 1);
+        if (this.preDepth > 0) return;
         const content = this.prePieces?.join("") ?? "";
         this.prePieces = undefined;
-        this.preDepth = Math.max(0, this.preDepth - 1);
         // The fence is chosen from the decoded content itself, so it is longer
         // than any backtick run the rendered block can contain.
         const fence = "`".repeat(Math.max(3, this.preLongestRun + 1));
