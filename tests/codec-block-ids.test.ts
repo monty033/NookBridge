@@ -41,7 +41,6 @@ import {
 import { DETERMINISTIC_MARKDOWN_CODEC } from "../src/core/notesnook-write-codec.js";
 import {
   createNotesnookWriteAdapter,
-  isNotesnookWriteAdapterError,
   type NotesnookStoredContent,
   type NotesnookWriteDatabase,
 } from "../src/core/notesnook-write-adapter.js";
@@ -877,9 +876,10 @@ describe("append numbering — continue, never restart, never duplicate", () => 
 // ---------------------------------------------------------------------------
 
 describe("admission measures the id-carrying emitted form", () => {
-  it("legacy create refuses when only the block ids push the row over the admission bound", async () => {
+  it("legacy create writes a row the block ids push past the retired admission cap", async () => {
     // 32,000 tiny paragraphs: the id-less stored form fits 262,144, the
     // id-carrying form (what is actually written and pushed) does not.
+    // Owner ruling: that is no longer a refusal.
     const markdown = Array.from({ length: 32_000 }, () => "x").join("\n\n");
     const encoded = DETERMINISTIC_MARKDOWN_CODEC.encodeMarkdown(markdown);
     expect(Buffer.byteLength(stripBlockIds(encoded.data), "utf8")).toBeLessThanOrEqual(262_144);
@@ -887,16 +887,8 @@ describe("admission measures the id-carrying emitted form", () => {
 
     const seam = makeRecordingSeam();
     const adapter = adapterFor(seam);
-    let code: string | undefined;
-    try {
-      await adapter.createNote({ title: "Boundary", content: markdown });
-    } catch (error) {
-      code = isNotesnookWriteAdapterError(error)
-        ? (error as unknown as { code: string }).code
-        : "unexpected";
-    }
-    expect(code).toBe("too_large");
-    expect(seam.added).toHaveLength(0);
+    await adapter.createNote({ title: "Boundary", content: markdown });
+    expect(seam.added).toHaveLength(1);
   });
 
   it("legacy create still admits a row whose id-carrying form fits", async () => {
@@ -909,10 +901,10 @@ describe("admission measures the id-carrying emitted form", () => {
     expect(seam.added).toHaveLength(1);
   });
 
-  it("native serializer refuses when only the block ids push the row over the emit bound", () => {
+  it("native serializer emits a row the block ids push past the retired emit bound", () => {
     // 17,000 eight-char paragraphs: id-less data fits 262,144, id-carrying
-    // does not. The serializer's emit bound measures the assembled
-    // (id-carrying) envelope, so this refuses `document_too_large`.
+    // does not. Owner ruling: the emit bound is the write transport now, so
+    // this is a successful write rather than `document_too_large`.
     const doc: NoteDocumentV1 = {
       version: 1,
       blocks: Array.from({ length: 17_000 }, () => ({
@@ -920,13 +912,8 @@ describe("admission measures the id-carrying emitted form", () => {
         inlines: [{ text: "xxxxxxxx" }],
       })),
     };
-    let reason: unknown;
-    try {
-      serializeNoteDocumentNative(doc, { binding: { noteId: "n", revision: "r" } });
-    } catch (error) {
-      reason = (error as { reason?: unknown }).reason;
-    }
-    expect(reason).toBe("document_too_large");
+    const stored = serializeNoteDocumentNative(doc, { binding: { noteId: "n", revision: "r" } });
+    expect(Buffer.byteLength(stored.data, "utf8")).toBeGreaterThan(262_144);
   });
 });
 

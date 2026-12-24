@@ -15,7 +15,7 @@ and talks to Notesnook through the pinned upstream client core.
 permission-controlled Unix socket and must not read the daemon's state,
 credentials, service configuration, or process material. The normal deployment
 does not expose a TCP or HTTP listener. The proxy retains note content it has
-already been given only in a bounded, memory-only cache: 64 MiB of Markdown
+already been given only in a bounded, memory-only cache: 256 MiB of Markdown
 across 8 notes, with a 10-minute idle and a 60-minute absolute lifetime, never
 written to disk or logs, and revalidated against the daemon before any cached
 page is served. That discipline is the compensating control for keeping
@@ -40,42 +40,30 @@ guarantee.
 
 ## Privacy boundary for agents
 
-`notesnook_get_note` returns a bounded, decoded Markdown content view
-(`contentStatus: "ok"`) for unlocked notes within the applicable size bound;
-Vault-locked notes never have their content read (the reader is not called
-once metadata reports `locked`) and oversize content is withheld
-categorically. This is a deliberate, owner-authorized exposure for local/
-self-hosted deployments: access is managed via Notesnook's own per-note Vault
-lock and the deployment's permission settings, not by withholding content
-from every caller.
+`notesnook_get_note` returns a decoded Markdown content view
+(`contentStatus: "ok"`) for unlocked notes; Vault-locked notes never have their
+content read (the reader is not called once metadata reports `locked`). This is
+a deliberate, owner-authorized exposure for local/self-hosted deployments:
+access is managed via Notesnook's own per-note Vault lock and the deployment's
+permission settings, not by withholding content from every caller.
 
-The content bound is the response budget (`maxResponseBytes`, 65,536 bytes) less a fixed 1,024-byte envelope allowance, the echoed request id, and the note's charged metadata (id, title, revision and notebook id), measured as exact JSON-encoded UTF-8 size; text dense in control characters costs up to six bytes per character. That is the bound for a read that does not offer to accept a response body; a protocol-2 body read is bounded as described below. The MCP proxy's paging cache is part of this bound's statement: it holds at most 64 MiB of Markdown across 8 notes in process memory, charges the outline and page indexes inside the same budget, and keeps each note only for a 10-minute idle or 60-minute absolute lifetime.
+NookBridge imposes no note-size limit stricter than Notesnook's own, and
+Notesnook has no explicit note-size limit: the vendored `@notesnook/core`
+8.1.3 caps neither content rows, titles nor sync items. Every stored note
+therefore reads: the structured decoder where it fits, and the streaming
+read-only fallback (linear, iterative, bounded by nesting depth plus output)
+where it does not. A size or shape the structured decoder refuses is a routing
+signal, never a refusal of the note.
 
-The intended content limit is Notesnook's, not this project's: NookBridge must
-not withhold note content that Notesnook itself accepts. That limit is not in
-force yet, and the bounds below are staging values rather than policy.
-
-A read is bounded in several places. A stored content row whose P (the
-serialized row as Notesnook syncs it) is over `STAGING_READ_ROW_BYTES`
-(4,198,400 bytes) is refused before any projection runs, and the caller sees
-`unavailable` rather than `oversize` — on every read, framed or not, so a read
-that answered `oversize` is already under that threshold. The snapshot gate
-judges P, not `data` bytes: an escape-dense row can sit under 4 MiB of data and
-still serialize past the threshold, and it is refused rather than decoded. A
-read without `accept` of a row over 262,144 bytes answers `oversize` from the
-row size alone, without projecting: that is the answer the MCP proxy retries on
-with `accept`, and no content is returned either way. A read without `accept`
-at or under that size is bounded by the response budget (65,536 bytes less the
-envelope allowance and the note's charged metadata). A protocol-2 caller may
-offer to accept a response body (`accept: { bodyBytes }`), which sets that
-read's content bound to the smaller of its offer and `RESPONSE_BODY_BYTES`
-(8,388,608 bytes) — an offer below the single-frame budget therefore lowers it.
-That is twice the 4 MiB data bound, so a body read of a large note normally
-hits the row threshold first. Projection is not bounded at twice the stored row,
-though: an `accept` offer below that bound, a failed header preflight, Markdown
-a body cannot carry, or structure that grows by more than 2× — a `> ` prefix on
-every line of a nested blockquote, for instance — can each make a note under
-the threshold answer `oversize`.
+What still bounds an answer is framing, not content. The single-frame content bound is the response budget (`maxResponseBytes`, 65,536 bytes) less a fixed 1,024-byte envelope allowance, the echoed request id, and the note's charged metadata (id, title, revision and notebook id), measured as exact JSON-encoded UTF-8 size; text dense in control characters costs up to six bytes per character. Over it the answer is `oversize` and no Markdown is sent. That is the frame every client has to accept, and it is the one bound this change keeps. A protocol-2 caller may offer
+to accept a response body (`accept: { bodyBytes }`), which sets that read's
+content bound to the smaller of its offer and `RESPONSE_BODY_BYTES`
+(268,435,456 bytes, the transport buffer); the body then travels outside the
+frame. The MCP proxy's paging cache is part of this statement: it holds at most
+256 MiB of Markdown across 8 notes in process memory, charges the outline and
+page indexes inside the same budget, keeps each note only for a 10-minute idle
+or 60-minute absolute lifetime, and revalidates with the daemon before serving
+any cached page.
 
 Text a declared body cannot carry goes back to the single-frame answer rather
 than being sent as a body. A lone surrogate is delivered inline as a JSON
@@ -84,36 +72,35 @@ connection closes with nothing sent. Either of them over the single-frame bound
 is answered `oversize`. A client only offers to accept a body after a
 single-frame `oversize`, so in that flow the answer is `oversize`.
 
-Stored HTML larger than `PROJECTION_HTML_BYTES` is refused (`unavailable`)
-rather than tokenised; that cap is the read-only Markdown fallback's own input
-bound, and on the read path it equals the stored-row threshold, so it never
-binds there. `NATIVE_DECODE_BYTES` and the `DOCUMENT_*` limits bound how much
-the native decoder will attempt, and content beyond them takes the read-only
-Markdown fallback, whose own byte, token and depth caps decide whether any
-Markdown is produced. `NATIVE_EMIT_BYTES` is the write side instead: it bounds
-what the native serializer will produce, and it never decides whether a note can
-be read.
+`NATIVE_DECODE_BYTES` and the `DOCUMENT_*` limits are transport- or
+stack-safety bounds inside the structured decoder, not content policy: a note
+past one of them takes the streaming read-only fallback rather than being
+refused, and the fallback itself applies no byte or depth cap. `NATIVE_EMIT_BYTES`
+is the write side instead: it bounds what the native serializer will produce,
+and it never decides whether a note can be read. The operator surface
+(`nookctl`) is different: it has no negotiated body path, so an operator read
+or write is still one 64 KiB frame. Its socket frame stays at 64 KiB, and
+Markdown over the single-frame response bound cannot be returned through it; a
+body path for the operator socket is a follow-up.
 
-The content bounds here are staging values rather than policy: the stored-row
-threshold, the wire body bound, the decoder limits and the fallback's byte,
-token and depth caps are now sized to the 4 MiB second step (negotiated reads
-decode and project span by span in the worker; the main thread joins the
-pieces and encodes the body) and are replaced with Notesnook's own limits by
-issue #337.
-Neither the single-frame response budget nor `PROJECTION_MARKDOWN_BYTES` is one
-of them — the budget is the frame every client has to accept and
-`PROJECTION_MARKDOWN_BYTES` is defined as it, so a caller that does not
-negotiate a body stays bound by the frame whatever #337 does. One surface
-keeps the earlier bound deliberately: the operator view and edit preimage
-refuse stored rows over 262,144 bytes before decoding (the operator
-transport cannot fetch larger notes today), and the write path refuses a
-content update against such a row before any decode, as it did before the
-read bound moved.
+The write path has no note-size rule below Notesnook's own, and Notesnook
+has none (owner ruling, unbounded writes). A create, append or update is
+bounded only by the transport buffers that must exist whole, all sized at
+`WRITE_TRANSPORT_BYTES` (256 MiB): the MCP stdio buffer, the declared
+request body, the produced row and the daemon operation record. Content
+larger than one RPC frame travels through the existing protocol-2
+declared-body path; the frame itself stays as framing. Deadlines scale
+with the byte count, so a large write gets more time instead of a
+refusal. A produced row whose P exceeds the Notesnook sync server's own
+limit is written locally and simply cannot be pushed: the bridge does not
+turn the server's limit into a local note-size rule, and the batch-jam
+budget governs what a push batch may carry when sync runs rather than
+whether a note may be written.
 
 The conditions do not change with the bound. A Vault-locked note still never has
-its content read, content over the applicable bound is still withheld rather
-than truncated, and the projection is computed in full before any byte is sent,
-so a caller receives the whole note or an ordinary error.
+its content read, content over the applicable framing bound is still withheld
+rather than truncated, and the projection is computed in full before any byte
+is sent, so a caller receives the whole note or an ordinary error.
 
 Discovery is filtered separately from content reads. Production discovery —
 `notesnook_search_notes`, notebook listing, and operator `browse`/`search` —

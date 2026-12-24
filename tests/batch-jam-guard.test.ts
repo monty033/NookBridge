@@ -107,18 +107,6 @@ function coordinatorWith(
   });
 }
 
-async function codeOfAsync(fn: () => Promise<unknown>): Promise<string> {
-  try {
-    await fn();
-  } catch (error) {
-    if (!isNotesnookWriteAdapterError(error) && !isNotesnookWriteContractError(error)) {
-      throw new Error(`expected categorical error, got ${String(error)}`);
-    }
-    return (error as unknown as { code: string }).code;
-  }
-  throw new Error("expected the write to fail closed");
-}
-
 function codeOf(fn: () => unknown): string {
   try {
     fn();
@@ -955,7 +943,6 @@ function makeFakeDatabase() {
 
 function makeHarness(
   options: {
-    readonly withBudgetSeam?: boolean;
     readonly executorStatus?: "confirmed" | "failed";
     readonly origin?: "mcp" | "operator";
   } = {},
@@ -968,14 +955,6 @@ function makeHarness(
   const adapter = createNotesnookWriteAdapter({
     source: fake.database,
     codec: DETERMINISTIC_MARKDOWN_CODEC,
-    ...((options.withBudgetSeam ?? true)
-      ? {
-          syncRowBudget: {
-            checkSyncRowCapacity: (candidate: { syncRowBytes: number; noteId?: string }) =>
-              coordinator.checkSyncRowCapacity(candidate),
-          },
-        }
-      : {}),
   });
   const composition = createNotesnookLocalWriteComposition({
     adapter,
@@ -1050,70 +1029,16 @@ describe("batch-jam guard — adapter P admission and budget seam", () => {
     expect(titleOnly.syncRowBytes).toBeUndefined();
   });
 
-  it("a full budget seam refuses create/append/update with sync_required and mutates nothing", async () => {
-    const fake = makeFakeDatabase();
-    const noteId = fake.seed();
-    const adapter = createNotesnookWriteAdapter({
-      source: fake.database,
-      codec: DETERMINISTIC_MARKDOWN_CODEC,
-      syncRowBudget: { checkSyncRowCapacity: () => ({ kind: "full", capacity: BUDGET }) },
-    });
-    expect(await codeOfAsync(() => adapter.createNote({ title: "Nope", content: "body\n" }))).toBe(
-      "sync_required",
-    );
-    expect(
-      await codeOfAsync(() =>
-        adapter.appendNote({
-          id: noteId,
-          markdownFragment: "more",
-          expectedRevision: fake.revisionOf(noteId),
-        }),
-      ),
-    ).toBe("sync_required");
-    expect(
-      await codeOfAsync(() =>
-        adapter.updateNote({
-          id: noteId,
-          expectedRevision: fake.revisionOf(noteId),
-          patch: { content: "new body\n" },
-        }),
-      ),
-    ).toBe("sync_required");
-    expect(fake.calls.add).toHaveLength(0);
-    expect(fake.calls.contentUpdate).toHaveLength(0);
-    expect(fake.calls.touch).toHaveLength(0);
-    expect(fake.calls.update).toHaveLength(0);
-  });
-
-  it("a malformed or throwing budget seam fails closed with sync_failed and mutates nothing", async () => {
-    for (const seam of [
-      { checkSyncRowCapacity: () => ({ kind: "bogus" }) },
-      {
-        checkSyncRowCapacity: () => {
-          throw new Error("seam-boom");
-        },
-      },
-    ]) {
-      const fake = makeFakeDatabase();
-      const adapter = createNotesnookWriteAdapter({
-        source: fake.database,
-        codec: DETERMINISTIC_MARKDOWN_CODEC,
-        syncRowBudget: seam,
-      });
-      expect(
-        await codeOfAsync(() => adapter.createNote({ title: "Nope", content: "body\n" })),
-      ).toBe("sync_failed");
-      expect(fake.calls.add).toHaveLength(0);
-    }
-  });
-
-  it("without a budget seam the adapter behaves exactly as before (legacy construction)", async () => {
-    const { adapter } = makeHarness({ withBudgetSeam: false });
-    const created = await adapter.createNote({ title: "Legacy", content: "body\n" });
+  it("a full pending budget no longer refuses a write (owner ruling)", async () => {
+    // The batch-jam budget still governs what one push batch may carry, but
+    // the write path no longer consults it: a note larger than the budget is
+    // a legitimate local write that simply cannot be pushed yet.
+    const { fake, coordinator, adapter } = makeHarness();
+    coordinator.recordLocalCommit(commit("update", "preload-note", BUDGET));
+    const created = await adapter.createNote({ title: "Nope", content: "body\n" });
     expect(created.localCommitted).toBe(true);
-    expect(created.syncRowBytes).toBeDefined();
+    expect(fake.calls.add).toHaveLength(1);
   });
-
   it("P admission cannot bind at today's data bound: a maximal admitted row still passes", async () => {
     const { adapter } = makeHarness();
     // ~200k of markdown encodes under the 262,144 data bound; its P (with
@@ -1127,13 +1052,11 @@ describe("batch-jam guard — adapter P admission and budget seam", () => {
     expect(result.syncRowBytes).toBeLessThan(NOTESNOOK_ROW_ADMISSION_BYTES);
   });
 
-  it("layer-1 P refusal is reachable through the seam replica (stored ids drive P over the bound)", async () => {
-    // `data` alone cannot cross the P bound while the 262,144 data bound
-    // stands, but the replica's id/noteId fields come from the stored-row
-    // seam — a seam row carrying over-long ids makes the measured P cross
-    // the admission bound and exercises the throw path today. (Core's
-    // real ids are 24 chars; ceiling-scale *data* reachability is S2a's
-    // gate.) Disabling the layer-1 comparison lets this write through.
+  it("a row whose P crosses the Notesnook sync bound is still written (owner ruling)", async () => {
+    // The replica's id/noteId fields come from the stored-row seam, so a seam
+    // row carrying over-long ids makes the measured P cross the old
+    // admission bound. That is now accounting only: the write commits and
+    // reports its P.
     const fake = makeFakeDatabase();
     const noteId = fake.seed();
     const row = fake.contentByNote.get(noteId);
@@ -1149,25 +1072,14 @@ describe("batch-jam guard — adapter P admission and budget seam", () => {
       source: fake.database,
       codec: DETERMINISTIC_MARKDOWN_CODEC,
     });
-    expect(
-      await codeOfAsync(() =>
-        adapter.updateNote({
-          id: noteId,
-          expectedRevision: fake.revisionOf(noteId),
-          patch: { content: "replacement body\n" },
-        }),
-      ),
-    ).toBe("too_large");
-    expect(fake.calls.contentUpdate).toHaveLength(0);
-    expect(fake.calls.touch).toHaveLength(0);
+    const result = await adapter.updateNote({
+      id: noteId,
+      expectedRevision: fake.revisionOf(noteId),
+      patch: { content: "replacement body\n" },
+    });
+    expect(result.syncRowBytes).toBeGreaterThan(NOTESNOOK_ROW_ADMISSION_BYTES);
+    expect(fake.calls.contentUpdate).toHaveLength(1);
   });
-});
-
-// ---------------------------------------------------------------------------
-// Composition integration.
-// ---------------------------------------------------------------------------
-
-describe("batch-jam guard — composition integration", () => {
   it("records the produced row's P on the pending marker and strips it from the relayed result", async () => {
     const { fake, coordinator, composition } = makeHarness();
     const result = await composition.createNote({ title: "Fixture", content: "hello memo\n" });
@@ -1218,17 +1130,15 @@ describe("batch-jam guard — composition integration", () => {
     expect(coordinator.pendingSyncRowBytes()).toBeLessThan(111_111 + expected);
   });
 
-  it("refuses a create with sync_required when the pending budget is full, mutating nothing", async () => {
+  it("creates a note even when the pending budget is already full", async () => {
+    // Owner ruling (unbounded writes): the pending budget is a push-batch
+    // rule, not a write refusal. The note commits locally.
     const { fake, coordinator, composition } = makeHarness();
     coordinator.recordLocalCommit(commit("update", "preload-note", BUDGET));
-    const before = coordinator.snapshot();
-    expect(
-      await codeOfAsync(() => composition.createNote({ title: "Nope", content: "body\n" })),
-    ).toBe("sync_required");
-    expect(fake.calls.add).toHaveLength(0);
-    // The write-ahead placeholder was released: only the preload remains.
-    expect(coordinator.snapshot()).toEqual(before);
-    expect(coordinator.pendingSyncRowBytes()).toBe(BUDGET);
+    const created = await composition.createNote({ title: "Nope", content: "body\n" });
+    expect(created.localCommitted).toBe(true);
+    expect(fake.calls.add).toHaveLength(1);
+    expect(coordinator.pendingSyncRowBytes()).toBeGreaterThan(BUDGET);
   });
 
   it("accepts a rewrite of the note holding the whole budget (candidate replaces its charge)", async () => {
@@ -1249,68 +1159,27 @@ describe("batch-jam guard — composition integration", () => {
     expect(coordinator.pendingSyncRowBytes()).toBe(expected);
   });
 
-  it("a confirmed push frees the budget for the next write", async () => {
+  it("a confirmed push still drains the pending budget", async () => {
     const { coordinator, composition } = makeHarness();
     coordinator.recordLocalCommit(commit("update", "preload-note", BUDGET));
-    expect(
-      await codeOfAsync(() => composition.createNote({ title: "Nope", content: "body\n" })),
-    ).toBe("sync_required");
+    // The write no longer waits for the budget, but sync still empties it.
+    await composition.createNote({ title: "Nope", content: "body\n" });
     const synced = await composition.requestSync();
     expect(synced.status).toBe("synced");
     expect(coordinator.pendingSyncRowBytes()).toBe(0);
-    const created = await composition.createNote({ title: "After sync", content: "body\n" });
-    expect(created.localCommitted).toBe(true);
-    expect(coordinator.pendingSyncRowBytes()).toBeGreaterThan(0);
   });
 
-  it("no write outcome changes at today's bounds: seam-wired and legacy constructions agree", async () => {
-    async function runSequence(withBudgetSeam: boolean): Promise<{
-      readonly results: unknown[];
-      readonly refusedCode: string;
-      readonly contents: Record<string, string>;
-    }> {
-      const { fake, composition } = makeHarness({ withBudgetSeam });
-      const results: unknown[] = [];
-      const created = await composition.createNote({ title: "Seq", content: "first body\n" });
-      results.push(created);
-      results.push(
-        await composition.appendNote({
-          id: created.id,
-          markdownFragment: "second",
-          expectedRevision: fake.revisionOf(created.id),
-        }),
-      );
-      results.push(
-        await composition.updateNote({
-          id: created.id,
-          expectedRevision: fake.revisionOf(created.id),
-          patch: { content: "replacement\n" },
-        }),
-      );
-      results.push(
-        await composition.updateNote({
-          id: created.id,
-          expectedRevision: fake.revisionOf(created.id),
-          patch: { title: "Renamed" },
-        }),
-      );
-      results.push(
-        await composition.deleteNote({
-          id: created.id,
-          expectedRevision: fake.revisionOf(created.id),
-        }),
-      );
-      const refusedCode = await codeOfAsync(() =>
-        composition.createNote({ title: "Huge", content: "é".repeat(400_000) }),
-      );
-      const contents: Record<string, string> = {};
-      for (const [noteId, row] of fake.contentByNote) contents[noteId] = `${row.type}:${row.data}`;
-      return { results, refusedCode, contents };
-    }
-    const wired = await runSequence(true);
-    const legacy = await runSequence(false);
-    expect(wired.results).toEqual(legacy.results);
-    expect(wired.refusedCode).toBe(legacy.refusedCode);
-    expect(wired.contents).toEqual(legacy.contents);
+  it("a write above the old content cap succeeds and records its P", async () => {
+    // Owner ruling (unbounded writes): the pending budget no longer refuses a
+    // write, so the former comparison between a seam-wired and a legacy
+    // construction has nothing to compare. The large create that used to be
+    // refused now commits and is accounted on its marker.
+    const { coordinator, composition } = makeHarness();
+    const created = await composition.createNote({
+      title: "Huge",
+      content: "é".repeat(400_000),
+    });
+    expect(created.localCommitted).toBe(true);
+    expect(coordinator.pendingSyncRowBytes()).toBeGreaterThan(0);
   });
 });

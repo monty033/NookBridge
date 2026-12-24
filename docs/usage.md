@@ -53,44 +53,62 @@ tools; an unavailable tool must be denied by the service policy rather than
 silently widened. The [MCP tool reference](reference/mcp-tools.md) describes
 the currently compiled surface and its safety constraints.
 
+## Note write size
+
+There is no NookBridge note-size limit below Notesnook's own, and Notesnook
+has none: create, append and update accept any content or title the transport
+can carry. The transport ceiling is `WRITE_TRANSPORT_BYTES` (256 MiB): the
+MCP stdio buffer, the declared request body, the produced row and the
+operator undo record are each sized to it, so it is never the binding limit
+for a note `nookd` can hold in memory. Content larger than one RPC frame
+(64 KiB) travels through the existing protocol-2 body path automatically; the
+frame itself stays as framing. Deadlines scale with the byte count
+(`scaleDeadlineForBytes`, with separate transfer and processing rate floors),
+so a large write gets more time rather than a refusal. The stored-row gate, the P admission and the pending
+push budget no longer refuse a write for size; a row too large for the
+Notesnook sync server stays local and simply cannot be pushed, exactly as a
+large note behaves in Notesnook itself.
+
 ## Note read size
 
-`notesnook_get_note` can return Markdown for a stored row up to
-`STAGING_READ_ROW_BYTES` (4,198,400 bytes of P, the serialized row as
-Notesnook syncs it): the proxy's first single-frame read answers `oversize`
-for rows over 256 KiB, and the retry with `accept` returns the Markdown as a
-protocol-2 body (bounded by 8 MiB of Markdown). A stored row over that bound
-answers `unavailable`, as before. The bound is on P, not on `data` bytes, so a
-row dense in quotes or newlines can answer `unavailable` while its HTML is
-under 4 MiB. Edits to such a note are refused before any decode
-(`unsupported_content`, or `too_large` for a versioned body), exactly as they
-were before the bound moved: MCP tool content is capped at 27,000 bytes, the
-write admission bound is unchanged at 262,144 bytes, and the write path gates
-the stored row at that bound. Rows the bridge writes carry Notesnook block
-ids, and admission measures that stored form; a row stored without ids by
-another writer is read through the pure by-id content reader when the note
-names its content row, so core's first-read rewrite (issue #366) is no longer
-triggered on the read path. The operator surface (`nookctl notes get`, the
-operator view and edit preimage) still refuses stored rows over 256 KiB.
+`notesnook_get_note` returns Markdown for every stored note. NookBridge imposes
+no note-size limit stricter than Notesnook's own, and Notesnook has no explicit
+note-size limit, so there is no row-size gate: a note is read structured where
+the decoder can handle it, and through the streaming read-only fallback
+(linear, iterative, bounded by nesting depth plus output) where it cannot.
+Edits to such a note are no longer refused for its size: MCP tool content, the
+write contract and the stored-row gate carry no note-size rule below the
+transport ceiling (256 MiB, see "Note write size"). Rows the bridge writes
+carry Notesnook block ids; a row stored without ids by another writer is read
+through the pure by-id content reader when the note names its content row, so
+core's first-read rewrite (issue #366) is not triggered on the read path.
 
-Known limits at 4 MiB (all categorical `unavailable`, never a partial note):
-the chunked projection of a tiny-paragraph note takes tens of seconds, past
-the 30 s read deadline; a giant single block (one list, table or paragraph
-holding most of the row) can exhaust the worker heap. Both are the shapes the
-later ceiling steps (container descent and span batching) exist for. A note
-that is a single top-level block (for example one blockquote around thousands
-of paragraphs) is projected as one span under the worker's 8 s per-job budget;
-if that one span takes longer, the read answers `unavailable` with no
-fallback. A span that killed the worker is remembered by a one-way
-fingerprint (daemon memory only, bounded and expiring): repeating it answers
-`unavailable` at once, without a worker job or another death, while a changed
-note gets a fresh attempt. Plain `<div>` and table-bearing spans over 2 MiB,
-and list spans over 150,000 items, are refused before they are handed to the
-worker by deterministic bounds. When the strict
-chunked projection refuses for another reason, one whole-job fallback runs
-under the remaining request budget (up to ~38 s); while it runs it occupies
-the single worker, so other reads wait behind it. That fallback is bounded by
-the request deadline, not the 8 s per-job timeout.
+What bounds an answer is framing. A read that does not offer to accept a body
+is bounded by the single response frame (65,536 bytes less the envelope and
+the note's charged metadata); over it the answer is `oversize` and the proxy
+retries with `accept`. A protocol-2 body read carries up to
+`RESPONSE_BODY_BYTES` (256 MiB, the transport buffer), and the time budgets
+scale with the row instead of refusing it. The operator surface (`nookctl`) is
+still single-frame: an operator read or write is one 64 KiB frame, so a note's
+Markdown over that bound cannot be returned by `nookctl notes get` or the
+operator view until the operator socket grows a body path (a follow-up).
+
+Edits keep their own write bounds, which this change did not move: MCP tool
+content is capped at 27,000 bytes, the write admission bound is 262,144 bytes,
+and the write path gates the stored row at that bound. Rows the bridge writes
+carry Notesnook block ids, and admission measures that stored form; a row
+stored without ids by another writer is read through the pure by-id content
+reader when the note names its content row, so core's first-read rewrite
+(issue #366) is not triggered on the read path.
+
+A span that killed the worker is remembered by a one-way fingerprint (daemon
+memory only, bounded and expiring): repeating it is routed to the fallback at
+once, without a worker job or another death, while a changed note gets a fresh
+attempt. When the strict chunked projection refuses or misses, one whole-job
+fallback runs under the remaining request budget; while it runs it occupies
+the single worker, so other reads wait behind it in FIFO order. A read that no
+worker can serve is projected on the daemon's main thread in slices, yielding
+between them, so the event loop stays responsive.
 
 ### Paging
 
@@ -124,7 +142,7 @@ it, `notesnook_get_note` returns:
   A single oversize block is split by lines and then by UTF-8-safe character
   slices. The pages always concatenate back to the exact Markdown.
 
-The proxy caches the projected note in process memory only: at most 64 MiB of
+The proxy caches the projected note in process memory only: at most 256 MiB of
 Markdown across 8 notes, with a 10-minute idle lifetime and a 60-minute
 absolute lifetime. It never writes note bodies to disk or logs. Before serving
 any cached page it re-checks the note with the daemon; a note that was locked,

@@ -27,7 +27,6 @@ import {
 } from "./service-audit.js";
 import {
   DEFAULT_SERVICE_ABUSE_BOUNDS,
-  SERVICE_ABUSE_BOUNDS_LIMITS,
   normalizeServiceAbuseBounds,
   type ServiceAbuseBounds,
 } from "./service-abuse-bounds.js";
@@ -73,9 +72,11 @@ import type { OperatorPeer } from "./operator-server.js";
 import { defaultPeerCredentialHelperPath, resolvePeerAsync } from "./peer-credentials.js";
 import type { Logger } from "../logging/logger.js";
 import {
-  NEGOTIATED_READ_REQUEST_TIMEOUT_MS,
+  negotiatedReadTimeoutMs,
   RESPONSE_BODY_BYTES,
   RPC_FRAME_BYTES,
+  SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+  scaleDeadlineForBytes,
 } from "../core/size-limits.js";
 
 const FRAME_PREFIX_BYTES = 4;
@@ -136,15 +137,19 @@ export function requestDeadline(requestTimeoutMs: number): number {
 
 /**
  * The request timeout a negotiated `notes.get` runs under: at least the
- * negotiated-read staging bound, at least the configured timeout (an
- * operator-configured larger bound is never silently overridden down),
- * and never above the schema maximum.
+ * size-scaled negotiated-read budget, and at least the configured timeout (an
+ * operator-configured larger bound is never silently overridden down).
+ *
+ * Deliberately not capped by the abuse-bounds schema maximum: that maximum
+ * bounds a configured field, and this is derived from the body the caller
+ * offered, not configured. The budget scales with the offer because decode
+ * cost is linear in the note.
  */
-export function negotiatedRequestTimeoutMs(configuredRequestTimeoutMs: number): number {
-  return Math.min(
-    Math.max(configuredRequestTimeoutMs, NEGOTIATED_READ_REQUEST_TIMEOUT_MS),
-    SERVICE_ABUSE_BOUNDS_LIMITS.maxRequestTimeoutMs,
-  );
+export function negotiatedRequestTimeoutMs(
+  configuredRequestTimeoutMs: number,
+  bodyBytes: number,
+): number {
+  return Math.max(configuredRequestTimeoutMs, negotiatedReadTimeoutMs(bodyBytes));
 }
 
 /** Operator literals the daemon socket neither serves nor answers. */
@@ -312,6 +317,13 @@ interface ConnectionState {
   closing: boolean;
   lastActivityMs: number;
   elapsedMs: number;
+  /**
+   * Time this connection may accumulate before it is torn down. It starts at
+   * the configured per-connection budget and is raised, per request, by the
+   * size-scaled allowance for the bytes that request carried (owner ruling: a
+   * time bound must not refuse a valid write for being large).
+   */
+  budgetMs: number;
   idleTimer: ReturnType<typeof scheduleTimeout> | undefined;
   /**
    * Runtime operations still settling after the transport moved on
@@ -451,6 +463,7 @@ export async function startNookdServer(
       closing: false,
       lastActivityMs: Date.now(),
       elapsedMs: 0,
+      budgetMs: normalized.abuseBounds.perConnectionBudgetMs,
       idleTimer: undefined,
       runtimeInFlight: new Set<Promise<unknown>>(),
       closePromise: stateResolver,
@@ -690,6 +703,13 @@ export async function startNookdServer(
     state.idleTimer = scheduleTimeout(() => {
       state.idleTimer = undefined;
       if (state.closed || state.ended || state.closing) return;
+      // A request in flight is work, not idleness: a projection can outlast
+      // the idle window now that reads are unbounded. The request's own
+      // timeout bounds it; the idle timer only guards a silent peer.
+      if (state.processing || state.runtimeInFlight.size > 0) {
+        armIdleTimer(state);
+        return;
+      }
       const idleForMs = Date.now() - state.lastActivityMs;
       if (idleForMs < normalized.abuseBounds.connectionIdleTimeoutMs) {
         armIdleTimer(state);
@@ -795,19 +815,17 @@ export async function startNookdServer(
     hasId: boolean,
   ): Promise<boolean> {
     let timer: ReturnType<typeof scheduleTimeout> | undefined;
+    // Owner ruling: the send deadline scales with the bytes it covers.
+    const sendDeadlineMs = scaleDeadlineForBytes(
+      normalized.abuseBounds.bodyReceiveTimeoutMs,
+      body.byteLength,
+    );
     const expired = new Promise<false>((resolve) => {
       timer = scheduleTimeout(() => {
-        audit(
-          "rpc.request.timeout",
-          "timeout",
-          method,
-          hasId,
-          normalized.abuseBounds.bodyReceiveTimeoutMs,
-          state.peerCategory,
-        );
+        audit("rpc.request.timeout", "timeout", method, hasId, sendDeadlineMs, state.peerCategory);
         destroyConnection(state);
         resolve(false);
-      }, normalized.abuseBounds.bodyReceiveTimeoutMs);
+      }, sendDeadlineMs);
     });
     try {
       const wrote = await Promise.race([
@@ -852,7 +870,7 @@ export async function startNookdServer(
         while (!state.closed && !state.closing) {
           if (
             state.requestsHandled >= normalized.maxRequestsPerConnection ||
-            state.elapsedMs >= normalized.abuseBounds.perConnectionBudgetMs
+            state.elapsedMs >= state.budgetMs
           ) {
             audit(
               "rpc.connection.budget_exceeded",
@@ -1008,17 +1026,24 @@ export async function startNookdServer(
               break;
             }
             state.body = bodyState;
+            // Owner ruling: a time bound scales with the bytes it covers, so a
+            // large but valid body is never refused for being large. The
+            // configured bound is the base, not the whole deadline.
+            const bodyReceiveDeadlineMs = scaleDeadlineForBytes(
+              normalized.abuseBounds.bodyReceiveTimeoutMs,
+              bodyRequest.body.bytes,
+            );
             bodyState.timer = scheduleTimeout(() => {
               audit(
                 "rpc.request.timeout",
                 "timeout",
                 bodyRequest.method,
                 bodyRequest.id.length > 0,
-                normalized.abuseBounds.bodyReceiveTimeoutMs,
+                bodyReceiveDeadlineMs,
                 state.peerCategory,
               );
               destroyConnection(state);
-            }, normalized.abuseBounds.bodyReceiveTimeoutMs);
+            }, bodyReceiveDeadlineMs);
             let continueFrame: Uint8Array;
             try {
               continueFrame = serializeDaemonRpcResponse({
@@ -1120,20 +1145,51 @@ export async function startNookdServer(
           } else {
             handlerRequest = request;
           }
-          // A negotiated `notes.get` (one that carried `accept`, known
-          // here before the race is armed) gets the negotiated-read
-          // timeout: its chunked projection is budgeted at 30 s plus a
-          // fallback allowance. Every other request keeps the configured
-          // request timeout. No row-size peek is needed — the offer is
-          // the size signal, and it is already parsed above.
+          // A read's request race starts at the configured timeout and is
+          // extended by the read itself once it knows its row: the note's
+          // size, not the transport maximum, is what a read may use.
+          // Owner ruling: a write's deadline scales with the bytes it carries
+          // (a body's declared size, or the frame that arrived), so a large
+          // note is never refused for being large.
+          const requestPayloadBytes =
+            usedBody && request.body !== undefined ? request.body.bytes : next.frame.byteLength;
+          // The connection budget is a time bound too, so the bytes this
+          // request carried buy their scaled share of it before the
+          // post-request check runs. Without this a valid 32 MiB update
+          // (measured ~140 s) exceeded the 120 s default and the daemon tore
+          // the connection down with the reply still in its buffer.
+          state.budgetMs = Math.max(
+            normalized.abuseBounds.perConnectionBudgetMs,
+            scaleDeadlineForBytes(
+              normalized.abuseBounds.perConnectionBudgetMs,
+              requestPayloadBytes,
+              SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+            ),
+          );
           const effectiveRequestTimeoutMs =
-            acceptBodyBytes !== undefined && request.method === "notes.get"
-              ? negotiatedRequestTimeoutMs(normalized.abuseBounds.requestTimeoutMs)
-              : normalized.abuseBounds.requestTimeoutMs;
+            request.method === "notes.get"
+              ? normalized.abuseBounds.requestTimeoutMs
+              : scaleDeadlineForBytes(
+                  normalized.abuseBounds.requestTimeoutMs,
+                  requestPayloadBytes,
+                  SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+                );
           let timeoutHandle: ReturnType<typeof scheduleTimeout> | undefined;
+          let timeoutBudgetMs = effectiveRequestTimeoutMs;
+          let resolveTimeout: (() => void) | undefined;
           const timeout = new Promise<"timeout">((resolve) => {
-            timeoutHandle = scheduleTimeout(() => resolve("timeout"), effectiveRequestTimeoutMs);
+            resolveTimeout = () => resolve("timeout");
           });
+          const armTimeout = (): void => {
+            timeoutHandle = scheduleTimeout(() => resolveTimeout?.(), timeoutBudgetMs);
+          };
+          armTimeout();
+          const extendRequestDeadline = (budgetMs: number): void => {
+            if (!Number.isFinite(budgetMs) || budgetMs <= timeoutBudgetMs) return;
+            timeoutBudgetMs = budgetMs;
+            if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+            armTimeout();
+          };
           const runtimeOp: Promise<RpcAnyResponseEnvelope> =
             request.method === "notes.capabilities"
               ? Promise.resolve({
@@ -1144,6 +1200,7 @@ export async function startNookdServer(
               : handleRpcRequest(handlerRequest, normalized.runtime, normalized.policy, {
                   requestDeadline: requestDeadline(effectiveRequestTimeoutMs),
                   bodyPath: usedBody,
+                  extendRequestDeadline,
                   ...(acceptBodyBytes === undefined ? {} : { markdownBodyBytes: acceptBodyBytes }),
                 });
           if (bodyLease !== undefined) {
@@ -1193,7 +1250,7 @@ export async function startNookdServer(
             break;
           }
           if (raced === "cancelled") break;
-          if (state.elapsedMs >= normalized.abuseBounds.perConnectionBudgetMs) {
+          if (state.elapsedMs >= state.budgetMs) {
             audit(
               "rpc.connection.budget_exceeded",
               "budget_exceeded",

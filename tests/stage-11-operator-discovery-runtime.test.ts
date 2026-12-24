@@ -302,13 +302,13 @@ describe("daemon operator discovery runtime", () => {
   });
 
   it("refuses a view over the 256 KiB operator bound before decoding", async () => {
-    // The operator surface keeps the pre-1 MiB bound (#337 first step):
-    // a 300 KB row is refused fast, not decoded inline on the main thread.
+    // The operator response is still one 64 KiB frame, so a row this large is
+    // answered categorically without the inline tree build.
     const { runtime, handle } = await viewFixture(async () => ({
       type: "tiptap",
       data: `<p>${"x".repeat(300_000)}</p>`,
     }));
-    await expect(runtime.view?.({ id: handle }, PEER_A)).rejects.toThrow("content unavailable");
+    await expect(runtime.view?.({ id: handle }, PEER_A)).rejects.toThrow(/too_large/);
   });
 
   it("falls back to tolerant Markdown when the strict decoder rejects stored content", async () => {

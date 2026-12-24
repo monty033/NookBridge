@@ -65,11 +65,13 @@ import {
 } from "../core/notesnook-write-list-intent.js";
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "../service/service-abuse-bounds.js";
 import {
-  NEGOTIATED_READ_REQUEST_TIMEOUT_MS,
+  MARKDOWN_CODEC_STORED_BYTES,
+  mcpSocketIoTimeoutMs,
   REQUEST_BODY_BYTES,
   RESPONSE_BODY_BYTES,
   RPC_RESPONSE_BYTES,
-  RPC_TITLE_BYTES,
+  SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+  scaleDeadlineForBytes,
 } from "../core/size-limits.js";
 
 const FRAME_PREFIX_BYTES = 4;
@@ -418,6 +420,17 @@ export class NookdSocketClient {
     const id = suppliedId ?? generateRequestId();
     const plan = planRequest(id, method, params, metadataOnly);
     if (plan.kind === "refused") return { ok: false, code: plan.code };
+    // Owner ruling: the deadline scales with the bytes this call carries, so a
+    // large but valid write is never refused merely for being large. The base
+    // is the configured client timeout; the extension is the time the bytes
+    // need at the registry's processing floor. `extendTo` never shortens.
+    deadline.extendTo(
+      scaleDeadlineForBytes(
+        this.#ioTimeoutMs,
+        plan.kind === "body" ? plan.body.byteLength : plan.frame.byteLength,
+        SIZE_SCALED_PROCESSING_BYTES_PER_MS,
+      ),
+    );
     if (plan.kind === "frame") {
       if (plan.acceptFrame === undefined || !negotiate) {
         return this.#exchange(id, method, plan.frame, deadline);
@@ -458,6 +471,10 @@ export class NookdSocketClient {
     acceptFrame: Uint8Array,
     deadline: RequestDeadline,
   ): Promise<NookdSocketResult> {
+    // Even the first read projects the row now (there is no row-size early
+    // exit), so it gets the size-scaled envelope too, not the ordinary call
+    // deadline. It is a deadline, not a wait: a small read returns at once.
+    deadline.extendTo(mcpSocketIoTimeoutMs(RESPONSE_BODY_BYTES));
     const single = await this.#exchange(id, method, frame, deadline);
     if (!isOversizeNoteResult(single)) return single;
     let protocol: NookdProtocolVersion | undefined;
@@ -467,14 +484,9 @@ export class NookdSocketClient {
       return single;
     }
     if (protocol !== 2) return single;
-    // The accept exchange is the one phase allowed past this call's
-    // ordinary deadline: the daemon budgets a negotiated read at
-    // NEGOTIATED_READ_REQUEST_TIMEOUT_MS from the accept frame, and this
-    // deadline — measured from the call's start, so a slow first read
-    // cannot push the total past the MCP client's own timeout — is
-    // extended to cover it plus the usual 2 s margin. Every other phase
-    // of every other call keeps the per-call deadline untouched.
-    deadline.extendTo(NEGOTIATED_READ_REQUEST_TIMEOUT_MS + 2_000);
+    // The accept exchange repeats the same size-scaled envelope for the
+    // daemon's negotiated budget; extending again never shortens it.
+    deadline.extendTo(mcpSocketIoTimeoutMs(RESPONSE_BODY_BYTES));
     return this.#exchange(id, method, acceptFrame, deadline, undefined, RESPONSE_BODY_BYTES);
   }
 
@@ -555,11 +567,12 @@ export class NookdSocketClient {
         await Promise.race([writeAll(socket, body), deadline.expired]);
         // The reply's byte count can exceed the single-frame cap but is not
         // `body.byteLength`: an update reports the stored document it wrote,
-        // which may be larger than the Markdown sent. The daemon bounds the
-        // same field by `RESPONSE_BODY_BYTES` on this path, so the client does too.
+        // which may be larger than the Markdown sent. Owner ruling: it is
+        // accounting metadata, bounded by the write codec's own allocation
+        // guard rather than by a content cap.
         const response = decodeResponseFrame(await Promise.race([reply, deadline.expired]), {
           method,
-          resultContentBytes: RESPONSE_BODY_BYTES,
+          resultContentBytes: MARKDOWN_CODEC_STORED_BYTES,
         });
         if (response === undefined) return { ok: false, code: "service_unavailable" };
         return mapResponseEnvelope(response, id);
@@ -713,7 +726,11 @@ function planRequest(
     return {
       kind: "body",
       header: frameRequestEnvelope(id, method, withoutBodyField(method, cleanParams), declaration),
-      body: Uint8Array.from(body),
+      // A typed-array copy, not `Uint8Array.from`: the latter iterates the
+      // buffer element by element and builds an internal list, which a
+      // transport-sized body turns into a multi-gigabyte allocation. The
+      // constructor copies natively.
+      body: new Uint8Array(body),
     };
   } catch {
     // Defensive: the header is the same bounded fields with the body removed.
@@ -840,7 +857,7 @@ function projectRequestParams(
     if (
       typeof title !== "string" ||
       title.length === 0 ||
-      Buffer.byteLength(title, "utf8") > RPC_TITLE_BYTES ||
+      Buffer.byteLength(title, "utf8") > STAGE5_RPC_LIMITS.maxFrameBytes ||
       hasControlCharacter(title) ||
       typeof content !== "string" ||
       content.length === 0 ||
@@ -1088,7 +1105,9 @@ function snapshotUpdatePatch(
     if (key === "tags") {
       output[key] = snapshotUpdateTags(raw);
     } else if (key === "title") {
-      output[key] = requireBoundedSocketString(raw, RPC_TITLE_BYTES, false);
+      // Owner ruling: no title-size rule below Notesnook. A title never uses
+      // the body path, so the frame is the bound.
+      output[key] = requireBoundedSocketString(raw, STAGE5_RPC_LIMITS.maxFrameBytes, false);
     } else if (key === "content") {
       output[key] = requireBoundedSocketString(raw, contentCap, false, true);
     } else if (key === "notebookId") {
@@ -1764,7 +1783,7 @@ function decodeResponseEnvelope(
         typeof resultRecord.titleBytes !== "number" ||
         !Number.isInteger(resultRecord.titleBytes) ||
         resultRecord.titleBytes < 0 ||
-        resultRecord.titleBytes > RPC_TITLE_BYTES ||
+        resultRecord.titleBytes > STAGE5_RPC_LIMITS.maxFrameBytes ||
         typeof resultRecord.contentBytes !== "number" ||
         !Number.isInteger(resultRecord.contentBytes) ||
         resultRecord.contentBytes < 0 ||

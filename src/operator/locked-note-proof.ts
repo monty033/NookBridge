@@ -2,6 +2,7 @@ import { Buffer } from "node:buffer";
 
 import { NookdSocketClient } from "../mcp/socket-client.js";
 import type { RpcLockedNoteProofResult } from "../service/rpc-protocol.js";
+import { RPC_FRAME_BYTES } from "../core/size-limits.js";
 import { readSafeOperatorEnvironment } from "./production-runtime.js";
 
 export type LockedNoteProofCode = RpcLockedNoteProofResult["read"];
@@ -17,7 +18,7 @@ export type LockedNoteProofRuntime = Readonly<{
 }>;
 
 const SOCKET_PATH = "/run/nookbridge/nookbridge.sock";
-const MAX_PATH_BYTES = 512;
+const MAX_PATH_BYTES = RPC_FRAME_BYTES;
 const SERVICE_UNAVAILABLE: LockedNoteProofReport = Object.freeze({
   pathBytes: 0,
   read: "service_unavailable",

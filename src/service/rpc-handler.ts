@@ -29,6 +29,7 @@
 
 import { Buffer } from "node:buffer";
 import { performance as nodePerformance } from "node:perf_hooks";
+import { setImmediate } from "node:timers";
 import { TextDecoder } from "node:util";
 import {
   STAGE5_RPC_LIMITS,
@@ -68,13 +69,21 @@ import {
 } from "./rpc-protocol.js";
 import {
   REQUEST_BODY_BYTES,
+  RPC_FRAME_BYTES,
   RESPONSE_BODY_BYTES,
   MAIN_THREAD_ROW_CHARS,
   WORKER_ROUTING_CHARS,
-  CHUNKED_READ_DEADLINE_MS,
   CHUNKED_SPAN_TOKENS,
-  NON_NEGOTIATED_ROW_BYTES,
+  PROJECTION_JOB_BASE_MS,
+  PROJECTION_MARKDOWN_BYTES,
+  STRUCTURED_PROJECTION_BYTES,
+  chunkedReadDeadlineMs,
+  projectionJobTimeoutMs,
 } from "../core/size-limits.js";
+import {
+  startStreamingMarkdown,
+  StreamingOutputBoundError,
+} from "../core/note-html-streaming-markdown.js";
 import { NOTE_DOCUMENT_MARKDOWN_HEADER } from "../core/note-document-markdown.js";
 import type { ChunkedProjectionOutcome } from "./projection-worker.js";
 import type { LargeRowPermit } from "./large-row-gate.js";
@@ -102,7 +111,12 @@ import {
   type ExactNotePathInput,
   type ExactNotePathResolution,
 } from "./exact-note-path-resolver.js";
-import { finishNoteProjection, prepareNoteProjection } from "./note-content-projection.js";
+import {
+  finishNoteProjection,
+  prepareNoteProjection,
+  type ClassifyNoteContentInput,
+  type NoteProjectionClassification,
+} from "./note-content-projection.js";
 import {
   boundMarkdownProjection,
   projectStoredContent,
@@ -353,6 +367,13 @@ export interface RpcHandlerOptions {
    * deadline, or the default wait.
    */
   readonly requestDeadline?: number;
+  /**
+   * Extends the dispatching server's request race by `budgetMs` from now. A
+   * read knows its row only after the snapshot, so only then can its clock be
+   * sized by the note rather than by the transport maximum. Absent: the
+   * server's original race stands.
+   */
+  readonly extendRequestDeadline?: (budgetMs: number) => void;
 }
 
 export async function handleRpcRequest<T extends RpcRequest>(
@@ -398,6 +419,7 @@ export async function handleRpcRequest<T extends RpcRequest>(
           id,
           markdownBodyBytes,
           options.requestDeadline,
+          options.extendRequestDeadline,
         )) as unknown as RpcHandlerResponse<T>;
       }
 
@@ -435,6 +457,7 @@ export async function handleRpcRequest<T extends RpcRequest>(
             markdownBodyBytes,
             options.requestDeadline,
             notebookPaths,
+            options.extendRequestDeadline,
           )) as unknown as RpcHandlerResponse<T>;
         }
         const target = exactNotePathInput(structural.request.params);
@@ -483,6 +506,7 @@ export async function handleRpcRequest<T extends RpcRequest>(
           markdownBodyBytes,
           options.requestDeadline,
           notebookPaths,
+          options.extendRequestDeadline,
         )) as unknown as RpcHandlerResponse<T>;
       }
 
@@ -792,8 +816,11 @@ function validateRequestStructurally(input: unknown, maxContentBytes: number): S
     if (
       rawTitle === undefined ||
       rawTitle.length === 0 ||
-      rawTitle.length > STAGE5_RPC_LIMITS.maxTitleBytes ||
-      bufferByteLength(rawTitle, "utf8") > STAGE5_RPC_LIMITS.maxTitleBytes ||
+      // Owner ruling: a title is not size-limited below Notesnook. The frame
+      // that carries it is the only bound (a title travels inline, never in a
+      // body), so this is framing, not a title rule.
+      rawTitle.length > RPC_FRAME_BYTES ||
+      bufferByteLength(rawTitle, "utf8") > RPC_FRAME_BYTES ||
       hasControlCharacter(rawTitle) ||
       rawContent === undefined ||
       rawContent.length === 0 ||
@@ -897,7 +924,8 @@ function validateRequestStructurally(input: unknown, maxContentBytes: number): S
       const value = readOwnDataField(rawPatch, key);
       if (value === undefined) return { kind: "err", code: "invalid_request" };
       if (key === "title") {
-        if (!isBoundedRpcText(value, STAGE5_RPC_LIMITS.maxTitleBytes)) {
+        // Framing only: the title travels in the request frame.
+        if (!isBoundedRpcText(value, RPC_FRAME_BYTES)) {
           return { kind: "err", code: "invalid_request" };
         }
       } else if (key === "content") {
@@ -1089,10 +1117,8 @@ function storedDocumentChars(envelope: unknown): number {
 
 /**
  * UTF-8 byte length of the envelope's `data` field, or 0 when it has none.
- * The snapshot readers measure the row this way
- * (`notesnook-readonly-projection.ts`), so the non-negotiated early exit
- * must too: a multibyte row can be over the byte bound with its code-unit
- * count under it.
+ * Used to derive this read's time budgets: decode cost is roughly linear in
+ * the stored bytes, so the deadline scales with this measure.
  */
 function storedDocumentBytes(envelope: unknown): number {
   if (typeof envelope !== "object" || envelope === null) return 0;
@@ -1152,6 +1178,7 @@ async function runAuthorizedRpcMethod(
   id: string,
   markdownBodyBytes?: number,
   requestDeadline?: number,
+  extendRequestDeadline?: (budgetMs: number) => void,
 ): Promise<RpcAnyResponseEnvelope> {
   switch (request.method) {
     case "notes.capabilities":
@@ -1163,7 +1190,16 @@ async function runAuthorizedRpcMethod(
     case "notes.list_notebooks":
       return runNotesListNotebooks(request, runtime, id);
     case "notes.get":
-      return runNotesGet(request, runtime, id, undefined, markdownBodyBytes, requestDeadline);
+      return runNotesGet(
+        request,
+        runtime,
+        id,
+        undefined,
+        markdownBodyBytes,
+        requestDeadline,
+        undefined,
+        extendRequestDeadline,
+      );
     case "notes.create":
       return runNotesCreate(request, runtime, id);
     case "notes.append":
@@ -2259,6 +2295,7 @@ async function runNotesGet(
   markdownBodyBytes?: number,
   requestDeadline?: number,
   notebookPaths?: NotebookPathSource,
+  extendRequestDeadline?: (budgetMs: number) => void,
 ): Promise<RpcAnyResponseEnvelope> {
   // Path-form requests reach here directly when no settings evaluator is
   // configured (the evaluator branch rewrites them to an id first). Resolve
@@ -2378,6 +2415,24 @@ async function runNotesGet(
 
     const first = await inspect();
     if (!isSnapshotView(first)) return first;
+    // The row is known now, so this request's clock is sized by the note: its
+    // chunked budget plus one whole-job allowance and the usual margin. A
+    // larger deadline the server already set is never shortened.
+    const rowBytes = storedDocumentBytes(first.content);
+    const sizeScaledDeadline =
+      clockNow() + chunkedReadDeadlineMs(rowBytes) + PROJECTION_JOB_BASE_MS + 2_000;
+    const originalDeadline = readRequestDeadline(runtime, requestDeadline);
+    const alreadyPassed = originalDeadline <= clockNow();
+    const readDeadline = alreadyPassed
+      ? originalDeadline
+      : Math.max(originalDeadline, sizeScaledDeadline);
+    if (!alreadyPassed) {
+      try {
+        extendRequestDeadline?.(readDeadline - clockNow());
+      } catch {
+        // A host that cannot extend its race keeps the original one.
+      }
+    }
 
     // Policy before the gate: a locked note and a refused envelope are decided
     // from metadata, so they neither wait for a permit nor take one. Reading the
@@ -2395,7 +2450,7 @@ async function runNotesGet(
         note,
         id,
         markdownBodyBytes,
-        requestDeadline,
+        readDeadline,
       );
       return noteReadEnvelope(id, note, read);
     }
@@ -2498,6 +2553,52 @@ type BoundedNoteRead = {
  * half of it is `stored-content-projection.ts`, which is the part that can run
  * off this thread.
  */
+/** Tokens one inline streaming slice consumes before it yields. */
+const STREAM_SLICE_TOKENS = 262_144;
+
+/**
+ * The streaming projection on this thread, in slices, yielding between them so
+ * one large note cannot hold the event loop. It is the answer when no worker
+ * could project the row, and it returns a classification for every envelope:
+ * one that cannot be rendered at all is `unavailable`, exactly as before.
+ */
+async function streamProjectionInSlices(
+  input: ClassifyNoteContentInput,
+): Promise<NoteProjectionClassification> {
+  const nothing = { preservedBlocks: 0, preservedTaskLists: 0 } as const;
+  const envelope = input.envelope;
+  if (typeof envelope !== "object" || envelope === null) {
+    return { outcome: "unavailable", ...nothing };
+  }
+  const record = envelope as Record<string, unknown>;
+  const type = readOwnDataField(record, "type");
+  const data = readOwnDataField(record, "data");
+  if ((type !== "tiptap" && type !== "html") || typeof data !== "string") {
+    return { outcome: "unavailable", ...nothing };
+  }
+  try {
+    const handle = startStreamingMarkdown(data, {
+      maxOutputBytes: input.bodyMarkdownBytes ?? PROJECTION_MARKDOWN_BYTES,
+    });
+    while (!handle.step(STREAM_SLICE_TOKENS)) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    return finishNoteProjection(
+      input,
+      boundMarkdownProjection(
+        { outcome: "serializer_fallback", ...nothing },
+        handle.take(),
+        input.bodyMarkdownBytes,
+      ),
+    );
+  } catch (error) {
+    if (error instanceof StreamingOutputBoundError) {
+      return { outcome: "oversize", ...nothing };
+    }
+    return { outcome: "unavailable", ...nothing };
+  }
+}
+
 async function readBoundedNoteContent(
   runtime: RpcHandlerRuntimeLike,
   contentRefusal: unknown,
@@ -2537,18 +2638,11 @@ async function readBoundedNoteContent(
   }
   const largeDocument = storedDocumentChars(envelope) > readWorkerRoutingChars(runtime);
   const negotiated = bodyMarkdownBytes !== undefined;
-  if (!negotiated && storedDocumentBytes(envelope) > NON_NEGOTIATED_ROW_BYTES) {
-    // A read that did not offer to accept a body cannot receive a row this
-    // large in one frame, and projecting it here — in the worker, or inline
-    // on a miss — would work only to refuse it by the single-frame bound
-    // (or return clamped small markdown for a row the snapshot readers
-    // refuse outright). Answer `oversize` from the row size alone: it is
-    // the signal the MCP proxy retries on with `accept`, and the snapshot
-    // bound above this row (1 MiB) keeps that retry bounded. Rows over
-    // the snapshot bound never reach here — they were refused as
-    // `unavailable` before projection, as they were before this slice.
-    return { contentStatus: "oversize" };
-  }
+  const rowBytes = storedDocumentBytes(envelope);
+  // Routing, not refusal: the chunked structured path is used only inside the
+  // size its spans were measured at. Above it the whole-job path projects the
+  // note, and its streaming fallback renders it in linear time.
+  const chunkedEligible = rowBytes <= STRUCTURED_PROJECTION_BYTES;
   // Read the chunked entry point guarded, like every other port read above: a
   // replacement port whose getter throws is treated as having no chunked path,
   // and the read takes the whole-job path below.
@@ -2564,15 +2658,20 @@ async function readBoundedNoteContent(
     projectChunked = undefined;
   }
   let classification;
-  if (worker !== undefined && negotiated && largeDocument && projectChunked !== undefined) {
+  if (
+    worker !== undefined &&
+    negotiated &&
+    largeDocument &&
+    chunkedEligible &&
+    projectChunked !== undefined
+  ) {
     // A negotiated large read is projected span by span in the worker, under a
-    // whole-read deadline. The deadline is the staging bound clamped to the time
-    // left before this request's deadline, so it can never outlive the request
-    // the daemon already budgeted for (42 s for a negotiated read; see
-    // CHUNKED_READ_DEADLINE_MS and NEGOTIATED_READ_REQUEST_TIMEOUT_MS).
-    // The routing bound (32,768) sits below the read bound (1 MiB).
+    // whole-read deadline. The deadline scales with the row because decode cost
+    // is linear, and it is clamped to the time left before this request's
+    // deadline, so it can never outlive the request the daemon already
+    // budgeted for (see chunkedReadDeadlineMs and negotiatedReadTimeoutMs).
     const deadlineMs = Math.min(
-      CHUNKED_READ_DEADLINE_MS,
+      chunkedReadDeadlineMs(rowBytes),
       readRequestDeadline(runtime, requestDeadline) - clockNow(),
     );
     let outcome: ChunkedProjectionOutcome | undefined;
@@ -2620,21 +2719,23 @@ async function readBoundedNoteContent(
       }
     }
     if (classification === undefined) {
-      // A negotiated read that misses on the chunked path (worker unavailable,
-      // read deadline passed, or no time left to start it) has no cheap second
-      // path and no inline fallback — exactly as a whole-job miss answers today.
-      // Known limit: a single-span shape (one top-level block holding ~1 MiB,
-      // e.g. one blockquote around thousands of paragraphs) folds in one span
-      // job under the host's global 8 s budget; if that span is killed, this
-      // host-miss path answers `unavailable` with no whole-job fallback (the
-      // fallback above runs only on a strict-refusal outcome). See
-      // docs/usage.md "Note read size".
-      return { contentStatus: "unavailable", contentReason: "read_failed" };
+      // No time left is a deadline, not a size: the server has already stopped
+      // waiting for this answer.
+      if (readRequestDeadline(runtime, requestDeadline) <= clockNow()) {
+        return { contentStatus: "unavailable", contentReason: "read_failed" };
+      }
+      // The chunked path missed or refused (worker unavailable or a span the
+      // structured fold could not take). The note is not refused for it: the
+      // streaming projection renders it in slices on this thread, yielding
+      // between them, so the event loop stays responsive.
+      classification = await streamProjectionInSlices(classifyInput);
     }
   } else if (worker !== undefined && (bodyMarkdownBytes !== undefined || largeDocument)) {
     let projection;
     try {
-      projection = await worker.project(prepared.input);
+      projection = await worker.project(prepared.input, {
+        jobTimeoutMs: projectionJobTimeoutMs(rowBytes),
+      });
     } catch {
       // The host promises not to reject, but a replacement host could. A worker
       // that throws is the same categorical miss as one that dies.
@@ -2642,27 +2743,11 @@ async function readBoundedNoteContent(
     }
     if (projection !== undefined) {
       classification = finishNoteProjection(classifyInput, projection);
-    } else if (bodyMarkdownBytes !== undefined) {
-      // A read that offered a body is the retry of a read that already did not
-      // fit one frame. It has no cheap second path, and the worker has no
-      // answer: the read is unavailable, not a request fault.
-      return { contentStatus: "unavailable", contentReason: "read_failed" };
-    } else if (storedDocumentChars(envelope) > WORKER_ROUTING_CHARS) {
-      // Above the routing bound, decoding inline on this thread is the
-      // stall the worker exists to avoid — at the 1 MiB read bound it is
-      // seconds of event-loop blockage and a nine-figure allocation. A
-      // worker miss there answers `unavailable` instead. (Measured
-      // inline costs at 32,768 chars and below are bounded and small;
-      // the registry value is used, not a runtime routing override, so
-      // the gate means the same thing in every embedding.) Rows at or
-      // under it keep the inline path below, exactly as before.
+    } else if (readRequestDeadline(runtime, requestDeadline) <= clockNow()) {
       return { contentStatus: "unavailable", contentReason: "read_failed" };
     } else {
-      // A caller that did not negotiate must not see a different answer because
-      // this daemon grew a worker. The worker is a way to keep the event loop
-      // free, not a new way for a read to fail: on any miss the read takes the
-      // path it had before the worker existed.
-      classification = finishNoteProjection(classifyInput, projectStoredContent(prepared.input));
+      // No worker answer is not a refused note: stream it here in slices.
+      classification = await streamProjectionInSlices(classifyInput);
     }
   } else {
     classification = finishNoteProjection(classifyInput, projectStoredContent(prepared.input));
@@ -3197,7 +3282,10 @@ function normaliseNoteMetadata(value: unknown): Record<string, unknown> | undefi
     id.length === 0 ||
     title.length === 0 ||
     id.length > STAGE5_RPC_LIMITS.maxIdentifierBytes ||
-    title.length > STAGE5_RPC_LIMITS.maxTitleBytes ||
+    // Owner ruling: a title is bounded by the frame that carries it, never by
+    // a 256-byte rule. This normaliser gates append/update authorization too,
+    // so a note with a longer title must stay addressable.
+    title.length > RPC_FRAME_BYTES ||
     hasControlCharacter(id) ||
     hasControlCharacter(title) ||
     (revision !== undefined && !isRevisionToken(revision))

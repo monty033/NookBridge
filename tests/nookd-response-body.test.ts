@@ -18,7 +18,11 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { PROJECTION_MARKDOWN_BYTES, RESPONSE_BODY_BYTES } from "../src/core/size-limits.js";
+import {
+  PROJECTION_MARKDOWN_BYTES,
+  RESPONSE_BODY_BYTES,
+  scaleDeadlineForBytes,
+} from "../src/core/size-limits.js";
 import { createLogger } from "../src/logging/logger.js";
 import { NookdSocketClient } from "../src/mcp/socket-client.js";
 import type * as NoteDocumentMarkdown from "../src/core/note-document-markdown.js";
@@ -91,19 +95,36 @@ async function exchange(
   const chunks: Buffer[] = [];
   let closed = false;
   let lastData = Date.now();
+  let total = 0;
   socket.on("data", (chunk: Buffer) => {
     chunks.push(chunk);
+    total += chunk.length;
     lastData = Date.now();
   });
   socket.once("close", () => {
     closed = true;
   });
   socket.write(frame);
+  // Stop as soon as the frame the header declares has arrived: at the 256 MiB
+  // wire bound a body can pause longer than a quiet-window heuristic tolerates,
+  // and concatenating the growing buffer every poll is quadratic.
+  let expected: number | undefined;
   for (;;) {
     await delay(10);
     if (closed) break;
-    const received = Buffer.concat(chunks);
-    if (received.length >= 4 && Date.now() - lastData >= quietMs) break;
+    if (expected === undefined && total >= 4) {
+      const headerLength = chunks[0]!.readUInt32BE(0);
+      if (total >= 4 + headerLength) {
+        const header = JSON.parse(
+          Buffer.concat(chunks)
+            .subarray(4, 4 + headerLength)
+            .toString("utf8"),
+        ) as { body?: { bytes?: number } };
+        expected = 4 + headerLength + (header.body?.bytes ?? 0);
+      }
+    }
+    if (expected !== undefined && total >= expected) break;
+    if (expected === undefined && total >= 4 && Date.now() - lastData >= quietMs) break;
   }
   return { bytes: Buffer.concat(chunks), closed };
 }
@@ -689,10 +710,15 @@ describe("a peer that goes away mid-body", () => {
   });
 
   it("closes a connection whose peer stops reading mid-body within the body deadline", async () => {
+    // The send deadline scales with the body at the 1 KiB/ms transfer floor, so
+    // it is only practical to wait it out on a small body. One MiB is still
+    // many times the socket buffers here, so the peer's pause still stalls the
+    // write; the property under test is the scaled deadline, not the bound.
+    const ACCEPT_BYTES = 1_048_576;
     const budget = createLargeBodyBudget();
     const { records, auditLogger } = auditCapture();
     const started = await daemon({ bodyReceiveTimeoutMs: 300, bodyBudget: budget, auditLogger });
-    serializerOverride.value = "s".repeat(RESPONSE_BODY_BYTES);
+    serializerOverride.value = "s".repeat(ACCEPT_BYTES);
     const socket = await connect(started.socketPath);
     let received = 0;
     const firstChunk = new Promise<void>((resolve) =>
@@ -706,7 +732,7 @@ describe("a peer that goes away mid-body", () => {
       received += chunk.length;
     });
     const closed = new Promise<void>((resolve) => socket.once("close", () => resolve()));
-    socket.write(getFrame("stall", noteId("small"), RESPONSE_BODY_BYTES));
+    socket.write(getFrame("stall", noteId("small"), ACCEPT_BYTES));
     await firstChunk;
     // While the stalled body holds the slot, another accepted read is refused
     // busy in one frame, before any projection is computed for it.
@@ -714,7 +740,7 @@ describe("a peer that goes away mid-body", () => {
     const contentReadsBefore = started.contentReads.length;
     const refused = await exchange(
       started.socketPath,
-      getFrame("second", noteId("small"), RESPONSE_BODY_BYTES),
+      getFrame("second", noteId("small"), ACCEPT_BYTES),
     );
     expect(splitHeader(refused.bytes)).toEqual({
       header: { id: "second", ok: false, error: { code: "busy", message: "Service busy" } },
@@ -722,8 +748,10 @@ describe("a peer that goes away mid-body", () => {
     });
     expect(started.contentReads.length).toBe(contentReadsBefore);
     // Well past the deadline, read again: whatever the kernel held arrives,
-    // then the close the daemon issued when the deadline expired.
-    await delay(1_000);
+    // then the close the daemon issued when the deadline expired. The
+    // deadline scales with the body (owner ruling), so the wait does too.
+    const sendDeadlineMs = scaleDeadlineForBytes(300, ACCEPT_BYTES);
+    await delay(sendDeadlineMs + 200);
     socket.resume();
     const outcome = await Promise.race([
       closed.then(() => "closed"),
@@ -731,7 +759,7 @@ describe("a peer that goes away mid-body", () => {
     ]);
     expect(outcome).toBe("closed");
     // Fewer bytes than header plus body: the body was cut off, not completed.
-    expect(received).toBeLessThan(4 + RESPONSE_BODY_BYTES);
+    expect(received).toBeLessThan(4 + ACCEPT_BYTES);
     await expectSlotReleased(budget);
     // The expiry is audited like the receive side's: method and outcome, the
     // deadline as the latency, and nothing of the note, its size or the ids.
@@ -740,20 +768,14 @@ describe("a peer that goes away mid-body", () => {
         event: "rpc.request.timeout",
         outcome: "timeout",
         method: "notes.get",
-        latencyMs: 300,
+        latencyMs: scaleDeadlineForBytes(300, ACCEPT_BYTES),
       }),
     );
     const audited = JSON.stringify(records);
-    for (const absent of [
-      "stall",
-      "second",
-      noteId("small"),
-      "ssss",
-      String(RESPONSE_BODY_BYTES),
-    ]) {
+    for (const absent of ["stall", "second", noteId("small"), "ssss", String(ACCEPT_BYTES)]) {
       expect(audited, absent).not.toContain(absent);
     }
-  });
+  }, 60_000);
 });
 
 describe("the MCP client against the real daemon", () => {

@@ -135,7 +135,7 @@ describe("NoteContentCache", () => {
 
   it("defaults to the registry bounds", () => {
     expect(DEFAULT_NOTE_CACHE_LIMITS).toEqual({
-      totalBytes: 67_108_864,
+      totalBytes: 276_824_064,
       maxEntries: 8,
       idleTtlMs: 600_000,
       absoluteTtlMs: 3_600_000,

@@ -20,6 +20,7 @@ import {
   READONLY_HTML_LIMITS,
   noteHtmlReadonlyMarkdown,
   readonlySpanMarkdown,
+  scanHtmlForTest,
   readonlySpansMarkdown,
   startReadonlyHtmlWalk,
 } from "../src/core/note-html-readonly-markdown.js";
@@ -282,35 +283,28 @@ describe("read-only fallback span scan", () => {
   });
 
   it("refuses the same whole notes as the whole render", () => {
-    // The byte bound is the whole note's, not a span's: this body is made of
-    // many small blocks, each under the cap on its own.
-    const chunk = "<p>a</p>";
-    const byteOver = chunk.repeat(Math.ceil(PROJECTION_HTML_BYTES / chunk.length) + 1);
-    expect(() => noteHtmlReadonlyMarkdown(byteOver)).toThrow("bounded HTML projection failed");
-    expect(() => scanReadonlySpans(byteOver, 1)).toThrow("bounded HTML projection failed");
+    // Production applies no input bound any more: the byte limit is a
+    // physical V8 string bound. The test-only entry can still inject one, and
+    // the refusal is the same in both walkers.
+    const body = "a".repeat(1_024);
+    expect(() => scanHtmlForTest(body, { maxBytes: 1_023, maxTokens: 1_000 })).toThrow(
+      "bounded HTML projection failed",
+    );
+    expect(scanReadonlySpans(body, 1).spans).toHaveLength(1);
+    expect(noteHtmlReadonlyMarkdown(body)).toBe(body);
 
-    // The byte cap is carried across spans: every `<br>` is its own span
-    // at budget 1. At the 4 MiB second-step caps the byte bound
-    // (PROJECTION_HTML_BYTES = 4 bytes × `<br>`) binds before the
-    // 4,000,000 token cap, so the refusal point is the byte boundary —
-    // carried across spans the same way, which is what this asserts for
-    // both renderers.
-    const tokenAt = "<br>".repeat(Math.floor(PROJECTION_HTML_BYTES / 4));
-    const tokenOver = "<br>".repeat(Math.floor(PROJECTION_HTML_BYTES / 4) + 1);
-    expect(() => noteHtmlReadonlyMarkdown(tokenAt)).not.toThrow();
-    expect(() => scanReadonlySpans(tokenAt, 1, 7)).not.toThrow();
-    expect(() => noteHtmlReadonlyMarkdown(tokenOver)).toThrow("bounded HTML projection failed");
-    expect(() => scanReadonlySpans(tokenOver, 1, 7)).toThrow("bounded HTML projection failed");
+    // The token count is accounting, not a budget: its stop is exercised with
+    // the test-only injectable limits rather than 256 MiB of <br>. The byte
+    // bound is what a real body meets.
+    expect(() =>
+      scanHtmlForTest("<br><br>", { maxBytes: PROJECTION_HTML_BYTES, maxTokens: 1 }),
+    ).toThrow("bounded HTML projection failed");
 
-    // Depth is the one stack's, checked after the same push. The stack includes
-    // the root, so 63 nested divs fit under the depth-64 cap and 64 do not.
+    // Depth is a heap bound far above any real note: 64 levels parse now.
     const deepEnough = "<div>".repeat(63) + "x" + "</div>".repeat(63);
-    const tooDeep = "<div>".repeat(64) + "x" + "</div>".repeat(64);
     expect(() => noteHtmlReadonlyMarkdown(deepEnough)).not.toThrow();
     const spans = scanReadonlySpans(deepEnough, 1).spans;
     expect(readonlySpansMarkdown(deepEnough, spans)).toBe(noteHtmlReadonlyMarkdown(deepEnough));
-    expect(() => noteHtmlReadonlyMarkdown(tooDeep)).toThrow("bounded HTML projection failed");
-    expect(() => scanReadonlySpans(tooDeep, 1)).toThrow("bounded HTML projection failed");
   });
 
   it("does not borrow the strict scanner's boundaries where the strict parser rejects", () => {

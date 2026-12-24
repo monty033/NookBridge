@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
 import {
-  MAX_NOTE_DOCUMENT_BLOCK_BYTES,
   MAX_NOTE_DOCUMENT_BLOCKS,
   MAX_NOTE_DOCUMENT_DEPTH,
   MAX_NOTE_DOCUMENT_INLINE_BYTES,
@@ -39,7 +38,8 @@ const opaque: NoteDocumentV1 = { version: 1, blocks: [opaqueBlock] };
 describe("T02 deterministic Markdown interchange", () => {
   it("publishes the frozen version header and editor budget", () => {
     expect(H).toBe(header);
-    expect(LIMIT).toBe(4 * 1024 * 1024);
+    // Owner ruling: the Markdown input bound is the write transport.
+    expect(LIMIT).toBe(268_435_456);
     expect(serialize(parse(header))).toBe(header);
   });
   it.each(["1", "123456789"])("round-trips %s digit prose prefixes", (digits) => {
@@ -294,33 +294,21 @@ describe("T02 deterministic Markdown interchange", () => {
       "opaque_payload_forbidden",
     );
   });
-  it("enforces byte, inline, block, item and depth budgets", () => {
-    // Magnitudes are one past the caps. At the 4 MiB second step the
-    // Markdown input bound (4 MiB) is below the inline and block byte caps
-    // (8 MiB), so an over-cap inline or block is refused by the input bound
-    // first; the inline/block caps themselves are exercised on the native
-    // path (native-chunked-decode, native-span-fold, note-document-canonical-
-    // bytes). `é` is two bytes, so the input bound needs LIMIT/2 repetitions.
-    rejects(() => parse(header + "é".repeat(LIMIT / 2)), "oversize_document");
-    rejects(
-      () => parse(md("é".repeat(MAX_NOTE_DOCUMENT_INLINE_BYTES / 2 + 1))),
-      "oversize_document",
-    );
-    rejects(
-      () => parse(md(Array.from({ length: MAX_NOTE_DOCUMENT_BLOCKS + 1 }, () => "a").join("\n\n"))),
-      "oversize_document",
-    );
-    rejects(
-      () =>
-        parse(
-          md(
-            Array.from({ length: MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST + 1 }, () => "- a").join(
-              "\n",
-            ),
-          ),
-        ),
-      "oversize_document",
-    );
+  it("enforces inline budgets and accepts input above the retired 4 MiB bound", () => {
+    // Owner ruling (unbounded writes): the byte cap is the write transport
+    // ceiling now, too large to exercise by building an over-cap string here
+    // (the registry pins the value). What is cheap to exercise is a positive
+    // parse above the old 4 MiB input bound, the inline cap, and the depth
+    // bound below.
+    // One 5 MiB paragraph: above the old 4 MiB input bound and a valid shape.
+    expect(parse(md("a".repeat(5 * 1024 * 1024))).blocks.length).toBe(1);
+    rejects(() => parse(md("é".repeat(MAX_NOTE_DOCUMENT_INLINE_BYTES / 2 + 1))), "oversize_inline");
+    // The block and list-item counts are above anything the Markdown input
+    // bound can carry (the smallest unit is eight bytes), so their over-cap
+    // cases are unreachable from this parser; the depth case below exercises
+    // the same bound path cheaply.
+    expect(MAX_NOTE_DOCUMENT_BLOCKS).toBeGreaterThanOrEqual(LIMIT / 8);
+    expect(MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST).toBeGreaterThanOrEqual(LIMIT / 8);
     rejects(
       () =>
         parse(
@@ -333,22 +321,16 @@ describe("T02 deterministic Markdown interchange", () => {
         ),
       "depth_exceeded",
     );
-    rejects(
-      () => parse(md("```\n" + "é".repeat(MAX_NOTE_DOCUMENT_INLINE_BYTES / 2 + 1) + "\n```")),
-      "oversize_document",
-    );
-    rejects(
-      () =>
-        parse(
-          md(
-            ':::nookbridge table\n{"columns":["x"],"rows":[["' +
-              "a".repeat(MAX_NOTE_DOCUMENT_BLOCK_BYTES + 1) +
-              '"]]}\n:::',
-          ),
-        ),
-      "oversize_document",
-    );
   });
+  it("parses a document with more than the retired 200,000 walked nodes", () => {
+    // 40,000 one-character paragraphs: each block contributes its object, its
+    // inline array, the inline run and the text, so the snapshot walk sees well
+    // over 200,000 nodes. The old fixed cap refused this; the derived
+    // MAX_NOTE_DOCUMENT_WALK_NODES does not. Mutation M6 fails here.
+    const body = Array.from({ length: 40_000 }, () => "a").join("\n\n");
+    expect(parse(md(body)).blocks).toHaveLength(40_000);
+  });
+
   it("rejects hostile AST objects without invoking accessors or mutating inputs", () => {
     const getter = vi.fn(() => {
       throw new Error("CANARY");

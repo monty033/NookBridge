@@ -9,7 +9,11 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { RPC_FRAME_BYTES, REQUEST_BODY_BYTES } from "../src/core/size-limits.js";
+import {
+  RPC_FRAME_BYTES,
+  REQUEST_BODY_BYTES,
+  scaleDeadlineForBytes,
+} from "../src/core/size-limits.js";
 import { createLogger } from "../src/logging/logger.js";
 import { createLargeBodyBudget, type LargeBodyBudget } from "../src/service/large-body-budget.js";
 import {
@@ -334,7 +338,9 @@ describe("nookd protocol-2 negotiation and legacy compatibility", () => {
 });
 
 describe("nookd request bodies", () => {
-  it("accepts and dispatches exactly REQUEST_BODY_BYTES", async () => {
+  // The transport ceiling is 256 MiB, so this test moves a quarter of a GiB
+  // through the real socket; its timeout is raised with the ceiling.
+  it("accepts and dispatches exactly REQUEST_BODY_BYTES", { timeout: 600_000 }, async () => {
     const { socketPath, createNote, records, budget } = await fixture();
     const body = Buffer.alloc(REQUEST_BODY_BYTES, "x".charCodeAt(0));
     const socket = await connect(socketPath);
@@ -619,6 +625,7 @@ describe("nookd body failure containment", () => {
       abuseBounds: { bodyReceiveTimeoutMs, connectionIdleTimeoutMs },
     });
     const body = Buffer.alloc(1_000, 120);
+    const bodyDeadlineMs = scaleDeadlineForBytes(bodyReceiveTimeoutMs, body.length);
     const socket = await connect(socketPath);
     const startedMs = Date.now();
     socket.write(createBodyHeader("deadline", body));
@@ -633,12 +640,12 @@ describe("nookd body failure containment", () => {
         await delay(10);
       }
     })();
-    const boundMs = bodyReceiveTimeoutMs * 5;
+    const boundMs = bodyDeadlineMs * 5;
     const closedMs = await Promise.race([closedAt, delay(boundMs).then(() => undefined)]);
     expect(closedMs, "the body deadline did not close the connection").toBeDefined();
     await sender;
     const elapsedMs = (closedMs ?? Number.POSITIVE_INFINITY) - startedMs;
-    expect(elapsedMs).toBeGreaterThanOrEqual(bodyReceiveTimeoutMs - 20);
+    expect(elapsedMs).toBeGreaterThanOrEqual(bodyDeadlineMs - 20);
     expect(elapsedMs).toBeLessThan(boundMs);
     expect(boundMs).toBeLessThan(connectionIdleTimeoutMs);
 
@@ -647,7 +654,7 @@ describe("nookd body failure containment", () => {
         event: "rpc.request.timeout",
         outcome: "timeout",
         method: "notes.create",
-        latencyMs: bodyReceiveTimeoutMs,
+        latencyMs: bodyDeadlineMs,
       }),
     );
     expect(records.filter((record) => record.event === "rpc.request.dispatched")).toEqual([]);

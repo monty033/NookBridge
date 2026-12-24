@@ -18,6 +18,7 @@ import {
   type NotesnookConflictResolveSeam,
 } from "../src/core/notesnook-conflict-resolve-wiring.js";
 import { STAGE4_WRITE_LIMITS } from "../src/core/notesnook-write-contract.js";
+import { RPC_FRAME_BYTES } from "../src/core/size-limits.js";
 
 const LOCAL_BODY = '<p data-block-id="l1">local edit</p>';
 const REMOTE_BODY = '<p data-block-id="r1">remote edit</p>';
@@ -45,7 +46,7 @@ const SLOT_NAMES = [
 ] as const;
 const COPY_SUFFIX = " (bridge copy)";
 /** A title that is already at the write limit and ends in the suffix, so its copy title equals it. */
-const COLLIDING_TITLE = `${"t".repeat(STAGE4_WRITE_LIMITS.maxTitleLength - COPY_SUFFIX.length)}${COPY_SUFFIX}`;
+const COLLIDING_TITLE = `${"t".repeat(RPC_FRAME_BYTES - COPY_SUFFIX.length)}${COPY_SUFFIX}`;
 
 type SlotName = keyof NotesnookConflictResolveSeam;
 type Row = Record<string, unknown>;

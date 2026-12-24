@@ -1,6 +1,8 @@
 import { Buffer } from "node:buffer";
 import { describe, expect, it } from "vitest";
 
+import { RPC_FRAME_BYTES } from "../src/core/size-limits.js";
+
 import {
   diagnoseExactNotePath,
   type ExactNotePathSource,
@@ -116,7 +118,9 @@ describe("read-only exact-path diagnostic", () => {
     await expect(runPathDiagnostic("", runtime)).resolves.toMatchObject({
       title: "unavailable",
     });
-    await expect(runPathDiagnostic("x".repeat(513), runtime)).resolves.toMatchObject({
+    await expect(
+      runPathDiagnostic("x".repeat(RPC_FRAME_BYTES + 1), runtime),
+    ).resolves.toMatchObject({
       title: "unavailable",
     });
     await expect(runPathDiagnostic("bad\u0000path", runtime)).resolves.toMatchObject({

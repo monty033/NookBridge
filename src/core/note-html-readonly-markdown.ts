@@ -1,13 +1,14 @@
 import { Buffer } from "node:buffer";
 import { PROJECTION_HTML_BYTES } from "./size-limits.js";
 
-// Staging token cap for the 4 MiB second step (#337): the most tokens a
-// ≤4 MiB row tokenises into is ~2.1M (≥2 bytes per token); 4,000,000
-// leaves ~2× headroom and the derived byte cap binds first in practice.
-// The ceiling step replaces it.
-const MAX_TOKENS = 4_000_000;
-const MAX_DEPTH = 64;
-const MAX_BYTES = PROJECTION_HTML_BYTES;
+// Token count is an accounting quantity, not a budget: the byte bound already
+// bounds how many tokens a body can hold (a token is at least one byte), so the
+// counter only has to not overflow.
+const MAX_TOKENS = Number.MAX_SAFE_INTEGER;
+// Both are physical bounds, not content rules: the stack is heap frames (one
+// per open element, so depth costs no recursion) and the input is a V8 string.
+// No note is refused for its size or nesting.
+const MAX_DEPTH = Number.MAX_SAFE_INTEGER;
 type Node = { tag: string; attrs: Record<string, string>; children: Array<Node | string> };
 /**
  * The fallback's production caps. The span scanner takes the same object, so a
@@ -15,16 +16,31 @@ type Node = { tag: string; attrs: Record<string, string>; children: Array<Node |
  * are per note, not per span, and both are charged across every step.
  */
 export const READONLY_HTML_LIMITS: { maxBytes: number; maxTokens: number } = Object.freeze({
-  maxBytes: MAX_BYTES,
+  maxBytes: Number.MAX_SAFE_INTEGER,
   maxTokens: MAX_TOKENS,
 });
+
+/** Default limits for the test-only tree entry; production applies none. */
+const TEST_LIMITS = { maxBytes: PROJECTION_HTML_BYTES, maxTokens: 4_000_000 };
 const voidTags = new Set(["br", "hr", "img", "col", "source", "input"]);
 const cleanControls = (value: string, preserveNewline = false): string => {
-  let result = "";
-  for (const char of value) {
-    const code = char.codePointAt(0)!;
+  // Fast path: no control character means the string is returned as it is.
+  // A text run can be the whole body, and building it one character at a
+  // time cost a rope node per character.
+  let first = -1;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if ((code < 0x20 && !(preserveNewline && code === 0x0a)) || code === 0x7f) {
+      first = index;
+      break;
+    }
+  }
+  if (first === -1) return value;
+  let result = value.slice(0, first);
+  for (let index = first; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
     if ((code < 0x20 && !(preserveNewline && code === 0x0a)) || code === 0x7f) continue;
-    result += char;
+    result += value[index];
   }
   return result;
 };
@@ -88,7 +104,13 @@ interface WalkState {
  */
 export interface ReadonlyHtmlWalkSink {
   /** A whole top-level entry begins at `startOffset`, after `startToken` tokens. */
-  entry(startToken: number, startOffset: number): void;
+  entry?(startToken: number, startOffset: number): void;
+  /** An element opens. `token` is its raw `<...>` text. */
+  open?(tag: string, token: string, startOffset: number): void;
+  /** An element closes, in the tokenizer's own matching order. */
+  close?(tag: string): void;
+  /** A text run, already entity-decoded and control-cleaned. */
+  text?(value: string, startOffset: number): void;
 }
 export interface ReadonlyHtmlWalkLimits {
   readonly maxBytes: number;
@@ -267,6 +289,7 @@ class ReadonlyHtmlWalker implements ReadonlyHtmlWalkHandle {
         const idx = state.stack.map((n) => n.tag).lastIndexOf(tag);
         if (idx > 0) state.stack.length = idx;
       }
+      this.sink?.close?.(tag);
       return;
     }
     const open = /^<([\w-]+)/.exec(token);
@@ -296,7 +319,9 @@ class ReadonlyHtmlWalker implements ReadonlyHtmlWalkHandle {
       state.stack.at(-1)!.node!.children.push(node);
       if (!selfContained) state.stack.push({ tag, start: index, node });
     } else {
-      if (topLevel) this.sink!.entry(state.count - 1, index);
+      if (topLevel) this.sink!.entry?.(state.count - 1, index);
+      this.sink!.open?.(tag, token, index);
+      if (selfContained) this.sink!.close?.(tag);
       if (!selfContained) state.stack.push({ tag, start: index });
     }
     if (!selfContained && state.stack.length > MAX_DEPTH)
@@ -307,10 +332,12 @@ class ReadonlyHtmlWalker implements ReadonlyHtmlWalkHandle {
     if (this.state.dropping) return;
     if (this.build) {
       this.state.stack.at(-1)!.node!.children.push(decode(value));
+    } else if (this.sink!.text !== undefined) {
+      this.sink!.text(decode(value), start);
     } else if (this.state.stack.length === 1) {
       // A text token is a whole entry by itself; the packer only needs its start
       // because the next entry's start (or the end of the body) closes it.
-      this.sink!.entry(this.state.count - 1, start);
+      this.sink!.entry?.(this.state.count - 1, start);
     }
   }
 }
@@ -339,10 +366,7 @@ export function startReadonlyHtmlWalk(
  */
 export function scanHtmlForTest(
   html: string,
-  limits: { maxBytes: number; maxTokens: number } = {
-    maxBytes: MAX_BYTES,
-    maxTokens: MAX_TOKENS,
-  },
+  limits: { maxBytes: number; maxTokens: number } = TEST_LIMITS,
 ): Array<Node | string> {
   const walk = startReadonlyHtmlWalk(html, limits);
   while (!walk.step(Number.POSITIVE_INFINITY)) {
@@ -373,11 +397,13 @@ const rawText = (nodes: Array<Node | string>): string =>
  */
 const ASCII_PUNCTUATION = /[!-/:-@[-`{-~]/;
 const WORD_CHARACTER = /[A-Za-z0-9]/;
-const escapeSyntax = (value: string): string =>
+export const escapeSyntax = (value: string): string =>
   value.replace(/[\\`*_<>!~|]/g, (match: string, offset: number, whole: string) => {
     if (match === "\\") {
       const next = whole[offset + 1];
-      return next !== undefined && ASCII_PUNCTUATION.test(next) ? "\\\\" : "\\";
+      // At the end of a run the next character is unknown (a marker may
+      // follow in another node), so it is always doubled there.
+      return next === undefined || ASCII_PUNCTUATION.test(next) ? "\\\\" : "\\";
     }
     if (match === "_") {
       const previous = whole[offset - 1];
@@ -393,9 +419,9 @@ const escapeSyntax = (value: string): string =>
     }
     return `\\${match}`;
   });
-const escapeText = (value: string): string =>
+export const escapeText = (value: string): string =>
   escapeSyntax(value).replace(/\[/g, "\\[").replace(/\]/g, "\\]");
-const escapeLineStart = (value: string): string =>
+export const escapeLineStart = (value: string): string =>
   value
     .replace(/^([ \t]*)(#{1,3})(?=[ \t])/gm, "$1\\$2")
     .replace(/^([ \t]*)([-+*])(?=[ \t])/gm, "$1\\$2")

@@ -136,7 +136,9 @@ describe("task-list titles", () => {
     expect(serializeNoteDocumentMarkdown(removed)).not.toContain("title=");
   });
 
-  it.each(["x".repeat(257), "bad\nname", "\ud800", 42])("rejects invalid title %s", (title) => {
+  // 257 bytes is valid under the owner ruling (the task title is a body field
+  // bounded by the write transport); only genuinely invalid values remain.
+  it.each(["bad\nname", "\ud800", 42])("rejects invalid title %s", (title) => {
     const document = {
       version: 1,
       blocks: [
@@ -319,11 +321,11 @@ describe("task-list titles", () => {
     },
   );
 
-  it("refuses a root titled rich list with an oversized title", () => {
+  it("accepts a root titled rich list above the retired 256-byte title rule", () => {
     const native = wrap(
       `<ul class="checklist" data-title="${"x".repeat(257)}"><li class="checklist--item"><p>root</p></li></ul>`,
     );
-    expect(() => decodeNoteDocumentNative(native, binding)).toThrow();
+    expect(() => decodeNoteDocumentNative(native, binding)).not.toThrow();
   });
 
   it("normalizes an empty top-level rich-list title to absent on edited serialization", () => {

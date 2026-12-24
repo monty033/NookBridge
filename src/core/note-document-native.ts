@@ -2107,6 +2107,42 @@ const MARKDOWN_LIMIT_ERRORS: ReadonlySet<NoteDocumentErrorCode> = new Set([
 ]);
 
 /**
+ * Text the Markdown grammar represents by construction.
+ *
+ * Deliberately tiny: only printable ASCII, starting and ending with something
+ * that is not whitespace, and containing nothing Markdown can read as syntax.
+ * Any other text - any JS whitespace (a paragraph line starting with it is
+ * refused by the parser, and U+2028/U+2029 break a heading line), any
+ * non-ASCII, any Markdown-significant character, any mark, any line break -
+ * runs the full round-trip probe. Being wrong here loses data, so the answer
+ * is "trivial" only when it is obvious.
+ */
+const TRIVIAL_TEXT = /^[A-Za-z0-9](?:[A-Za-z0-9 .,;:'"()?!]*[A-Za-z0-9.,;:'"()?!])?$/;
+
+function isTrivialText(text: string): boolean {
+  if (!TRIVIAL_TEXT.test(text)) return false;
+  // A digit run followed by an ordered-list marker begins a list block.
+  if (/^\d{1,9}[.)] /.test(text)) return false;
+  return true;
+}
+
+/**
+ * Shapes the Markdown grammar represents by construction, so the per-block
+ * round-trip probe can be skipped.
+ *
+ * Only a plain paragraph or heading is listed, with at least one inline, no
+ * marks, and every run trivial ({@link isTrivialText}). Anything richer still
+ * runs the probe.
+ */
+function isTriviallyRepresentable(block: NoteBlock): boolean {
+  if (block.type !== "paragraph" && block.type !== "heading") return false;
+  if (block.inlines.length === 0) return false;
+  return block.inlines.every(
+    (run) => (run.marks === undefined || run.marks.length === 0) && isTrivialText(run.text),
+  );
+}
+
+/**
  * A native block is only modelled when the public Markdown interchange can
  * represent it losslessly. A safe native shape outside that grammar stays as
  * one opaque reference instead of making the whole note fall back.
@@ -2123,6 +2159,7 @@ const MARKDOWN_LIMIT_ERRORS: ReadonlySet<NoteDocumentErrorCode> = new Set([
  * only by a native `document_bounds_exceeded`.
  */
 function preserveIfMarkdownUnrepresentable(block: NoteBlock): void {
+  if (isTriviallyRepresentable(block)) return;
   try {
     serializeNoteDocumentMarkdown({ version: 1, blocks: [block] });
   } catch (error) {
@@ -2388,18 +2425,19 @@ interface DecodeInput {
  * Shared with the chunked entry point so that the two cannot classify an
  * envelope, or a binding, differently from one another.
  */
-function decodeInput(envelope: unknown, binding: NativeNoteBinding): DecodeInput {
-  const key = bindingKey(binding, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES);
-  const r = record(snapshot(envelope, MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES), ["type", "data"]);
+function decodeInput(
+  envelope: unknown,
+  binding: NativeNoteBinding,
+  maxBytes: number = MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
+): DecodeInput {
+  const key = bindingKey(binding, maxBytes);
+  const r = record(snapshot(envelope, maxBytes), ["type", "data"]);
   if ((r.type !== "html" && r.type !== "tiptap") || typeof r.data !== "string")
     defer("envelope_shape");
   // A string body under an unknown type is still scanned as markup, so its
   // class is certified like any other; with no string body there is none.
   const data = typeof r.data === "string" ? r.data : "";
-  const original = bounded(
-    { type: r.type as NotesnookStoredContent["type"], data },
-    MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES,
-  );
+  const original = bounded({ type: r.type as NotesnookStoredContent["type"], data }, maxBytes);
   return { key, data, original };
 }
 
@@ -3014,9 +3052,16 @@ export function decodeNoteDocumentNative(
    * valid value decodes the same document.
    */
   spanNodes?: number,
+  /**
+   * Input bound for this decode. Omitted, the read path's
+   * `MAX_NOTE_DOCUMENT_NATIVE_DECODE_BYTES`. A write path that must decode the
+   * stored row it is replacing passes its transport-sized bound here; this is
+   * a memory bound for a buffer that must exist whole, not a note-size rule.
+   */
+  maxDecodeBytes?: number,
 ): { readonly document: NoteDocumentV1; readonly context: NativeNoteContext } {
   return scanned(() => {
-    const { key, data, original } = decodeInput(envelope, binding);
+    const { key, data, original } = decodeInput(envelope, binding, maxDecodeBytes);
     const roots = elements(parseHtml(data));
     if (!roots.length && data.trim()) defer("document_without_blocks");
     let content: HtmlNode[] = roots;

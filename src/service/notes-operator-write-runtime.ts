@@ -41,7 +41,7 @@ import type { RpcErrorCode } from "./rpc-protocol.js";
 import type { OperatorPeer } from "./operator-server.js";
 import type { OperationRecord, OperationState } from "./notes-undo-store.js";
 import type { NotesnookListKind } from "../core/notesnook-write-list-intent.js";
-import { NON_NEGOTIATED_ROW_BYTES } from "../core/size-limits.js";
+import { WRITE_TRANSPORT_BYTES } from "../core/size-limits.js";
 
 /** Bounded native stored content envelope. */
 export interface OperatorStoredContent {
@@ -296,21 +296,21 @@ export function createOperatorWriteRuntime(
     if (typeof observed.revision !== "string" || !REVISION_TOKEN.test(observed.revision)) {
       return fail("service_unavailable");
     }
-    // The operator surface keeps the pre-1 MiB read bound (see the view
-    // gate in operator-discovery-runtime.ts): refuse before the inline
-    // decode, fast. Follow-up: nookctl / the operator transport cannot
-    // fetch notes over 256 KiB.
-    if (
-      typeof observed.content.data !== "string" ||
-      byteLength(observed.content.data) > NON_NEGOTIATED_ROW_BYTES
-    ) {
-      return fail("service_unavailable");
-    }
+    // Owner ruling (unbounded writes): the stored row is no longer refused
+    // for its size. The operator transport is still single-frame (framing),
+    // so the practical bound on an operator edit is the 64 KiB frame that
+    // carries the new Markdown and returns the preimage - not this row gate.
+    // The decode gets the write transport bound, like every other write.
     try {
-      const decoded = decodeNoteDocumentNative(observed.content, {
-        noteId,
-        revision: observed.revision,
-      });
+      const decoded = decodeNoteDocumentNative(
+        observed.content,
+        {
+          noteId,
+          revision: observed.revision,
+        },
+        undefined,
+        WRITE_TRANSPORT_BYTES,
+      );
       return {
         revision: observed.revision,
         document: decoded.document,

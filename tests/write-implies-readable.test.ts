@@ -1,19 +1,16 @@
 /**
- * Write implies readable — issue #331's invariant, tested at the boundary that
- * carries the risk.
+ * The owner ruling on write sizes (the unbounded-write amendment), tested at
+ * the boundary that used to carry the risk.
  *
- * The bridge accepts a note if the sync server would take it, and the write path
- * admits a stored row only up to `ADMISSION_ROW_BYTES`. The read path refuses a
- * row above `STORED_CONTENT_READ_BYTES`, and the registry guarantees that
- * threshold is never below admission — so a row the write path produces is one
- * the read path can open. A row produced but refused would be a note the owner
- * can see in the app and cannot open here.
+ * NookBridge imposes no note-size limit stricter than Notesnook's own, and
+ * Notesnook has none. The write path therefore does not refuse a produced row
+ * for its size. This file keeps the tests for the rules that remain (an empty
+ * row is unreadable, a malformed codec result is a content fault) and replaces
+ * the old admission-threshold tests with their inverse: a row well above the
+ * retired 262,144-byte admission cap is written.
  *
- * The reachable case is not one huge body. `notes.append` composes a fragment
- * onto the stored content, and while each fragment is bounded on its own, the
- * composed row was bounded only by the codec's allocation guard — four times
- * the admission rule. Repeated appends therefore crossed the admission bound
- * with every individual step passing. These tests drive that path.
+ * The retired value is kept here as a literal on purpose: it is history, not a
+ * live bound, and importing it from the registry would imply it still is one.
  */
 
 import { Buffer } from "node:buffer";
@@ -34,6 +31,12 @@ import { createRevisionToken } from "../src/core/notesnook-write-contract.js";
 const NOTE_ID = "0123456789abcdef01234567";
 const CONTENT_ID = "content-1";
 const EDITED_AT = 1_700_000_000_000;
+
+/**
+ * The admission cap this ruling retired. A produced row above it must now be
+ * written; if a 262,144-byte cap is ever re-added, the tests below fail.
+ */
+const RETIRED_ADMISSION_ROW_BYTES = 262_144;
 
 interface FakeNote {
   id: string;
@@ -153,48 +156,33 @@ function seededDocumentOf(bytes: number): string {
   return `<div data-type="document"><p>${body}</p></div>`;
 }
 
-describe("write implies readable", () => {
-  it("lets the codec's bound stay looser than admission, and says so", () => {
-    // The codec bound is an allocation guard. If this ever inverts, the adapter
-    // check below becomes dead code and this test says so.
+describe("writes are not capped below the transport", () => {
+  it("lets the codec's guard stay looser than admission, and says so", () => {
+    // The codec guard is an allocation guard sized from the transport, not a
+    // note-size rule. If this ever inverts, the guard would start refusing
+    // what the transport can deliver.
     expect(MARKDOWN_CODEC_STORED_BYTES).toBeGreaterThan(ADMISSION_ROW_BYTES);
   });
 
-  it("refuses an append that would compose a row past admission, before any mutation", async () => {
-    const seeded = seededDocumentOf(ADMISSION_ROW_BYTES - 512);
-    const { database, calls, stored } = createFakeDatabase({
-      content: { id: CONTENT_ID, noteId: NOTE_ID, type: "html", data: seeded },
-    });
+  it("writes a produced row well above the retired admission cap", async () => {
+    const rowBytes = RETIRED_ADMISSION_ROW_BYTES * 2;
+    const { database, calls } = createFakeDatabase();
     const adapter = createNotesnookWriteAdapter({
       source: database,
-      codec: DETERMINISTIC_MARKDOWN_CODEC,
+      codec: {
+        ...DETERMINISTIC_MARKDOWN_CODEC,
+        encodeMarkdown: () => ({ type: "html", data: seededDocumentOf(rowBytes) }),
+      } as NotesnookWriteMarkdownCodec,
     });
 
-    // Comfortably inside every per-call limit; only the composed row is over.
-    const fragment = "b".repeat(4_096);
-    expect(Buffer.byteLength(fragment, "utf8")).toBeLessThan(32_768);
-
-    await expect(
-      adapter.appendNote({
-        id: NOTE_ID,
-        markdownFragment: fragment,
-        expectedRevision: createRevisionToken({
-          id: NOTE_ID,
-          dateEdited: EDITED_AT,
-          revisionCounter: 0,
-        }),
-      }),
-    ).rejects.toMatchObject({ code: "too_large" });
-
-    // Nothing was written: no content row, no note update, no timestamp touch.
-    expect(calls.contentUpdate).toHaveLength(0);
-    expect(calls.notesUpdate).toHaveLength(0);
-    expect(calls.notesTouch).toBe(0);
-    expect(stored()?.data).toBe(seeded);
+    expect(await refusalOf(() => adapter.createNote({ title: "Large", content: "x" }))).toBe(
+      "resolved",
+    );
+    expect(calls.notesAdd).toHaveLength(1);
   });
 
-  it("accepts an append whose composed row still fits, and the row stays inside the threshold", async () => {
-    const seeded = seededDocumentOf(ADMISSION_ROW_BYTES - 8_192);
+  it("appends onto a row already above the retired cap, composing an even larger one", async () => {
+    const seeded = seededDocumentOf(RETIRED_ADMISSION_ROW_BYTES + 512);
     const { database, calls, stored } = createFakeDatabase({
       content: { id: CONTENT_ID, noteId: NOTE_ID, type: "html", data: seeded },
     });
@@ -206,7 +194,7 @@ describe("write implies readable", () => {
     await expect(
       adapter.appendNote({
         id: NOTE_ID,
-        markdownFragment: "small paragraph",
+        markdownFragment: "b".repeat(4_096),
         expectedRevision: createRevisionToken({
           id: NOTE_ID,
           dateEdited: EDITED_AT,
@@ -217,13 +205,13 @@ describe("write implies readable", () => {
 
     expect(calls.contentUpdate).toHaveLength(1);
     const composed = stored()?.data ?? "";
-    expect(Buffer.byteLength(composed, "utf8")).toBeLessThanOrEqual(ADMISSION_ROW_BYTES);
+    expect(Buffer.byteLength(composed, "utf8")).toBeGreaterThan(RETIRED_ADMISSION_ROW_BYTES);
   });
 
-  it("refuses a codec that ignores its own bound, because the adapter measures the row", async () => {
-    // An injected codec is a supported seam. One that emits a row above
-    // admission must not be able to write it, whatever its own limits say.
-    const oversized = seededDocumentOf(ADMISSION_ROW_BYTES + 1);
+  it("writes a codec result above the retired cap instead of refusing the codec", async () => {
+    // An injected codec is a supported seam. Its row is no longer measured
+    // against a note-size cap, whatever its own limits say.
+    const oversized = seededDocumentOf(RETIRED_ADMISSION_ROW_BYTES * 2);
     const leakyCodec: NotesnookWriteMarkdownCodec = {
       ...DETERMINISTIC_MARKDOWN_CODEC,
       encodeMarkdown: () => ({ type: "html", data: oversized }),
@@ -235,12 +223,12 @@ describe("write implies readable", () => {
 
     expect(
       await refusalOf(() => adapter.createNote({ title: "Leaky codec", content: "fine" })),
-    ).toBe("too_large");
-    expect(calls.notesAdd).toHaveLength(0);
+    ).toBe("resolved");
+    expect(calls.notesAdd).toHaveLength(1);
   });
 
-  it("reports a too-large update as too_large, not as unsupported content", async () => {
-    const oversized = seededDocumentOf(ADMISSION_ROW_BYTES + 1);
+  it("updates to a row above the retired cap", async () => {
+    const oversized = seededDocumentOf(RETIRED_ADMISSION_ROW_BYTES * 2);
     const { database, calls } = createFakeDatabase();
     const adapter = createNotesnookWriteAdapter({
       source: database,
@@ -250,8 +238,6 @@ describe("write implies readable", () => {
       } as NotesnookWriteMarkdownCodec,
     });
 
-    // The update path used to wrap the encode in a bare catch, which relabelled
-    // the post-encode refusal as a codec failure. Same refusal, wrong diagnosis.
     expect(
       await refusalOf(() =>
         adapter.updateNote({
@@ -264,8 +250,35 @@ describe("write implies readable", () => {
           }),
         }),
       ),
-    ).toBe("too_large");
-    expect(calls.contentUpdate).toHaveLength(0);
+    ).toBe("resolved");
+    expect(calls.contentUpdate).toHaveLength(1);
+  });
+
+  it("accepts rows on both sides of the retired threshold", async () => {
+    const under = seededDocumentOf(RETIRED_ADMISSION_ROW_BYTES - 1);
+    const over = seededDocumentOf(RETIRED_ADMISSION_ROW_BYTES + 1);
+
+    const accepted = createNotesnookWriteAdapter({
+      source: createFakeDatabase().database,
+      codec: {
+        ...DETERMINISTIC_MARKDOWN_CODEC,
+        encodeMarkdown: () => ({ type: "html", data: under }),
+      } as NotesnookWriteMarkdownCodec,
+    });
+    const formerlyRefused = createNotesnookWriteAdapter({
+      source: createFakeDatabase().database,
+      codec: {
+        ...DETERMINISTIC_MARKDOWN_CODEC,
+        encodeMarkdown: () => ({ type: "html", data: over }),
+      } as NotesnookWriteMarkdownCodec,
+    });
+
+    expect(await refusalOf(() => accepted.createNote({ title: "Under", content: "x" }))).toBe(
+      "resolved",
+    );
+    expect(await refusalOf(() => formerlyRefused.createNote({ title: "Over", content: "x" }))).toBe(
+      "resolved",
+    );
   });
 
   it("reports a codec that returns no stored content as a content fault", async () => {
@@ -295,8 +308,7 @@ describe("write implies readable", () => {
     });
 
     // A caller-supplied native envelope is written verbatim; the reader rejects
-    // an empty `data`, so the write path has to reject it first. This is the
-    // same defect as the oversized row, approached from below.
+    // an empty `data`, so the write path has to reject it first.
     expect(
       await refusalOf(() =>
         adapter.updateNote({
@@ -312,32 +324,5 @@ describe("write implies readable", () => {
     ).toBe("unsupported_content");
     expect(calls.contentUpdate).toHaveLength(0);
     expect(stored()?.data).not.toBe("");
-  });
-
-  it("accepts one byte under the threshold and refuses one byte over", async () => {
-    const under = seededDocumentOf(ADMISSION_ROW_BYTES - 1);
-    const over = seededDocumentOf(ADMISSION_ROW_BYTES + 1);
-
-    const accepted = createNotesnookWriteAdapter({
-      source: createFakeDatabase().database,
-      codec: {
-        ...DETERMINISTIC_MARKDOWN_CODEC,
-        encodeMarkdown: () => ({ type: "html", data: under }),
-      } as NotesnookWriteMarkdownCodec,
-    });
-    const refused = createNotesnookWriteAdapter({
-      source: createFakeDatabase().database,
-      codec: {
-        ...DETERMINISTIC_MARKDOWN_CODEC,
-        encodeMarkdown: () => ({ type: "html", data: over }),
-      } as NotesnookWriteMarkdownCodec,
-    });
-
-    expect(await refusalOf(() => accepted.createNote({ title: "Under", content: "x" }))).toBe(
-      "resolved",
-    );
-    expect(await refusalOf(() => refused.createNote({ title: "Over", content: "x" }))).toBe(
-      "too_large",
-    );
   });
 });

@@ -31,7 +31,15 @@ import {
 } from "../core/note-document.js";
 import { serializeNoteDocumentMarkdown } from "../core/note-document-markdown.js";
 import { noteHtmlReadonlyMarkdown } from "../core/note-html-readonly-markdown.js";
-import { PROJECTION_MARKDOWN_BYTES } from "../core/size-limits.js";
+import {
+  noteHtmlStreamingMarkdown,
+  StreamingOutputBoundError,
+} from "../core/note-html-streaming-markdown.js";
+import {
+  PROJECTION_MARKDOWN_BYTES,
+  STRUCTURED_PROJECTION_BYTES,
+  TREE_FALLBACK_BYTES,
+} from "../core/size-limits.js";
 
 const bufferByteLength = Buffer.byteLength;
 
@@ -245,15 +253,25 @@ export function boundMarkdownProjection(
   return { ...base, carriesBody, markdown, markdownBytes };
 }
 
-function readOnlyMarkdownFallback(envelope: unknown): string {
-  if (!envelope || typeof envelope !== "object") throw new Error("unavailable");
-  const candidate = envelope as { type?: unknown; data?: unknown };
-  if (
-    (candidate.type !== "tiptap" && candidate.type !== "html") ||
-    typeof candidate.data !== "string"
-  )
-    throw new Error("unavailable");
-  return noteHtmlReadonlyMarkdown(candidate.data);
+/** The stored body, read without invoking an accessor. */
+function storedData(envelope: unknown): string | undefined {
+  if (!envelope || typeof envelope !== "object") return undefined;
+  const descriptor = Object.getOwnPropertyDescriptor(envelope, "data");
+  if (descriptor === undefined || !("value" in descriptor)) return undefined;
+  return typeof descriptor.value === "string" ? descriptor.value : undefined;
+}
+
+function readOnlyMarkdownFallback(data: string): string {
+  return noteHtmlReadonlyMarkdown(data);
+}
+
+/**
+ * The last renderer: streaming, linear, iterative, bounded by depth and output.
+ * It is the path that must return something for every note the tokenizer can
+ * walk, so it is tried after both the structured decoder and the tree renderer.
+ */
+function streamingMarkdownFallback(data: string, maxOutputBytes: number): string {
+  return noteHtmlStreamingMarkdown(data, { maxOutputBytes });
 }
 
 /**
@@ -276,36 +294,80 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
   let serializationReason: NoteDocumentErrorCode | "unclassified" | undefined;
   let serializationStage: NoteDocumentSerializationStage | undefined;
   const preserved = { blocks: 0, lists: 0 };
-  let markdown: string;
-  let outcome: StoredContentOutcome;
-  try {
-    const decoded = decodeNoteDocumentNative(input.envelope, input.binding);
-    countPreserved(decoded.document.blocks, preserved);
-    if (decoded.document.blocks.length === 0) {
-      markdown = "";
-      outcome = "strict";
-    } else {
-      markdown = serializeNoteDocumentMarkdown(decoded.document);
-      outcome = preserved.blocks > 0 ? "strict_with_preserved_blocks" : "strict";
-    }
-  } catch (error) {
-    // Every throw inside the decoder already arrives as a native refusal
-    // (`guard`). Anything else came from the Markdown steps after a successful
-    // decode, and the serializer's own guard makes those a `NoteDocumentError`
-    // carrying a closed code — the only thing that can tell an operator why a
-    // note is not editable.
-    const failure = classifyFailure(error);
-    if (failure === undefined) {
-      return { outcome: "unavailable", ...nothing, carriesBody: false };
-    }
-    reason = failure.reason;
-    serializationReason = failure.serializationReason;
-    serializationStage = failure.serializationStage;
+  let markdown: string | undefined;
+  let outcome: StoredContentOutcome | undefined;
+  const data = storedData(input.envelope);
+  const dataBytes = data === undefined ? 0 : bufferByteLength(data, "utf8");
+  // Routing, not refusal: the structured decoder is attempted only inside the
+  // size it was measured at. Above it the streaming fallback is the path, and
+  // it returns the whole note.
+  if (dataBytes <= STRUCTURED_PROJECTION_BYTES) {
     try {
-      markdown = readOnlyMarkdownFallback(input.envelope);
-      outcome = "serializer_fallback";
-    } catch {
-      // The fallback could not render it either: nothing decodable is left.
+      const decoded = decodeNoteDocumentNative(input.envelope, input.binding);
+      countPreserved(decoded.document.blocks, preserved);
+      if (decoded.document.blocks.length === 0) {
+        markdown = "";
+        outcome = "strict";
+      } else {
+        markdown = serializeNoteDocumentMarkdown(decoded.document);
+        outcome = preserved.blocks > 0 ? "strict_with_preserved_blocks" : "strict";
+      }
+    } catch (error) {
+      // Every throw inside the decoder already arrives as a native refusal
+      // (`guard`). Anything else came from the Markdown steps after a successful
+      // decode, and the serializer's own guard makes those a `NoteDocumentError`
+      // carrying a closed code — the only thing that can tell an operator why a
+      // note is not editable.
+      const failure = classifyFailure(error);
+      if (failure === undefined) {
+        return { outcome: "unavailable", ...nothing, carriesBody: false };
+      }
+      reason = failure.reason;
+      serializationReason = failure.serializationReason;
+      serializationStage = failure.serializationStage;
+    }
+  }
+  if (markdown === undefined) {
+    // The fallbacks only run on a stored body of a kind the envelope admits; a
+    // malformed envelope is the one shape with nothing to render.
+    if (data !== undefined && input.envelope !== null && typeof input.envelope === "object") {
+      const type = Object.getOwnPropertyDescriptor(input.envelope, "type")?.value;
+      if (type === "tiptap" || type === "html") {
+        // Routing, not refusal: the tree renderer is richer but holds the whole
+        // tree, so only the sizes it was measured at use it. The streaming
+        // renderer is the last path and must always answer.
+        if (dataBytes <= TREE_FALLBACK_BYTES) {
+          try {
+            markdown = readOnlyMarkdownFallback(data);
+            outcome = "serializer_fallback";
+          } catch {
+            // Odd nesting or a token the tree renderer refuses: stream it.
+          }
+        }
+        if (markdown === undefined) {
+          try {
+            markdown = streamingMarkdownFallback(
+              data,
+              input.bodyMarkdownBytes ?? PROJECTION_MARKDOWN_BYTES,
+            );
+            outcome = "serializer_fallback";
+          } catch (error) {
+            // The incremental bound stopped the renderer: the answer is the
+            // same oversize the post-hoc bound would have produced.
+            if (error instanceof StreamingOutputBoundError) {
+              return {
+                outcome: "oversize",
+                carriesBody: false,
+                preservedBlocks: 0,
+                preservedTaskLists: 0,
+              };
+            }
+            // The tokenizer itself refused the body; nothing is left.
+          }
+        }
+      }
+    }
+    if (markdown === undefined) {
       return {
         outcome: "unavailable",
         ...(reason === undefined ? {} : { reason }),
@@ -318,11 +380,12 @@ export function projectStoredContent(input: ProjectStoredContentInput): StoredCo
   // A fallback is counted with its preserved totals only when the decode
   // succeeded: that is the note shape the preservation work is about, and
   // zeroing it would hide whether a refused note even had preserved content.
+  const settledOutcome: StoredContentOutcome = outcome ?? "serializer_fallback";
   const reportsPreserved =
-    PRESERVING_OUTCOMES.has(outcome) ||
-    (serializationReason !== undefined && outcome === "serializer_fallback");
+    PRESERVING_OUTCOMES.has(settledOutcome) ||
+    (serializationReason !== undefined && settledOutcome === "serializer_fallback");
   const result = {
-    outcome,
+    outcome: settledOutcome,
     ...(reason === undefined ? {} : { reason }),
     ...(serializationReason === undefined ? {} : { serializationReason }),
     ...(serializationStage === undefined ? {} : { serializationStage }),

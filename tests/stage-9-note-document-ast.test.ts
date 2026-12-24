@@ -542,10 +542,37 @@ describe("NoteDocumentV1 — opaque-reference sentinel types", () => {
 
 describe("NoteDocumentV1 — resource bounds", () => {
   it("rejects a document with more blocks than the cap", () => {
-    const blocks: NoteParagraphBlock[] = Array.from({ length: MAX_NOTE_DOCUMENT_BLOCKS + 1 }, () =>
-      PARA("x"),
-    );
+    // A sparse array costs only its length, and the validator checks the
+    // length before it walks the blocks.
+    const blocks = new Array(MAX_NOTE_DOCUMENT_BLOCKS + 1) as NoteParagraphBlock[];
     expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks })).toThrow(
+      NoteDocumentError,
+    );
+  });
+
+  it("rejects a paragraph with too many inlines", () => {
+    const inlines = new Array(MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK + 1) as NoteInline[];
+    const bad = { type: "paragraph", inlines } as unknown as NoteBlock;
+    expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks: [bad] })).toThrow(
+      NoteDocumentError,
+    );
+  });
+
+  it("rejects a list with too many items", () => {
+    const items = new Array(MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST + 1);
+    const bad = { type: "bullet-list", items } as unknown as NoteBlock;
+    expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks: [bad] })).toThrow(
+      NoteDocumentError,
+    );
+  });
+
+  it("rejects a task-list item with too many children", () => {
+    const children = new Array(MAX_NOTE_DOCUMENT_TASK_CHILDREN + 1);
+    const bad = {
+      type: "task-list",
+      items: [{ checked: false, inlines: [{ text: "p" }], children }],
+    } as unknown as NoteBlock;
+    expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks: [bad] })).toThrow(
       NoteDocumentError,
     );
   });
@@ -570,48 +597,6 @@ describe("NoteDocumentV1 — resource bounds", () => {
       };
     }
     expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks: [inner] })).toThrow(
-      NoteDocumentError,
-    );
-  });
-
-  it("rejects a paragraph with too many inlines", () => {
-    const inlines: NoteInline[] = Array.from(
-      { length: MAX_NOTE_DOCUMENT_INLINES_PER_BLOCK + 1 },
-      (_, i) => ({ text: `t-${i}` }),
-    );
-    const bad = {
-      type: "paragraph",
-      inlines,
-    } as unknown as NoteBlock;
-    expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks: [bad] })).toThrow(
-      NoteDocumentError,
-    );
-  });
-
-  it("rejects a list with too many items", () => {
-    const items = Array.from({ length: MAX_NOTE_DOCUMENT_LIST_ITEMS_PER_LIST + 1 }, (_, i) => ({
-      inlines: [{ text: `i-${i}` }],
-    }));
-    const bad = {
-      type: "bullet-list",
-      items,
-    } as unknown as NoteBlock;
-    expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks: [bad] })).toThrow(
-      NoteDocumentError,
-    );
-  });
-
-  it("rejects a task-list item with too many children", () => {
-    const children = Array.from({ length: MAX_NOTE_DOCUMENT_TASK_CHILDREN + 1 }, (_, i) => ({
-      checked: false,
-      inlines: [{ text: `c-${i}` }],
-      children: [],
-    }));
-    const bad = {
-      type: "task-list",
-      items: [{ checked: false, inlines: [{ text: "p" }], children }],
-    } as unknown as NoteBlock;
-    expect(() => validateNoteDocument({ version: NOTE_DOCUMENT_VERSION, blocks: [bad] })).toThrow(
       NoteDocumentError,
     );
   });

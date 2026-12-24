@@ -26,6 +26,7 @@ import {
   type NotesnookConflictSideFacts,
 } from "./notesnook-local-conflict-projection.js";
 import { STAGE4_WRITE_LIMITS } from "./notesnook-write-contract.js";
+import { RPC_FRAME_BYTES } from "./size-limits.js";
 
 const MAX_IDENTIFIER_LENGTH = 128;
 const IDENTIFIER_PATTERN = /^[A-Za-z0-9_-]+$/;
@@ -554,11 +555,29 @@ function planFrom(noteId: string, observation: Observation): ResolvePlan {
   };
 }
 
-/** Keep the title's first characters, then append the suffix. The result always differs from the original. */
+/**
+ * Keep the title's first characters, then append the suffix. The result always
+ * differs from the original.
+ *
+ * The title has to travel in one request frame, so the frame is its ceiling
+ * (owner ruling: no smaller title rule exists). The slice walks code points
+ * with an index rather than `Array.from(base)`: materialising one array entry
+ * per character made a large title an out-of-memory allocation, and a title is
+ * exactly the kind of value a caller can make large.
+ */
 export function copyTitleFor(title: string): string {
   const base = title.trim().length === 0 ? UNTITLED_BASE : title;
-  const room = STAGE4_WRITE_LIMITS.maxTitleLength - COPY_TITLE_SUFFIX.length;
-  return `${Array.from(base).slice(0, room).join("")}${COPY_TITLE_SUFFIX}`;
+  const room = RPC_FRAME_BYTES - COPY_TITLE_SUFFIX.length;
+  if (base.length <= room) return `${base}${COPY_TITLE_SUFFIX}`;
+  let end = 0;
+  let units = 0;
+  while (end < base.length) {
+    const width = (base.codePointAt(end) ?? 0) > 0xffff ? 2 : 1;
+    if (units + width > room) break;
+    units += width;
+    end += width;
+  }
+  return `${base.slice(0, end)}${COPY_TITLE_SUFFIX}`;
 }
 
 /**

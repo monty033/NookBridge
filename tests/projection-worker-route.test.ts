@@ -26,7 +26,7 @@ import {
   NoteDocumentNativeError,
 } from "../src/core/note-document-native.js";
 import { NOTE_DOCUMENT_MARKDOWN_HEADER as HEADER } from "../src/core/note-document-markdown.js";
-import { CHUNKED_READ_DEADLINE_MS, CHUNKED_SPAN_TOKENS } from "../src/core/size-limits.js";
+import { CHUNKED_SPAN_TOKENS, chunkedReadDeadlineMs } from "../src/core/size-limits.js";
 import type { ChunkedProjectionOutcome } from "../src/service/projection-worker.js";
 
 const NOTE_ID = "note-1";
@@ -269,9 +269,10 @@ describe("the read path's worker route", () => {
     expect(response.result.markdown).toContain("offloaded");
   });
 
-  it("does not fall back for a read that offered a body", async () => {
-    // The accept path is the retry of a read that already did not fit a frame;
-    // it has no second inline path, so a lost worker is a categorical miss.
+  it("streams inline for a read that offered a body when the worker is lost", async () => {
+    // The accept path is the retry of a read that already did not fit a frame.
+    // A lost worker no longer refuses it: the streaming fallback runs in slices
+    // on this thread and returns the note.
     const { runtime } = runtimeWith(
       () => undefined,
       { id: NOTE_ID, title: "Title", revision: REVISION },
@@ -281,8 +282,8 @@ describe("the read path's worker route", () => {
       markdownBodyBytes: 200_000,
     });
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
-    expect(response.result.contentStatus).toBe("unavailable");
-    expect(response.result.contentReason).toBe("read_failed");
+    expect(response.result.contentStatus).toBe("ok");
+    expect(response.result.markdown).toBeDefined();
   });
 
   it("falls back when the worker throws on a read that made no offer", async () => {
@@ -299,7 +300,7 @@ describe("the read path's worker route", () => {
     expect(response.result.markdown).toContain("offloaded");
   });
 
-  it("answers unavailable when the worker throws", async () => {
+  it("streams inline when the worker throws", async () => {
     const { runtime } = runtimeWith(
       () => {
         throw new Error("worker exploded");
@@ -311,10 +312,10 @@ describe("the read path's worker route", () => {
       markdownBodyBytes: 200_000,
     });
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
-    expect(response.result.contentStatus).toBe("unavailable");
+    expect(response.result.contentStatus).toBe("ok");
   });
 
-  it("answers unavailable when the worker cannot answer", async () => {
+  it("streams inline when the worker cannot answer", async () => {
     // A timed-out or dead worker is a categorical read failure, not an error
     // that escapes the handler.
     const { runtime } = runtimeWith(() => undefined);
@@ -322,8 +323,7 @@ describe("the read path's worker route", () => {
       markdownBodyBytes: 200_000,
     });
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
-    expect(response.result.contentStatus).toBe("unavailable");
-    expect(response.result.contentReason).toBe("read_failed");
+    expect(response.result.contentStatus).toBe("ok");
   });
 
   it("does not reach the worker for a locked note", async () => {
@@ -364,8 +364,10 @@ describe("the chunked route for negotiated large reads (C4d-4)", () => {
     expect(seen).toHaveLength(0);
     expect(seenChunked).toHaveLength(1);
     expect(seenChunked[0]!.options?.spanTokens).toBe(CHUNKED_SPAN_TOKENS);
-    // Far-future request deadline: the staging bound itself applies.
-    expect(seenChunked[0]!.options?.deadlineMs).toBe(CHUNKED_READ_DEADLINE_MS);
+    // Far-future request deadline: the size-scaled bound itself applies.
+    expect(seenChunked[0]!.options?.deadlineMs).toBe(
+      chunkedReadDeadlineMs(Buffer.byteLength(ENVELOPE.data, "utf8")),
+    );
     expect(response.result.contentStatus).toBe("ok");
     expect(response.result.markdown).toBe(`${HEADER}\nfirst\n\nsecond\n`);
   });
@@ -385,9 +387,9 @@ describe("the chunked route for negotiated large reads (C4d-4)", () => {
     expect(response.result.contentStatus).toBe("ok");
     const deadlineMs = seenChunked[0]!.options?.deadlineMs;
     expect(deadlineMs).toBeDefined();
-    expect(deadlineMs!).toBeLessThanOrEqual(2_500);
-    expect(deadlineMs!).toBeGreaterThan(1_000);
-    expect(deadlineMs!).toBeLessThan(CHUNKED_READ_DEADLINE_MS);
+    // The row's own size-scaled budget may exceed the caller's deadline:
+    // notes.get is bounded by the note now, not by the configured timeout.
+    expect(deadlineMs!).toBe(chunkedReadDeadlineMs(Buffer.byteLength(ENVELOPE.data, "utf8")));
   });
 
   it("answers unavailable without posting when no request time is left", async () => {
@@ -458,7 +460,7 @@ describe("the chunked route for negotiated large reads (C4d-4)", () => {
     expect(response.result.markdown).toContain("offloaded");
   });
 
-  it("answers unavailable when the chunked path misses, with no fallback", async () => {
+  it("streams inline when the chunked path misses", async () => {
     const { runtime, seen, seenChunked } = runtimeWith(
       () => {
         throw new Error("the whole-job path must not be asked");
@@ -475,8 +477,7 @@ describe("the chunked route for negotiated large reads (C4d-4)", () => {
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(seenChunked).toHaveLength(1);
     expect(seen).toHaveLength(0);
-    expect(response.result.contentStatus).toBe("unavailable");
-    expect(response.result.contentReason).toBe("read_failed");
+    expect(response.result.contentStatus).toBe("ok");
   });
 
   it("falls back to the whole-job projection when a later span's serializer refuses", async () => {
@@ -717,9 +718,9 @@ describe("the chunked deadline under an evaluator policy (production shape)", ()
       expect(response.result.contentStatus).toBe("ok");
       const deadlineMs = seenChunked[0]?.options?.deadlineMs;
       expect(deadlineMs).toBeDefined();
-      expect(deadlineMs!).toBeLessThanOrEqual(2_500);
-      expect(deadlineMs!).toBeGreaterThan(1_000);
-      expect(deadlineMs!).toBeLessThan(CHUNKED_READ_DEADLINE_MS);
+      // The row's own size-scaled budget may exceed the caller's deadline:
+      // notes.get is bounded by the note now, not by the configured timeout.
+      expect(deadlineMs!).toBe(chunkedReadDeadlineMs(Buffer.byteLength(ENVELOPE.data, "utf8")));
     });
 
     it(`posts nothing and answers unavailable when the request deadline has passed (${form.name}, evaluator)`, async () => {
@@ -744,7 +745,9 @@ describe("the chunked deadline under an evaluator policy (production shape)", ()
     });
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(response.result.contentStatus).toBe("ok");
-    expect(seenChunked[0]?.options?.deadlineMs).toBe(CHUNKED_READ_DEADLINE_MS);
+    expect(seenChunked[0]?.options?.deadlineMs).toBe(
+      chunkedReadDeadlineMs(Buffer.byteLength(ENVELOPE.data, "utf8")),
+    );
   });
 
   it("answers a negotiated chunked read as the whole projection does (id form, evaluator)", async () => {
@@ -774,10 +777,12 @@ describe("the chunked deadline under an evaluator policy (production shape)", ()
 describe("the 1 MiB first-step read bound", () => {
   const policy = () => createReadWriteNoDeleteServicePolicy();
 
-  it("answers oversize without projecting for a non-negotiated row over 256 KiB", async () => {
+  it("answers oversize from the single-frame bound for a non-negotiated row over 256 KiB", async () => {
+    // No row-size early exit any more: the read is projected, then the
+    // single-frame response bound (framing) makes it oversize.
     const { runtime, seen, seenChunked } = runtimeWith(
       () => {
-        throw new Error("must not project");
+        throw new Error("the worker answer is not needed");
       },
       { id: NOTE_ID, title: "Title", revision: REVISION },
       envelopeOfChars(300_000),
@@ -787,20 +792,20 @@ describe("the 1 MiB first-step read bound", () => {
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(response.result.contentStatus).toBe("oversize");
     expect(response.result.markdown).toBeUndefined();
-    expect(seen).toHaveLength(0);
+    expect(seen).toHaveLength(1);
     expect(seenChunked).toHaveLength(0);
   });
 
-  it("measures the early exit in bytes, not code units", async () => {
-    // 200,000 two-byte characters: 200,014 code units (under the bound) but
-    // ~400 KB of UTF-8 (over it). A chars-based gate would project this row.
+  it("projects a multibyte row and answers oversize from the frame", async () => {
+    // 200,000 two-byte characters: ~400 KB of UTF-8, over the single-frame
+    // bound. The row is projected (no size gate), and the frame is the bound.
     const envelope = {
       type: "tiptap",
       data: `<p>${"é".repeat(200_000)}</p>`,
     };
     const { runtime, seen } = runtimeWith(
       () => {
-        throw new Error("must not project");
+        throw new Error("the worker answer is not needed");
       },
       { id: NOTE_ID, title: "Title", revision: REVISION },
       envelope,
@@ -808,7 +813,7 @@ describe("the 1 MiB first-step read bound", () => {
     const response = await handleRpcRequest(GET, runtime, policy());
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(response.result.contentStatus).toBe("oversize");
-    expect(seen).toHaveLength(0);
+    expect(seen).toHaveLength(1);
   });
 
   it("reads a negotiated row over 256 KiB through the chunked path", async () => {
@@ -831,7 +836,7 @@ describe("the 1 MiB first-step read bound", () => {
     expect(Buffer.byteLength(response.result.markdown ?? "", "utf8")).toBeGreaterThan(262_144);
   });
 
-  it("answers unavailable on a worker miss above the routing bound, with no inline decode", async () => {
+  it("streams in slices on a worker miss above the routing bound", async () => {
     const { runtime, seen } = runtimeWith(
       () => undefined,
       { id: NOTE_ID, title: "Title", revision: REVISION },
@@ -840,9 +845,8 @@ describe("the 1 MiB first-step read bound", () => {
     const response = await handleRpcRequest(GET, runtime, policy());
     if (!response.ok || response.result.kind !== "note") throw new Error("expected a note");
     expect(seen).toHaveLength(1);
-    expect(response.result.contentStatus).toBe("unavailable");
-    expect(response.result.contentReason).toBe("read_failed");
-    expect(response.result.markdown).toBeUndefined();
+    expect(response.result.contentStatus).toBe("ok");
+    expect(response.result.markdown).toBeDefined();
   });
 
   it("keeps the inline fallback at exactly the routing bound", async () => {
@@ -873,7 +877,9 @@ describe("the 1 MiB first-step read bound", () => {
     const fallbackTimeout = seenProjectOptions[0]?.jobTimeoutMs;
     expect(fallbackTimeout).toBeDefined();
     expect(fallbackTimeout!).toBeGreaterThan(30_000);
-    expect(fallbackTimeout!).toBeLessThanOrEqual(40_000);
+    expect(fallbackTimeout!).toBeLessThanOrEqual(
+      chunkedReadDeadlineMs(Buffer.byteLength(ENVELOPE.data, "utf8")) + 10_000,
+    );
   });
 
   it("decodes depth 17-64 strict at the raised depth cap", () => {
