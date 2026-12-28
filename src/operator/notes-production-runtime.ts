@@ -28,6 +28,7 @@ import type {
   NotesnookReadOnlySearchHit,
 } from "../core/notesnook-readonly-adapter.js";
 import type { RpcNotesApproveUploadPreviewResult } from "../service/rpc-protocol.js";
+import { isNotesnookSyncWarning, type NotesnookSyncWarning } from "../core/sync-row-bytes.js";
 
 const HANDLE_PREFIX = "not_";
 const HANDLE_FRAME_PREFIX = Buffer.from("NBH1", "ascii");
@@ -263,7 +264,15 @@ export function createNotesCommandRuntimeFromOperatorSocket(
       });
       if (!applied.ok) return mapOperatorError(applied);
       if (applied.result.kind !== "edit") return UNAVAILABLE_RESULT;
-      return { kind: "updated" };
+      const editWarning: NotesnookSyncWarning | undefined = isNotesnookSyncWarning(
+        applied.result.syncWarning,
+      )
+        ? applied.result.syncWarning
+        : undefined;
+      return {
+        kind: "updated",
+        ...(editWarning === undefined ? {} : { syncWarning: editWarning }),
+      };
     },
 
     /**
@@ -296,7 +305,15 @@ export function createNotesCommandRuntimeFromOperatorSocket(
       });
       if (!created.ok) return mapOperatorError(created);
       if (created.result.kind !== "create") return UNAVAILABLE_RESULT;
-      return { kind: "created" };
+      const createWarning: NotesnookSyncWarning | undefined = isNotesnookSyncWarning(
+        created.result.syncWarning,
+      )
+        ? created.result.syncWarning
+        : undefined;
+      return {
+        kind: "created",
+        ...(createWarning === undefined ? {} : { syncWarning: createWarning }),
+      };
     },
 
     operations: async () => {

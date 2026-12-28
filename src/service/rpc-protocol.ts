@@ -38,6 +38,7 @@ import {
   NOTESNOOK_LIST_KINDS,
   type NotesnookListKind,
 } from "../core/notesnook-write-list-intent.js";
+import type { NotesnookSyncWarning } from "../core/sync-row-bytes.js";
 import {
   MARKDOWN_CODEC_STORED_BYTES,
   RPC_CONTENT_BYTES,
@@ -775,6 +776,8 @@ export interface RpcCreatedNoteResult {
   readonly operationHandle?: string;
   readonly titleBytes: number;
   readonly contentBytes: number;
+  /** Present only when the saved row may exceed the sync item limit. */
+  readonly syncWarning?: NotesnookSyncWarning;
 }
 
 /**
@@ -787,6 +790,8 @@ export interface RpcAppendNoteResult {
   readonly kind: "append";
   readonly id: string;
   readonly fragmentBytes: number;
+  /** Present only when the saved row may exceed the sync item limit. */
+  readonly syncWarning?: NotesnookSyncWarning;
 }
 
 /**
@@ -801,6 +806,8 @@ export interface RpcUpdateNoteResult {
   readonly id: string;
   readonly appliedFields: ReadonlyArray<RpcNotesUpdatePatchField>;
   readonly contentBytes?: number;
+  /** Present only when the saved row may exceed the sync item limit. */
+  readonly syncWarning?: NotesnookSyncWarning;
 }
 
 /** The bounded success result for a single-note delete. */
@@ -887,6 +894,8 @@ export interface RpcNotesApplyEditResult {
   readonly appliedFields: ReadonlyArray<"content">;
   readonly revision: string;
   readonly contentBytes: number;
+  /** Present only when the saved row may exceed the sync item limit. */
+  readonly syncWarning?: NotesnookSyncWarning;
 }
 
 export interface RpcNotesApplyUndoResult {
@@ -2937,18 +2946,20 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
     if (kind === "create") {
       const resultKeys = validateClosedObject(
         resultRecord,
-        ["kind", "id", "operationHandle", "titleBytes", "contentBytes"],
+        ["kind", "id", "operationHandle", "titleBytes", "contentBytes", "syncWarning"],
         "rpc protocol: create result has unexpected fields",
       );
-      if (
-        (resultKeys.length !== 4 && resultKeys.length !== 5) ||
-        !keysAreExactly(
-          resultKeys,
-          resultKeys.length === 5
-            ? ["kind", "id", "operationHandle", "titleBytes", "contentBytes"]
-            : ["kind", "id", "titleBytes", "contentBytes"],
-        )
-      ) {
+      const hasHandle = resultKeys.includes("operationHandle");
+      const hasWarning = resultKeys.includes("syncWarning");
+      const expectedCreateKeys = [
+        "kind",
+        "id",
+        "titleBytes",
+        "contentBytes",
+        ...(hasHandle ? ["operationHandle"] : []),
+        ...(hasWarning ? ["syncWarning"] : []),
+      ];
+      if (!keysAreExactly(resultKeys, expectedCreateKeys)) {
         throw rpcProtocolError("rpc protocol: create result has unexpected fields");
       }
       const noteId = resultRecord.id;
@@ -2964,12 +2975,16 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
       ) {
         throw rpcProtocolError("rpc protocol: create result byte counts are invalid");
       }
+      if (hasWarning && resultRecord.syncWarning !== "may_exceed_sync_limit") {
+        throw rpcProtocolError("rpc protocol: create result syncWarning is invalid");
+      }
       const resultPayload = objectCreate(null) as {
         kind: "create";
         id: string;
         operationHandle?: string;
         titleBytes: number;
         contentBytes: number;
+        syncWarning?: NotesnookSyncWarning;
       };
       resultPayload.kind = "create";
       resultPayload.id = noteId;
@@ -2984,19 +2999,28 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
       }
       resultPayload.titleBytes = resultRecord.titleBytes;
       resultPayload.contentBytes = resultRecord.contentBytes;
+      if (hasWarning) resultPayload.syncWarning = "may_exceed_sync_limit";
       return serializeSuccessFrame(id, resultPayload, rawSum);
     }
 
     if (kind === "append") {
       // Closed success-result shape: exactly { kind, id,
-      // fragmentBytes }.  No body, no raw stored content, no
+      // fragmentBytes, syncWarning? }.  No body, no raw stored content, no
       // internal flags, no revision tokens cross the boundary.
       const resultKeys = validateClosedObject(
         resultRecord,
-        ["kind", "id", "fragmentBytes"],
+        ["kind", "id", "fragmentBytes", "syncWarning"],
         "rpc protocol: append result has unexpected fields",
       );
-      if (resultKeys.length !== 3 || !keysAreExactly(resultKeys, ["kind", "id", "fragmentBytes"])) {
+      const hasWarning = resultKeys.includes("syncWarning");
+      if (
+        !keysAreExactly(
+          resultKeys,
+          hasWarning
+            ? ["kind", "id", "fragmentBytes", "syncWarning"]
+            : ["kind", "id", "fragmentBytes"],
+        )
+      ) {
         throw rpcProtocolError("rpc protocol: append result has unexpected fields");
       }
       const noteId = resultRecord.id;
@@ -3008,51 +3032,45 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
       ) {
         throw rpcProtocolError("rpc protocol: append result fragmentBytes is invalid");
       }
+      if (hasWarning && resultRecord.syncWarning !== "may_exceed_sync_limit") {
+        throw rpcProtocolError("rpc protocol: append result syncWarning is invalid");
+      }
       const resultPayload = objectCreate(null) as {
         kind: "append";
         id: string;
         fragmentBytes: number;
+        syncWarning?: NotesnookSyncWarning;
       };
       resultPayload.kind = "append";
       resultPayload.id = noteId;
       resultPayload.fragmentBytes = resultRecord.fragmentBytes;
+      if (hasWarning) resultPayload.syncWarning = "may_exceed_sync_limit";
       return serializeSuccessFrame(id, resultPayload, rawSum);
     }
 
     if (kind === "update") {
       // Closed success-result shape: exactly { kind, id,
-      // appliedFields, contentBytes? }.  Raw patch values,
+      // appliedFields, contentBytes?, syncWarning? }.  Raw patch values,
       // internal flags, and revision tokens are never projected.
       // The optional contentBytes field is only present when the
       // patch contains a content update — otherwise it is
       // intentionally omitted so the success envelope stays minimal.
       const resultKeys = validateClosedObject(
         resultRecord,
-        ["kind", "id", "appliedFields", "contentBytes"],
+        ["kind", "id", "appliedFields", "contentBytes", "syncWarning"],
         "rpc protocol: update result has unexpected fields",
       );
-      // Validate the exact own-key shape: the three required keys
-      // must be present, and contentBytes may additionally be
-      // present.  Anything else — duplicate/unknown fields — is
-      // rejected categorically.
-      const requiredKeys: ReadonlyArray<string> = ["kind", "id", "appliedFields"];
-      if (!keysAreExactly(resultKeys, requiredKeys)) {
-        const hasAllRequired =
-          arrayContains(resultKeys, "kind") &&
-          arrayContains(resultKeys, "id") &&
-          arrayContains(resultKeys, "appliedFields") &&
-          resultKeys.length <= 4;
-        if (!hasAllRequired) {
-          throw rpcProtocolError("rpc protocol: update result has unexpected fields");
-        }
-        // Allow the optional contentBytes fourth key.
-        if (
-          resultKeys.length !== 4 ||
-          !arrayContains(resultKeys, "contentBytes") ||
-          !keysAreExactly(resultKeys, ["kind", "id", "appliedFields", "contentBytes"])
-        ) {
-          throw rpcProtocolError("rpc protocol: update result has unexpected fields");
-        }
+      const hasContentBytes = resultKeys.includes("contentBytes");
+      const hasWarning = resultKeys.includes("syncWarning");
+      const expectedUpdateKeys = [
+        "kind",
+        "id",
+        "appliedFields",
+        ...(hasContentBytes ? ["contentBytes"] : []),
+        ...(hasWarning ? ["syncWarning"] : []),
+      ];
+      if (!keysAreExactly(resultKeys, expectedUpdateKeys)) {
+        throw rpcProtocolError("rpc protocol: update result has unexpected fields");
       }
       const noteId = resultRecord.id;
       assertBoundedString(noteId, STAGE5_RPC_LIMITS.maxIdentifierBytes, "updated note id");
@@ -3102,6 +3120,7 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
         id: string;
         appliedFields: ReadonlyArray<string>;
         contentBytes?: number;
+        syncWarning?: NotesnookSyncWarning;
       };
       resultPayload.kind = "update";
       resultPayload.id = noteId;
@@ -3113,9 +3132,13 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
       ) {
         throw rpcProtocolError("rpc protocol: update result contentBytes is invalid");
       }
+      if (hasWarning && resultRecord.syncWarning !== "may_exceed_sync_limit") {
+        throw rpcProtocolError("rpc protocol: update result syncWarning is invalid");
+      }
       if (resultRecord.contentBytes !== undefined) {
         resultPayload.contentBytes = resultRecord.contentBytes;
       }
+      if (hasWarning) resultPayload.syncWarning = "may_exceed_sync_limit";
       return serializeSuccessFrame(id, resultPayload, rawSum);
     }
 
@@ -3800,12 +3823,17 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
     if (kind === "edit") {
       const resultKeys = validateClosedObject(
         resultRecord,
-        ["kind", "id", "appliedFields", "revision", "contentBytes"],
+        ["kind", "id", "appliedFields", "revision", "contentBytes", "syncWarning"],
         "rpc protocol: edit result has unexpected fields",
       );
+      const hasWarning = resultKeys.includes("syncWarning");
       if (
-        resultKeys.length !== 5 ||
-        !keysAreExactly(resultKeys, ["kind", "id", "appliedFields", "revision", "contentBytes"])
+        !keysAreExactly(
+          resultKeys,
+          hasWarning
+            ? ["kind", "id", "appliedFields", "revision", "contentBytes", "syncWarning"]
+            : ["kind", "id", "appliedFields", "revision", "contentBytes"],
+        )
       ) {
         throw rpcProtocolError("rpc protocol: edit result has unexpected fields");
       }
@@ -3827,12 +3855,16 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
       if (!isNonNegativeFiniteNumber(contentBytes)) {
         throw rpcProtocolError("rpc protocol: edit result contentBytes is invalid");
       }
+      if (hasWarning && resultRecord.syncWarning !== "may_exceed_sync_limit") {
+        throw rpcProtocolError("rpc protocol: edit result syncWarning is invalid");
+      }
       const resultPayload = objectCreate(null) as {
         kind: "edit";
         id: string;
         appliedFields: ReadonlyArray<"content">;
         revision: string;
         contentBytes: number;
+        syncWarning?: NotesnookSyncWarning;
       };
       resultPayload.kind = "edit";
       resultPayload.id = noteId;
@@ -3840,6 +3872,7 @@ function serializeRpcResponseInternal(envelope: unknown, allowBody: boolean): Ui
       resultPayload.appliedFields = ["content"];
       resultPayload.revision = revision;
       resultPayload.contentBytes = contentBytes;
+      if (hasWarning) resultPayload.syncWarning = "may_exceed_sync_limit";
       return serializeSuccessFrame(id, resultPayload, rawSum);
     }
 

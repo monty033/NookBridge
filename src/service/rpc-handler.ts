@@ -85,6 +85,7 @@ import {
   StreamingOutputBoundError,
 } from "../core/note-html-streaming-markdown.js";
 import { NOTE_DOCUMENT_MARKDOWN_HEADER } from "../core/note-document-markdown.js";
+import { isNotesnookSyncWarning, type NotesnookSyncWarning } from "../core/sync-row-bytes.js";
 import type { ChunkedProjectionOutcome } from "./projection-worker.js";
 import type { LargeRowPermit } from "./large-row-gate.js";
 import type {
@@ -3153,6 +3154,17 @@ function normaliseNotebook(value: unknown): Record<string, unknown> | undefined 
   return objectFreeze(output);
 }
 
+type SyncWarningRead =
+  | Readonly<{ readonly ok: true; readonly value?: NotesnookSyncWarning }>
+  | Readonly<{ readonly ok: false }>;
+
+function readSyncWarning(record: Record<string, unknown>): SyncWarningRead {
+  if (!hasOwnField(record, "syncWarning")) return { ok: true };
+  const value = readOwnStringField(record, "syncWarning");
+  if (!isNotesnookSyncWarning(value)) return { ok: false };
+  return { ok: true, value };
+}
+
 function normaliseCreatedNoteResult(value: unknown): RpcCreatedNoteResult | undefined {
   if (value === null || typeof value !== "object" || arrayIsArray(value)) return undefined;
   const record = value as Record<string, unknown>;
@@ -3160,6 +3172,7 @@ function normaliseCreatedNoteResult(value: unknown): RpcCreatedNoteResult | unde
   const noteId = readOwnStringField(record, "id");
   const titleBytes = readOwnNumberField(record, "titleBytes");
   const contentBytes = readOwnNumberField(record, "contentBytes");
+  const syncWarning = readSyncWarning(record);
   if (
     noteId === undefined ||
     noteId.length === 0 ||
@@ -3167,28 +3180,36 @@ function normaliseCreatedNoteResult(value: unknown): RpcCreatedNoteResult | unde
     bufferByteLength(noteId, "utf8") > STAGE5_RPC_LIMITS.maxIdentifierBytes ||
     hasControlCharacter(noteId) ||
     titleBytes === undefined ||
-    contentBytes === undefined
+    contentBytes === undefined ||
+    !syncWarning.ok
   ) {
     return undefined;
   }
-  return objectFreeze(
-    objectCreate(null, {
-      kind: { value: "create", enumerable: true, configurable: false, writable: false },
-      id: { value: noteId, enumerable: true, configurable: false, writable: false },
-      titleBytes: {
-        value: titleBytes,
-        enumerable: true,
-        configurable: false,
-        writable: false,
-      },
-      contentBytes: {
-        value: contentBytes,
-        enumerable: true,
-        configurable: false,
-        writable: false,
-      },
-    }),
-  ) as RpcCreatedNoteResult;
+  const descriptors: PropertyDescriptorMap = {
+    kind: { value: "create", enumerable: true, configurable: false, writable: false },
+    id: { value: noteId, enumerable: true, configurable: false, writable: false },
+    titleBytes: {
+      value: titleBytes,
+      enumerable: true,
+      configurable: false,
+      writable: false,
+    },
+    contentBytes: {
+      value: contentBytes,
+      enumerable: true,
+      configurable: false,
+      writable: false,
+    },
+  };
+  if (syncWarning.value !== undefined) {
+    descriptors.syncWarning = {
+      value: syncWarning.value,
+      enumerable: true,
+      configurable: false,
+      writable: false,
+    };
+  }
+  return objectFreeze(objectCreate(null, descriptors)) as RpcCreatedNoteResult;
 }
 
 function normaliseAppendedNoteResult(value: unknown): RpcAppendNoteResult | undefined {
@@ -3197,28 +3218,37 @@ function normaliseAppendedNoteResult(value: unknown): RpcAppendNoteResult | unde
   if (readOwnStringField(record, "operation") !== "append") return undefined;
   const id = readOwnStringField(record, "id");
   const fragmentBytes = readOwnNumberField(record, "contentBytes");
+  const syncWarning = readSyncWarning(record);
   if (
     id === undefined ||
     id.length === 0 ||
     id.length > STAGE5_RPC_LIMITS.maxIdentifierBytes ||
     bufferByteLength(id, "utf8") > STAGE5_RPC_LIMITS.maxIdentifierBytes ||
     hasControlCharacter(id) ||
-    fragmentBytes === undefined
+    fragmentBytes === undefined ||
+    !syncWarning.ok
   ) {
     return undefined;
   }
-  return objectFreeze(
-    objectCreate(null, {
-      kind: { value: "append", enumerable: true, configurable: false, writable: false },
-      id: { value: id, enumerable: true, configurable: false, writable: false },
-      fragmentBytes: {
-        value: fragmentBytes,
-        enumerable: true,
-        configurable: false,
-        writable: false,
-      },
-    }),
-  ) as RpcAppendNoteResult;
+  const descriptors: PropertyDescriptorMap = {
+    kind: { value: "append", enumerable: true, configurable: false, writable: false },
+    id: { value: id, enumerable: true, configurable: false, writable: false },
+    fragmentBytes: {
+      value: fragmentBytes,
+      enumerable: true,
+      configurable: false,
+      writable: false,
+    },
+  };
+  if (syncWarning.value !== undefined) {
+    descriptors.syncWarning = {
+      value: syncWarning.value,
+      enumerable: true,
+      configurable: false,
+      writable: false,
+    };
+  }
+  return objectFreeze(objectCreate(null, descriptors)) as RpcAppendNoteResult;
 }
 
 function normaliseUpdatedNoteResult(value: unknown): RpcUpdateNoteResult | undefined {
@@ -3251,11 +3281,14 @@ function normaliseUpdatedNoteResult(value: unknown): RpcUpdateNoteResult | undef
   objectSetPrototypeOf(cleanFields, null);
   objectFreeze(cleanFields);
   const contentBytes = readOwnNumberField(record, "contentBytes");
+  const syncWarning = readSyncWarning(record);
+  if (!syncWarning.ok) return undefined;
   const result = objectCreate(null) as Record<string, unknown>;
   result.kind = "update";
   result.id = id;
   result.appliedFields = cleanFields;
   if (contentBytes !== undefined) result.contentBytes = contentBytes;
+  if (syncWarning.value !== undefined) result.syncWarning = syncWarning.value;
   return objectFreeze(result) as unknown as RpcUpdateNoteResult;
 }
 

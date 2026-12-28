@@ -70,6 +70,39 @@
 
 import { Buffer } from "node:buffer";
 
+import { NOTESNOOK_ROW_BYTES } from "./size-limits.js";
+
+/**
+ * Categorical warning on a local write whose produced row is larger than the
+ * open-source Notesnook sync server's per-item limit. The note is still saved;
+ * the warning only says it may not sync.
+ */
+export const SYNC_WARNING_MAY_EXCEED_SYNC_LIMIT = "may_exceed_sync_limit" as const;
+
+export type NotesnookSyncWarning = typeof SYNC_WARNING_MAY_EXCEED_SYNC_LIMIT;
+
+/** True when `value` is the one published sync-warning category. */
+export function isNotesnookSyncWarning(value: unknown): value is NotesnookSyncWarning {
+  return value === SYNC_WARNING_MAY_EXCEED_SYNC_LIMIT;
+}
+
+/**
+ * Human-readable wording for every surface that shows the warning. The
+ * ceiling comes from the open-source sync server and is unverified for the
+ * hosted service, so this deliberately says "may".
+ */
+export const SYNC_WARNING_MESSAGE =
+  "Saved locally, but this note may exceed the Notesnook sync server's item size limit and may not sync. Splitting it into smaller notes would avoid this warning. The limit comes from the open-source sync server and is unverified for the hosted service.";
+
+/**
+ * Warning for a produced row's serialized size P, measured in UTF-8 bytes of
+ * core's `JSON.stringify(row)` collector form. Exactly at the limit is
+ * accepted with no warning; one byte over warns.
+ */
+export function syncWarningForRowBytes(rowBytes: number): NotesnookSyncWarning | undefined {
+  return rowBytes > NOTESNOOK_ROW_BYTES ? SYNC_WARNING_MAY_EXCEED_SYNC_LIMIT : undefined;
+}
+
 /** Core's `BooleanProperties` set (dist:924-936), verbatim. */
 const BOOLEAN_PROPERTIES: ReadonlySet<string> = new Set([
   "compressed",

@@ -63,6 +63,7 @@ import {
   NOTESNOOK_LIST_KINDS,
   type NotesnookListKind,
 } from "../core/notesnook-write-list-intent.js";
+import { isNotesnookSyncWarning } from "../core/sync-row-bytes.js";
 import { DEFAULT_SERVICE_ABUSE_BOUNDS } from "../service/service-abuse-bounds.js";
 import {
   MARKDOWN_CODEC_STORED_BYTES,
@@ -1775,8 +1776,14 @@ function decodeResponseEnvelope(
       }) as unknown as RpcAnyResponseEnvelope;
     }
     if (resultRecord.kind === "create") {
+      const hasWarning = Object.hasOwn(resultRecord, "syncWarning");
       if (
-        !hasExactOwnKeys(resultRecord, ["kind", "id", "titleBytes", "contentBytes"]) ||
+        !hasExactOwnKeys(
+          resultRecord,
+          hasWarning
+            ? ["kind", "id", "titleBytes", "contentBytes", "syncWarning"]
+            : ["kind", "id", "titleBytes", "contentBytes"],
+        ) ||
         typeof resultRecord.id !== "string" ||
         !isSafeIdentifier(resultRecord.id) ||
         Buffer.byteLength(resultRecord.id, "utf8") > STAGE5_RPC_LIMITS.maxIdentifierBytes ||
@@ -1787,7 +1794,8 @@ function decodeResponseEnvelope(
         typeof resultRecord.contentBytes !== "number" ||
         !Number.isInteger(resultRecord.contentBytes) ||
         resultRecord.contentBytes < 0 ||
-        resultRecord.contentBytes > resultContentBytes
+        resultRecord.contentBytes > resultContentBytes ||
+        (hasWarning && !isNotesnookSyncWarning(resultRecord.syncWarning))
       )
         throw new Error("invalid response");
       return Object.freeze({
@@ -1798,19 +1806,27 @@ function decodeResponseEnvelope(
           id: resultRecord.id,
           titleBytes: resultRecord.titleBytes,
           contentBytes: resultRecord.contentBytes,
+          ...(hasWarning ? { syncWarning: resultRecord.syncWarning } : {}),
         }),
       }) as unknown as RpcAnyResponseEnvelope;
     }
     if (resultRecord.kind === "append") {
+      const hasWarning = Object.hasOwn(resultRecord, "syncWarning");
       if (
-        !hasExactOwnKeys(resultRecord, ["kind", "id", "fragmentBytes"]) ||
+        !hasExactOwnKeys(
+          resultRecord,
+          hasWarning
+            ? ["kind", "id", "fragmentBytes", "syncWarning"]
+            : ["kind", "id", "fragmentBytes"],
+        ) ||
         typeof resultRecord.id !== "string" ||
         !isSafeIdentifier(resultRecord.id) ||
         Buffer.byteLength(resultRecord.id, "utf8") > STAGE5_RPC_LIMITS.maxIdentifierBytes ||
         typeof resultRecord.fragmentBytes !== "number" ||
         !Number.isFinite(resultRecord.fragmentBytes) ||
         resultRecord.fragmentBytes < 0 ||
-        resultRecord.fragmentBytes > resultContentBytes
+        resultRecord.fragmentBytes > resultContentBytes ||
+        (hasWarning && !isNotesnookSyncWarning(resultRecord.syncWarning))
       )
         throw new Error("invalid response");
       return Object.freeze({
@@ -1820,19 +1836,22 @@ function decodeResponseEnvelope(
           kind: "append",
           id: resultRecord.id,
           fragmentBytes: resultRecord.fragmentBytes,
+          ...(hasWarning ? { syncWarning: resultRecord.syncWarning } : {}),
         }),
       }) as unknown as RpcAnyResponseEnvelope;
     }
     if (resultRecord.kind === "update") {
       const hasContentBytes = Object.hasOwn(resultRecord, "contentBytes");
+      const hasWarning = Object.hasOwn(resultRecord, "syncWarning");
       const fields = resultRecord.appliedFields;
       if (
-        !hasExactOwnKeys(
-          resultRecord,
-          hasContentBytes
-            ? ["kind", "id", "appliedFields", "contentBytes"]
-            : ["kind", "id", "appliedFields"],
-        ) ||
+        !hasExactOwnKeys(resultRecord, [
+          "kind",
+          "id",
+          "appliedFields",
+          ...(hasContentBytes ? ["contentBytes"] : []),
+          ...(hasWarning ? ["syncWarning"] : []),
+        ]) ||
         typeof resultRecord.id !== "string" ||
         !isSafeIdentifier(resultRecord.id) ||
         Buffer.byteLength(resultRecord.id, "utf8") > STAGE5_RPC_LIMITS.maxIdentifierBytes ||
@@ -1848,7 +1867,8 @@ function decodeResponseEnvelope(
           (typeof resultRecord.contentBytes !== "number" ||
             !Number.isFinite(resultRecord.contentBytes) ||
             resultRecord.contentBytes < 0 ||
-            resultRecord.contentBytes > resultContentBytes))
+            resultRecord.contentBytes > resultContentBytes)) ||
+        (hasWarning && !isNotesnookSyncWarning(resultRecord.syncWarning))
       )
         throw new Error("invalid response");
       const updateResult: Record<string, unknown> = {
@@ -1857,6 +1877,7 @@ function decodeResponseEnvelope(
         appliedFields: Object.freeze([...fields]),
       };
       if (hasContentBytes) updateResult.contentBytes = resultRecord.contentBytes;
+      if (hasWarning) updateResult.syncWarning = resultRecord.syncWarning;
       return Object.freeze({
         id: candidate.id,
         ok: true,

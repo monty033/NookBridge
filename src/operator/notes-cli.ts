@@ -365,7 +365,7 @@ export type NotesCategoricalResult =
   | Readonly<{ kind: "empty" }>
   | Readonly<{ kind: "note"; content: BoundedNoteContent }>
   | Readonly<{ kind: "edit-census"; census: NotesEditCensusCounts }>
-  | Readonly<{ kind: "updated" }>
+  | Readonly<{ kind: "updated"; syncWarning?: "may_exceed_sync_limit" }>
   /**
    * The operator saved without changing anything.  Distinct from
    * `updated` on purpose: no write was applied and no undo record was
@@ -376,7 +376,7 @@ export type NotesCategoricalResult =
    * A note was created.  Categorical on purpose: the derived title and the
    * daemon's note id stay behind the boundary.
    */
-  | Readonly<{ kind: "created" }>
+  | Readonly<{ kind: "created"; syncWarning?: "may_exceed_sync_limit" }>
   /** Bounded list of pending undo operations, as opaque operation handles. */
   | Readonly<{
       kind: "operations";
@@ -764,12 +764,22 @@ export function formatNotesResult(
           "",
         ].join("\n");
       }
-      case "updated":
-        return "nookctl notes: updated\n";
+      case "updated": {
+        if (result.syncWarning !== undefined && result.syncWarning !== "may_exceed_sync_limit")
+          return "nookctl notes: error\n";
+        return result.syncWarning === undefined
+          ? "nookctl notes: updated\n"
+          : `nookctl notes: updated\nwarning: may_exceed_sync_limit — saved locally but may not sync; split the note to avoid this (limit from the open-source sync server, unverified for the hosted service)\n`;
+      }
       case "unchanged":
         return "nookctl notes: unchanged\n";
-      case "created":
-        return "nookctl notes: created\n";
+      case "created": {
+        if (result.syncWarning !== undefined && result.syncWarning !== "may_exceed_sync_limit")
+          return "nookctl notes: error\n";
+        return result.syncWarning === undefined
+          ? "nookctl notes: created\n"
+          : `nookctl notes: created\nwarning: may_exceed_sync_limit — saved locally but may not sync; split the note to avoid this (limit from the open-source sync server, unverified for the hosted service)\n`;
+      }
       case "operations": {
         if (
           !Array.isArray(result.handles) ||

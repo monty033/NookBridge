@@ -51,6 +51,7 @@ import {
   NOTESNOOK_LIST_KINDS,
   type NotesnookListKind,
 } from "../core/notesnook-write-list-intent.js";
+import { isNotesnookSyncWarning, SYNC_WARNING_MESSAGE } from "../core/sync-row-bytes.js";
 
 export { NookMcpServerError, nookMcpServiceUnavailableResult } from "./errors.js";
 
@@ -312,7 +313,7 @@ const GET_NOTE_TOOL_DEFINITION = Object.freeze({
 const CREATE_NOTE_TOOL_DEFINITION = Object.freeze({
   name: NOOK_MCP_CREATE_NOTE_TOOL_NAME,
   description:
-    "Create a note with bounded title, content, optional notebook identifier, and optional explicit Notesnook list intent (simple-checklist or task-list).",
+    "Create a note with bounded title, content, optional notebook identifier, and optional explicit Notesnook list intent (simple-checklist or task-list). On a successful save whose sync row may exceed the Notesnook sync server's item size limit, the result is still a success and also carries syncWarning 'may_exceed_sync_limit' with syncWarningMessage: the note was saved locally, may not sync, and splitting it into smaller notes would avoid the warning.",
   inputSchema: Object.freeze({
     type: "object",
     properties: Object.freeze({
@@ -356,7 +357,7 @@ const CREATE_NOTE_TOOL_DEFINITION = Object.freeze({
 const APPEND_NOTE_TOOL_DEFINITION = Object.freeze({
   name: NOOK_MCP_APPEND_NOTE_TOOL_NAME,
   description:
-    "Append a bounded markdown fragment to a note with an expected note revision and optional explicit Notesnook list intent (simple-checklist or task-list).",
+    "Append a bounded markdown fragment to a note with an expected note revision and optional explicit Notesnook list intent (simple-checklist or task-list). On a successful save whose composed sync row may exceed the Notesnook sync server's item size limit, the result is still a success and also carries syncWarning 'may_exceed_sync_limit' with syncWarningMessage: the note was saved locally, may not sync, and splitting it into smaller notes would avoid the warning.",
   inputSchema: Object.freeze({
     type: "object",
     properties: Object.freeze({
@@ -393,7 +394,7 @@ const APPEND_NOTE_TOOL_DEFINITION = Object.freeze({
 const UPDATE_NOTE_TOOL_DEFINITION = Object.freeze({
   name: NOOK_MCP_UPDATE_NOTE_TOOL_NAME,
   description:
-    "Update bounded note fields using an expected note revision and optional explicit Notesnook list intent (simple-checklist or task-list) for content rewrites.",
+    "Update bounded note fields using an expected note revision and optional explicit Notesnook list intent (simple-checklist or task-list) for content rewrites. On a successful content rewrite whose sync row may exceed the Notesnook sync server's item size limit, the result is still a success and also carries syncWarning 'may_exceed_sync_limit' with syncWarningMessage: the note was saved locally, may not sync, and splitting it into smaller notes would avoid the warning.",
   inputSchema: Object.freeze({
     type: "object",
     properties: Object.freeze({
@@ -791,7 +792,7 @@ export function buildNookMcpServer(options: BuildNookMcpServerOptions): NookMcpS
       {
         title: "Create note",
         description:
-          "Create a bounded note. On local_sync_marker_failed the note exists locally, so do not retry the create.",
+          "Create a bounded note. On local_sync_marker_failed the note exists locally, so do not retry the create. A syncWarning field means the note was saved locally but may not sync; splitting it would avoid the warning.",
         inputSchema: createNoteInputSchema,
         annotations: CREATE_NOTE_TOOL_DEFINITION.annotations as ToolAnnotations,
       },
@@ -804,7 +805,8 @@ export function buildNookMcpServer(options: BuildNookMcpServerOptions): NookMcpS
       NOOK_MCP_APPEND_NOTE_TOOL_NAME,
       {
         title: "Append to note",
-        description: "Append a bounded markdown fragment to a note.",
+        description:
+          "Append a bounded markdown fragment to a note. A syncWarning field means the note was saved locally but may not sync; splitting it would avoid the warning.",
         inputSchema: appendNoteInputSchema,
         annotations: APPEND_NOTE_TOOL_DEFINITION.annotations as ToolAnnotations,
       },
@@ -817,7 +819,8 @@ export function buildNookMcpServer(options: BuildNookMcpServerOptions): NookMcpS
       NOOK_MCP_UPDATE_NOTE_TOOL_NAME,
       {
         title: "Update note",
-        description: "Update bounded fields on a note.",
+        description:
+          "Update bounded fields on a note. A syncWarning field means the note was saved locally but may not sync; splitting it would avoid the warning.",
         inputSchema: updateNoteInputSchema,
         annotations: UPDATE_NOTE_TOOL_DEFINITION.annotations as ToolAnnotations,
       },
@@ -1297,6 +1300,12 @@ function normaliseUpdatePatch(value: unknown): Record<string, unknown> {
   return patch;
 }
 
+function syncWarningFields(value: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (!Object.hasOwn(value, "syncWarning")) return {};
+  if (!isNotesnookSyncWarning(value.syncWarning)) return undefined;
+  return { syncWarning: value.syncWarning, syncWarningMessage: SYNC_WARNING_MESSAGE };
+}
+
 function projectCreateResult(result: BoundedWriteResult): CallToolResult {
   try {
     if (!result.ok || result.envelope.result.kind !== "create")
@@ -1304,10 +1313,12 @@ function projectCreateResult(result: BoundedWriteResult): CallToolResult {
         ? toMcpErrorResult("service_unavailable")
         : toMcpErrorResult(socketFailureToCode(result.code));
     const value = result.envelope.result as unknown as Record<string, unknown>;
+    const warning = syncWarningFields(value);
     if (
       !isBoundedIdentifier(value.id) ||
       !isBoundedCount(value.titleBytes, RPC_FRAME_BYTES) ||
-      !isBoundedCount(value.contentBytes)
+      !isBoundedCount(value.contentBytes) ||
+      warning === undefined
     )
       return toMcpErrorResult("service_unavailable");
     return textResult({
@@ -1315,6 +1326,7 @@ function projectCreateResult(result: BoundedWriteResult): CallToolResult {
       id: value.id,
       titleBytes: value.titleBytes,
       contentBytes: value.contentBytes,
+      ...warning,
     });
   } catch {
     return toMcpErrorResult("service_unavailable");
@@ -1325,13 +1337,20 @@ function projectAppendResult(result: BoundedWriteResult): CallToolResult {
   try {
     if (!result.ok) return toMcpErrorResult(socketFailureToCode(result.code));
     const value = result.envelope.result as unknown as Record<string, unknown>;
+    const warning = syncWarningFields(value);
     if (
       value.kind !== "append" ||
       !isBoundedIdentifier(value.id) ||
-      !isBoundedCount(value.fragmentBytes)
+      !isBoundedCount(value.fragmentBytes) ||
+      warning === undefined
     )
       return toMcpErrorResult("service_unavailable");
-    return textResult({ kind: "append", id: value.id, fragmentBytes: value.fragmentBytes });
+    return textResult({
+      kind: "append",
+      id: value.id,
+      fragmentBytes: value.fragmentBytes,
+      ...warning,
+    });
   } catch {
     return toMcpErrorResult("service_unavailable");
   }
@@ -1347,6 +1366,7 @@ function projectUpdateResult(result: BoundedWriteResult): CallToolResult {
     }
     const value = result.envelope.result as unknown as Record<string, unknown>;
     const fields = value.appliedFields;
+    const warning = syncWarningFields(value);
     if (
       value.kind !== "update" ||
       !isBoundedIdentifier(value.id) ||
@@ -1358,7 +1378,8 @@ function projectUpdateResult(result: BoundedWriteResult): CallToolResult {
         (field) =>
           !["title", "content", "notebookId", "tags", "pinned", "favorite"].includes(field),
       ) ||
-      (Object.hasOwn(value, "contentBytes") && !isBoundedCount(value.contentBytes))
+      (Object.hasOwn(value, "contentBytes") && !isBoundedCount(value.contentBytes)) ||
+      warning === undefined
     )
       return toMcpErrorResult("service_unavailable");
     const payload: Record<string, unknown> = {
@@ -1367,6 +1388,7 @@ function projectUpdateResult(result: BoundedWriteResult): CallToolResult {
       appliedFields: [...fields],
     };
     if (Object.hasOwn(value, "contentBytes")) payload.contentBytes = value.contentBytes;
+    Object.assign(payload, warning);
     return textResult(payload);
   } catch {
     return toMcpErrorResult("service_unavailable");

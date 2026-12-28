@@ -386,6 +386,10 @@ describe("unbounded round trip end to end (nook-mcp → nookd → real core)", (
       ),
     );
     expect(created.code).toBeUndefined();
+    // 8 MiB of Markdown stores as a row over Notesnook's item ceiling: the
+    // write still succeeds and carries the additive sync warning.
+    expect(created.syncWarning).toBe("may_exceed_sync_limit");
+    expect(String(created.syncWarningMessage)).toMatch(/may/i);
     const id = created.id;
     expect(typeof id).toBe("string");
     if (typeof id !== "string") throw new Error("create returned no id");

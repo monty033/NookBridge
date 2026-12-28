@@ -227,6 +227,7 @@ export function createOperatorDiscoveryRuntime(
         id: registry.mint(result.id, peer),
         titleBytes: result.titleBytes,
         contentBytes: result.contentBytes,
+        ...(result.syncWarning === undefined ? {} : { syncWarning: result.syncWarning }),
       };
     },
   };

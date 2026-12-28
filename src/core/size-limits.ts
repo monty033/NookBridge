@@ -359,14 +359,16 @@ export const ADMISSION_ROW_BYTES = WRITE_TRANSPORT_BYTES;
  * plaintext check and the Mongo 16 MiB document limit are both looser, so
  * this one number is safe against either server generation.
  *
- * Judged exactly on reads (a later step) and minus the guard below on
- * admission (S1j, the batch-jam guard's layer 1): no bridge write may
- * produce a row whose P exceeds {@link NOTESNOOK_ROW_ADMISSION_BYTES}.
+ * A write is never refused for exceeding it: the adapter measures the
+ * produced row's P and, when P is larger, adds the optional categorical
+ * `syncWarning: "may_exceed_sync_limit"` to the successful result. The guard
+ * below is retained for pending-batch accounting; it is not a write refusal.
  */
 export const NOTESNOOK_ROW_BYTES = 12_533_744;
 
 /**
- * Guard subtracted from {@link NOTESNOOK_ROW_BYTES} for write admission.
+ * Guard subtracted from {@link NOTESNOOK_ROW_BYTES} for the historical
+ * admission value retained below.
  *
  * The cipher-length check itself is deterministic in P and needs no margin;
  * this guard covers field-set drift only — plugin-shaped boolean forms,
@@ -374,19 +376,17 @@ export const NOTESNOOK_ROW_BYTES = 12_533_744;
  * timestamp digit width. It does not cover codec growth between the
  * measured form and the stored form (admission measures the stored form)
  * or a reconstruction error the replica makes by construction (see the
- * adapter's admission replica).
+ * adapter's admission replica). Writes no longer refuse against it.
  */
 export const NOTESNOOK_ROW_GUARD_BYTES = 4_096;
 
 /**
- * Largest P the write path admits for one produced content row: the server
- * ceiling minus {@link NOTESNOOK_ROW_GUARD_BYTES}.
+ * Historical P admission value: the server ceiling minus
+ * {@link NOTESNOOK_ROW_GUARD_BYTES}.
  *
- * Layer 1 of the batch-jam guard (S1j). At today's bounds this never binds
- * before `ADMISSION_ROW_BYTES`: a produced row is at most that many `data`
- * bytes, and JSON escaping expands `data` by at most six times (control
- * characters), so P stays far below this entry. It becomes the binding
- * admission rule only when the data bound rises toward the ceiling.
+ * Retained as a published registry entry for pending-batch accounting and
+ * compatibility; the write path no longer refuses a produced row against it.
+ * The sync warning compares P with {@link NOTESNOOK_ROW_BYTES} exactly.
  */
 export const NOTESNOOK_ROW_ADMISSION_BYTES = NOTESNOOK_ROW_BYTES - NOTESNOOK_ROW_GUARD_BYTES;
 
