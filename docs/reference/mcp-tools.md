@@ -14,9 +14,9 @@ not automatically authorized for every deployed client.
 | `notesnook_status` | Report bounded sync status. | No input; no credentials, paths, or note content. |
 | `notesnook_list_notebooks` | List local notebooks. | No input; returns bounded identifiers, titles, and selected metadata. |
 | `notesnook_get_note` | Retrieve bounded note metadata, plus a bounded decoded Markdown content view when available. | Requires exactly one target form: an opaque note identifier (`id`); an exact `path` (`"Notebook/Sub/Title"`, or a bare title for a note in no notebook); or `notebookPath` + `noteTitle`. Path forms resolve through the same exact-path resolver as `notesnook_delete_note`, are authorized against the path's notebook before any read, and map ambiguous or malformed paths to `invalid_request`. When settings overrides are configured, the resolved note's actual notebook is authorized as well; a note in no notebook is evaluated under the reserved `<root>` notebook context (see below), for both `id` and path reads. A note is treated as outside every notebook only when that is positively confirmed (the relations lookup is available, the notebook list was not truncated, and every notebook probe answered no); if confirmation is unavailable the note stays `not_found`. Response includes `contentStatus`: `"ok"` (content attached as `markdown`/`markdownBytes`), `"locked"` (note is Vault-locked; metadata returned, content withheld, reader never invoked), `"oversize"` (content exceeds the applicable framing bound — the response budget, or the accepted body bound when the caller negotiated a protocol-2 body read; defined precisely under [Privacy boundary for agents](../security-and-privacy.md#privacy-boundary-for-agents); withheld), or `"unavailable"` (no content reader; the note's lock state could not be decided; or content could not be decoded). Attachments remain excluded. Markdown at or below 65,536 bytes is returned whole, as before. Above it the answer is paged: an outline (at most 256 entries, plus the total and a truncation flag) and one page of at most 32,768 bytes. `page` addresses a global page, `section` an outline entry's first page, and an optional `integrityToken` from an earlier answer binds the call to that revision (a mismatch answers `status: "stale"`). A note that needs the negotiated large read answers `status: "preparing"` with a `handle`: poll with `{ handle }` until ready; do not treat preparing as a result. An unknown, expired or restarted handle answers `status: "expired"`. |
-| `notesnook_create_note` | Create one bounded note. | Requires title and content; optional notebook identifier. Authorization required. |
-| `notesnook_append_note` | Append bounded Markdown. | Requires note identifier and expected revision. Authorization required. |
-| `notesnook_update_note` | Update selected note fields. | Requires note identifier, expected revision, and a non-empty closed patch. Authorization required. |
+| `notesnook_create_note` | Create one bounded note. | Requires title and content; optional notebook identifier. Authorization required. A saved row over the sync item ceiling still succeeds and adds `syncWarning: "may_exceed_sync_limit"` plus `syncWarningMessage`. |
+| `notesnook_append_note` | Append bounded Markdown. | Requires note identifier and expected revision. Authorization required. A composed row over the sync item ceiling still succeeds and adds the same optional warning fields. |
+| `notesnook_update_note` | Update selected note fields. | Requires note identifier, expected revision, and a non-empty closed patch. Authorization required. A rewritten row over the sync item ceiling still succeeds and adds the same optional warning fields. |
 | `notesnook_delete_note` | Move one exact-path note to trash. | Destructive, policy-controlled operation. It is not included in `readWriteNoDelete`. |
 | `notesnook_sync` | Request outbound synchronization. | Explicit, policy-controlled operation; no caller-selected sync mode. Refused with `unapproved_pending` while operator- or unknown-origin changes are pending, and a malformed pending batch also produces `unapproved_pending`. Any operator-role client on the daemon's operator socket may approve those markers; MCP has no approval method, and only the CLI requires a terminal. Do not retry; local changes are committed and safe; tell the user. |
 
@@ -24,11 +24,23 @@ The Markdown returned by `notesnook_get_note` is a bounded, read-only projection
 
 ## Bounds and failures
 
-Inputs have fixed size and shape limits. Create, append, and update content are
-limited to 27,000 UTF-8 bytes per field (`RPC_CONTENT_BYTES`). The proxy validates before opening a
-socket request, and the service validates again at its policy boundary. It
-returns categorical errors rather than raw socket failures, upstream messages,
-paths, credentials, revisions, or note content.
+Inputs have fixed shape and framing limits. Create, append, and update content
+up to 27,000 UTF-8 bytes (`RPC_CONTENT_BYTES`) travels in one inline frame;
+there is no NookBridge content cap below the transport ceiling, and larger
+content travels through the protocol-2 declared-body path up to
+`REQUEST_BODY_BYTES` (256 MiB). The proxy validates before opening a socket
+request, and the service validates again at its policy boundary. It returns
+categorical errors rather than raw socket failures, upstream messages, paths,
+credentials, revisions, or note content.
+
+A successful `notesnook_create_note`, `notesnook_append_note` or
+`notesnook_update_note` whose produced Notesnook sync row may exceed the
+open-source sync server's item size limit still succeeds and additionally
+returns `syncWarning: "may_exceed_sync_limit"` and `syncWarningMessage`. The
+note was saved locally but may not sync, and splitting it into smaller notes
+would avoid the warning. The limit comes from the open-source sync server and
+is unverified for the hosted service. Both fields are additive and optional;
+results below the limit omit them.
 
 Unavailable `notesnook_get_note` results may additionally include
 `contentReason: "reader_unavailable"` (no content reader capability) or

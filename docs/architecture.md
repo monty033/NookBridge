@@ -40,12 +40,11 @@ A read goes to the worker from its first attempt when the stored document is ove
 (which is what the retry after `oversize` does). A row at or under the routing
 threshold stays on the main thread: the handover would cost more than the work.
 
-The budget is unreachable in the shipped daemon: every snapshot reader refuses a
-row over `STORED_CONTENT_READ_BYTES` (262,144 UTF-8 bytes), and this budget counts
-UTF-16 code units, which are never more than the UTF-8 bytes of the same text. A
-row large enough to need the slot is refused before it gets here. The gate is
-therefore exercised only by tests and by a host that injects a smaller budget
-until #337 raises that refusal.
+The budget counts UTF-16 code units, which are never more than the UTF-8 bytes of
+the same text. A row over it takes the process-wide slot rather than being
+refused for size: the read path imposes no note-size rule below Notesnook's own,
+and `STORED_CONTENT_READ_BYTES` (256 MiB) is the transport buffer. A host may
+inject a smaller budget in tests.
 
 A row over that budget also takes the process-wide large row slot. The gate bounds
 the rows held *under the permit*, which is one. It does not bound the rows in
