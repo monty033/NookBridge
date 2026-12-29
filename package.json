@@ -30,6 +30,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "postinstall": "patch-package",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",

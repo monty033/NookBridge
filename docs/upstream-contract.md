@@ -68,6 +68,14 @@ These values are exported as typed constants from `src/index.ts` and
 asserted by `tests/index.test.ts`. Changing them without re-running Stage
 -1's native-runtime spike is a known-bad pattern.
 
+## Local patch to the pinned core
+
+`patches/@notesnook+core+8.1.3.patch` is applied by `patch-package` through the
+package's `postinstall` script and explicitly in `nix/package.nix`. It makes a
+falsy `PushItems` result reject `Sync.send` before the collector marks the batch
+synced (issue #382). A core upgrade must re-evaluate and reapply this patch;
+`tests/sync-unaccepted-push.test.ts` fails if either dist build loses it.
+
 ## What upstream contract NookBridge relies on
 
 1. **Internal import shape.** `@notesnook/core` exposes `Database`,

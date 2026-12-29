@@ -23,6 +23,10 @@ buildNpmPackage rec {
   npmRebuildFlags = [ "--ignore-scripts" ];
 
   preBuild = ''
+    # npmConfigHook installs with --ignore-scripts, so apply the vendored
+    # @notesnook/core patch explicitly before the package is built and pruned.
+    ${nodejs_22}/bin/node node_modules/patch-package/index.js
+
     ${pkgsStatic.stdenv.cc}/bin/${pkgsStatic.stdenv.cc.targetPrefix}gcc -std=c11 -O2 -Wall -Wextra -Werror -static -nostdlib -ffreestanding -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-pie -no-pie -Wl,-e,_start -Wl,--build-id=none \
       native/operator-peercred.c -o operator-peercred-helper
     substituteInPlace node_modules/better-sqlite3-multiple-ciphers/src/better_sqlite3.hpp \
