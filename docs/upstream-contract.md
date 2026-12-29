@@ -70,11 +70,17 @@ asserted by `tests/index.test.ts`. Changing them without re-running Stage
 
 ## Local patch to the pinned core
 
-`patches/@notesnook+core+8.1.3.patch` is applied by `patch-package` through the
-package's `postinstall` script and explicitly in `nix/package.nix`. It makes a
-falsy `PushItems` result reject `Sync.send` before the collector marks the batch
-synced (issue #382). A core upgrade must re-evaluate and reapply this patch;
-`tests/sync-unaccepted-push.test.ts` fails if either dist build loses it.
+`patches/@notesnook+core+8.1.3.patch` is applied and verified by
+`scripts/apply-core-patch.mjs`, which `npm run build` runs before `tsc` (using
+`patch-package --error-on-fail` and checking both dist builds for the patched
+throw). It makes a falsy `PushItems` result reject `Sync.send` before the
+collector marks the batch synced (issue #382). This is a defensive fix: the
+open-source server's `UnitOfWork.Commit()` returns `true` or throws, so its
+`PushItems` `0` answer is not known to be reachable today. `postinstall` uses the
+same script only when `patch-package` is installed, so installs without dev
+dependencies are unaffected. A core upgrade must re-evaluate and reapply this
+patch; `tests/sync-unaccepted-push.test.ts` and `tests/apply-core-patch.test.ts`
+fail if either dist build loses it.
 
 ## What upstream contract NookBridge relies on
 
