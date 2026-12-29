@@ -19,7 +19,8 @@ import { dirname, join, resolve } from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 
-const PATCH_FILE = "patches/@notesnook+core+8.1.3.patch";
+const PATCHED_VERSION = "8.1.3";
+const PATCH_FILE = `patches/@notesnook+core+${PATCHED_VERSION}.patch`;
 const PATCH_ERROR = "Sync send failed: server did not accept the batch.";
 const OLD_BRANCH = "Server returned falsy response.";
 const DIST_FILES = ["dist/index.js", "dist/index.mjs"];
@@ -37,6 +38,27 @@ function parseRoot(argv) {
 function fail(message) {
   process.stderr.write(`apply-core-patch: ${message}\n`);
   process.exit(1);
+}
+
+function installedCoreVersion(root) {
+  const packageJson = join(root, "node_modules", "@notesnook", "core", "package.json");
+  if (!existsSync(packageJson)) {
+    fail("@notesnook/core is not installed; run npm ci before building");
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(packageJson, "utf8"));
+  } catch {
+    fail("cannot read installed @notesnook/core package.json");
+  }
+  const version =
+    typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? parsed.version
+      : undefined;
+  if (typeof version !== "string" || version.length === 0) {
+    fail("installed @notesnook/core package.json has no version");
+  }
+  return version;
 }
 
 function verifyPatched(root) {
@@ -82,6 +104,15 @@ if (!existsSync(patchPackage)) {
 
 if (!existsSync(patchFile)) {
   fail(`vendored core patch is missing: ${PATCH_FILE}`);
+}
+
+const installedVersion = installedCoreVersion(root);
+if (installedVersion !== PATCHED_VERSION) {
+  fail(
+    `installed @notesnook/core ${installedVersion} does not match the patched version ` +
+      `${PATCHED_VERSION}; re-evaluate and recreate ${PATCH_FILE} for the new core version ` +
+      `before building`,
+  );
 }
 
 const result = spawnSync(process.execPath, [patchPackage, "--error-on-fail"], {

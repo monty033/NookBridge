@@ -59,6 +59,7 @@ function createFixture(options: {
   readonly patched: boolean;
   readonly patchFile?: "copy" | "absent" | "invalid";
   readonly patchPackage?: boolean;
+  readonly version?: string;
 }): string {
   const root = mkdtempSync(join(tmpdir(), "apply-core-patch-test-"));
   fixtures.push(root);
@@ -66,7 +67,10 @@ function createFixture(options: {
   const distDir = join(coreDir, "dist");
   mkdirSync(distDir, { recursive: true });
   writeFileSync(join(root, "package.json"), '{"name":"fixture","version":"0.0.0"}\n');
-  writeFileSync(join(coreDir, "package.json"), '{"name":"@notesnook/core","version":"8.1.3"}\n');
+  writeFileSync(
+    join(coreDir, "package.json"),
+    `${JSON.stringify({ name: "@notesnook/core", version: options.version ?? "8.1.3" })}\n`,
+  );
   for (const file of ["index.js", "index.mjs"]) {
     writeFileSync(
       join(distDir, file),
@@ -186,6 +190,19 @@ describe("apply-core-patch verifier", () => {
 
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("patch-package is not installed");
+  });
+
+  it("fails closed when the installed core version differs from the patched version", () => {
+    for (const args of [[], ["--postinstall"]]) {
+      const root = createFixture({ patched: false, version: "8.1.4" });
+      const result = runVerifier(root, args);
+
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("installed @notesnook/core 8.1.4");
+      expect(result.stderr).toContain("does not match the patched version 8.1.3");
+      expect(result.stderr).toContain("re-evaluate");
+      expect(distContainsPatch(root)).toBe(false);
+    }
   });
 
   it("postinstall tolerates an install without dev dependencies", () => {
