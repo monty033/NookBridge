@@ -75,6 +75,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: nix develop --command npm ci --no-audit --no-fund
+      - run: nix develop --command npm run build
       - run: nix develop --command npm test
       # If vitest emits a junit report, upload it. We don't enable it by
       # default to keep noise down, but the hook is here for Stage 1.

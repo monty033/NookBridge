@@ -84,6 +84,13 @@ unknown-origin changes were pending, or because the pending batch was malformed.
 The fixed message is "Unapproved pending changes". Do not retry; the local
 changes are committed and safe; tell the user.
 
+`notesnook_sync` reports `sync_failed` when the sync server does not accept a
+batch (`PushItems` returns anything other than `1`). The local rows stay
+unsynced and the pending markers are kept, so `notesnook_status` still reports
+unsynced changes and a later explicit sync retries them. Batches the server
+accepted earlier in the same sync stay synced and are not sent again, so a
+retry sends only the remaining rows and does not duplicate the accepted ones.
+
 Approval is bounded by the highest blocking sequence shown to the operator.
 Writes made after that listing remain unapproved and continue to block sync.
 

@@ -270,6 +270,18 @@ release entries describe the supported boundary at the time of the release.
 
 ### Fixed
 
+- Sync no longer reports success when the sync server rejects a batch. A
+  `PushItems` result other than `1` now fails the send instead of logging and
+  marking the batch's local rows synced; the rows stay unsynced and the pending
+  markers are kept, so a later explicit sync retries them. Batches the server
+  accepted earlier in the same sync stay synced and are not sent again (issue
+  #382). The vendored `@notesnook/core` 8.1.3 is patched through
+  `patch-package`, applied and verified by `npm run build` before `tsc` (the
+  `postinstall` hook enforces the same check when dev dependencies are present
+  and does nothing when they are absent); every build route therefore fails
+  closed if the patch is missing or does not apply.
+  This is defensive: the open-source server's `Commit()` returns `true` or
+  throws, so its `PushItems` `0` answer is not known to be reachable today.
 - A paged MCP read no longer fails after its per-page check. The daemon's
   metadata-only `notes.get` answers `contentStatus: "metadata"` with no content
   fields, and the MCP client's note decoder rejected that answer as an invalid

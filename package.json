@@ -29,7 +29,8 @@
     "docs"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node scripts/apply-core-patch.mjs && tsc -p tsconfig.build.json",
+    "postinstall": "node scripts/apply-core-patch.mjs --postinstall",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "format": "prettier --write .",
