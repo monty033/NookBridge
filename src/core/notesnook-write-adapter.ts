@@ -131,8 +131,9 @@ function assertAdmittedRow(stored: NotesnookStoredContent): NotesnookStoredConte
 // measured here and the value is reported on the result for the pending
 // marker. Owner ruling (unbounded writes): it is no longer a refusal on the
 // write path, neither against `NOTESNOOK_ROW_ADMISSION_BYTES` nor against
-// the coordinator's pending-byte budget; the budget still governs what a push
-// batch may carry when sync runs.
+// the coordinator's pending-byte budget. Coordinator accounting records P
+// (with the legacy fixed charge where absent); no production write path
+// consults the pending-budget check today.
 //
 // The row measured is a replica built from the fields this adapter
 // actually knows: the existing row's id/noteId/type (or, for a create,
@@ -143,11 +144,11 @@ function assertAdmittedRow(stored: NotesnookStoredContent): NotesnookStoredConte
 // `dateResolved` null); timestamps are width-normalised 13-digit epoch
 // milliseconds, which is all P depends on. No field is ever `undefined`:
 // a present-undefined boolean would measure as `false` (S0 nit-2), so the
-// replica measures the stored form by construction. The sync coordinator's
-// own budget still uses this value, and the 4 KiB NOTESNOOK_ROW_GUARD_BYTES
-// inside its admission bound covers the drift this replica cannot see (a
-// stored `sessionId`/`dateResolved`, a `localOnly` tombstone it would
-// overcount — the safe direction).
+// replica measures the stored form by construction. Coordinator accounting
+// uses each marker's recorded P, with LEGACY_SYNC_ROW_CHARGE_BYTES for legacy
+// markers; the published NOTESNOOK_ROW_GUARD_BYTES and
+// NOTESNOOK_ROW_ADMISSION_BYTES entries have no production caller and cover
+// no drift here.
 // ---------------------------------------------------------------------------
 
 /** Context the admission replica needs beyond the produced content. */

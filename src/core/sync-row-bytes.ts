@@ -92,7 +92,7 @@ export function isNotesnookSyncWarning(value: unknown): value is NotesnookSyncWa
  * hosted service, so this deliberately says "may".
  */
 export const SYNC_WARNING_MESSAGE =
-  "Saved locally, but this note may exceed the Notesnook sync server's item size limit and may not sync. Splitting it into smaller notes would avoid this warning. The limit comes from the open-source sync server and is unverified for the hosted service.";
+  "Saved locally, but this note may exceed the Notesnook sync server's item size limit as stored (HTML with block IDs, not its text) and may not sync or may hold up other changes waiting to sync. Splitting it into smaller notes would avoid this warning. The limit comes from the open-source sync server and is unverified for the hosted service.";
 
 /**
  * Warning for a produced row's serialized size P, measured in UTF-8 bytes of

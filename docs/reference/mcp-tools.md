@@ -37,9 +37,14 @@ A successful `notesnook_create_note`, `notesnook_append_note` or
 `notesnook_update_note` whose produced Notesnook sync row may exceed the
 open-source sync server's item size limit still succeeds and additionally
 returns `syncWarning: "may_exceed_sync_limit"` and `syncWarningMessage`. The
-note was saved locally but may not sync, and splitting it into smaller notes
-would avoid the warning. The limit comes from the open-source sync server and
-is unverified for the hosted service. Both fields are additive and optional;
+limit applies to the note as stored (HTML with block IDs), not its text: the
+serialized stored row is larger than the Markdown written. For ordinary
+paragraph prose the warning starts near 8 MiB of Markdown; for very short or
+numerous blocks it starts much earlier (about 1.1 MiB for one-character
+paragraphs). The note was saved locally but may not sync and may hold up
+other changes waiting to sync, and splitting it into smaller notes would avoid
+the warning. The limit comes from the open-source sync server and is
+unverified for the hosted service. Both fields are additive and optional;
 results below the limit omit them.
 
 Unavailable `notesnook_get_note` results may additionally include

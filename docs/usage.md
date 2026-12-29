@@ -74,11 +74,16 @@ pushed, exactly as a large note behaves in Notesnook itself.
 When a successful create, append or update produces a stored sync row larger
 than the open-source Notesnook sync server's per-item ceiling (12,533,744
 UTF-8 bytes of the serialized row P), the result also carries the optional
-additive field `syncWarning: "may_exceed_sync_limit"`. The note is still saved
-locally, but it may not sync; splitting it into smaller notes would avoid the
-warning. The ceiling comes from the open-source sync server and is unverified
-for the hosted service. Results at or below the ceiling omit the field, so
-ordinary results are unchanged.
+additive field `syncWarning: "may_exceed_sync_limit"`. The limit applies to
+the note as stored (HTML with block IDs), not its text: P is the serialized
+stored row, so the stored row is larger than the Markdown you wrote. For
+ordinary paragraph prose the warning starts near 8 MiB of Markdown; for very
+short or numerous blocks it starts much earlier (about 1.1 MiB for
+one-character paragraphs). The note is still saved locally, but it may not
+sync and may hold up other changes waiting to sync; splitting it into smaller
+notes would avoid the warning. The ceiling comes from the open-source sync
+server and is unverified for the hosted service. Results at or below the
+ceiling omit the field, so ordinary results are unchanged.
 
 ## Note read size
 

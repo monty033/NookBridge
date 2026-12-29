@@ -51,13 +51,18 @@ release entries describe the supported boundary at the time of the release.
   produced Notesnook sync row exceeds the open-source sync server's item
   ceiling (`NOTESNOOK_ROW_BYTES`, 12,533,744 UTF-8 bytes of the serialized row
   P) is still saved and returns the additive optional `syncWarning:
-"may_exceed_sync_limit"`. The MCP tools also return `syncWarningMessage`
-  explaining that the note was saved locally but may not sync and that
-  splitting it would avoid the warning; `nookctl` prints the same caveat on
-  create and edit. The ceiling comes from the open-source sync server and is
-  unverified for the hosted service. Results at or below the ceiling omit the
-  warning and are unchanged. Recovery remains warning-only: the write succeeds
-  and nothing is refused, truncated or delayed for size.
+"may_exceed_sync_limit"`. The limit applies to the note as stored (HTML with
+  block IDs), not its text: the stored row is larger than the Markdown
+  written. For ordinary paragraph prose the warning starts near 8 MiB of
+  Markdown; for very short or numerous blocks it starts much earlier (about
+  1.1 MiB for one-character paragraphs). The MCP tools also return
+  `syncWarningMessage` explaining that the note was saved locally but may not
+  sync and may hold up other changes waiting to sync, and that splitting it
+  would avoid the warning; `nookctl` prints the same caveat on create and
+  edit. The ceiling comes from the open-source sync server and is unverified
+  for the hosted service. Results at or below the ceiling omit the warning and
+  are unchanged. Recovery remains warning-only: the write succeeds and nothing
+  is refused, truncated or delayed for size.
 - Unbounded note reads (owner ruling, superseding the earlier #337 size
   steps). NookBridge imposes no note-size limit stricter than Notesnook's
   own, and Notesnook has no explicit note-size limit, so the stored-row P

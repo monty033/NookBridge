@@ -18,11 +18,12 @@
  * rising admission bound) when none does — legacy markers loaded from
  * pre-budget state therefore charge conservatively, never zero, and are
  * replaced by their true P on the note's next content write or released
- * on sync confirmation. `checkSyncRowCapacity` refuses a candidate row
- * that would push the deduped total over
- * `SYNC_ROW_PENDING_BUDGET_BYTES`; a confirmed drain removes the executed
- * batch's markers and frees their charges (and their persisted P
- * entries, rewritten from the surviving markers on the same save).
+ * on sync confirmation. `checkSyncRowCapacity` reports a candidate row
+ * that would push the deduped total over `SYNC_ROW_PENDING_BUDGET_BYTES`;
+ * no production write path calls it today (it is retained for tests and
+ * compatibility). A confirmed drain removes the executed batch's markers
+ * and frees their charges (and their persisted P entries, rewritten from
+ * the surviving markers on the same save).
  *
  * Rollback: P persists only in the sync-state store's sidecar record,
  * never in the main queue record, whose shape and exact-key validation
@@ -605,9 +606,8 @@ export class SyncCoordinator {
    * accept when replacing the candidate note's current charge (or adding
    * a new note's) keeps the deduped total within
    * `SYNC_ROW_PENDING_BUDGET_BYTES`. Pure metadata; consults no remote
-   * service. The write path calls this before any mutator runs, so a
-   * `full` answer refuses the write with `sync_required` having mutated
-   * nothing. Known residual: an outstanding write-ahead create
+   * service. No production write path calls this today; tests retain it
+   * as a compatibility seam. Known residual: an outstanding write-ahead create
    * placeholder is charged while the create candidate (no noteId yet)
    * does not subtract it, transiently double-counting one fixed legacy
    * charge — bounded and safe-direction (draining the queue always

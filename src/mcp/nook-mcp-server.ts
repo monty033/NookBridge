@@ -313,7 +313,7 @@ const GET_NOTE_TOOL_DEFINITION = Object.freeze({
 const CREATE_NOTE_TOOL_DEFINITION = Object.freeze({
   name: NOOK_MCP_CREATE_NOTE_TOOL_NAME,
   description:
-    "Create a note with bounded title, content, optional notebook identifier, and optional explicit Notesnook list intent (simple-checklist or task-list). On a successful save whose sync row may exceed the Notesnook sync server's item size limit, the result is still a success and also carries syncWarning 'may_exceed_sync_limit' with syncWarningMessage: the note was saved locally, may not sync, and splitting it into smaller notes would avoid the warning.",
+    "Create a note with bounded title, content, optional notebook identifier, and optional explicit Notesnook list intent (simple-checklist or task-list). On a successful save whose sync row may exceed the Notesnook sync server's item size limit as stored (HTML with block IDs, not its text), the result is still a success and also carries syncWarning 'may_exceed_sync_limit' with syncWarningMessage: the note was saved locally, may not sync or may hold up other changes waiting to sync, and splitting it into smaller notes would avoid the warning.",
   inputSchema: Object.freeze({
     type: "object",
     properties: Object.freeze({
@@ -357,7 +357,7 @@ const CREATE_NOTE_TOOL_DEFINITION = Object.freeze({
 const APPEND_NOTE_TOOL_DEFINITION = Object.freeze({
   name: NOOK_MCP_APPEND_NOTE_TOOL_NAME,
   description:
-    "Append a bounded markdown fragment to a note with an expected note revision and optional explicit Notesnook list intent (simple-checklist or task-list). On a successful save whose composed sync row may exceed the Notesnook sync server's item size limit, the result is still a success and also carries syncWarning 'may_exceed_sync_limit' with syncWarningMessage: the note was saved locally, may not sync, and splitting it into smaller notes would avoid the warning.",
+    "Append a bounded markdown fragment to a note with an expected note revision and optional explicit Notesnook list intent (simple-checklist or task-list). On a successful save whose composed sync row may exceed the Notesnook sync server's item size limit as stored (HTML with block IDs, not its text), the result is still a success and also carries syncWarning 'may_exceed_sync_limit' with syncWarningMessage: the note was saved locally, may not sync or may hold up other changes waiting to sync, and splitting it into smaller notes would avoid the warning.",
   inputSchema: Object.freeze({
     type: "object",
     properties: Object.freeze({
@@ -394,7 +394,7 @@ const APPEND_NOTE_TOOL_DEFINITION = Object.freeze({
 const UPDATE_NOTE_TOOL_DEFINITION = Object.freeze({
   name: NOOK_MCP_UPDATE_NOTE_TOOL_NAME,
   description:
-    "Update bounded note fields using an expected note revision and optional explicit Notesnook list intent (simple-checklist or task-list) for content rewrites. On a successful content rewrite whose sync row may exceed the Notesnook sync server's item size limit, the result is still a success and also carries syncWarning 'may_exceed_sync_limit' with syncWarningMessage: the note was saved locally, may not sync, and splitting it into smaller notes would avoid the warning.",
+    "Update bounded note fields using an expected note revision and optional explicit Notesnook list intent (simple-checklist or task-list) for content rewrites. On a successful content rewrite whose sync row may exceed the Notesnook sync server's item size limit as stored (HTML with block IDs, not its text), the result is still a success and also carries syncWarning 'may_exceed_sync_limit' with syncWarningMessage: the note was saved locally, may not sync or may hold up other changes waiting to sync, and splitting it into smaller notes would avoid the warning.",
   inputSchema: Object.freeze({
     type: "object",
     properties: Object.freeze({

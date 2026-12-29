@@ -135,9 +135,9 @@ export function createLiveLocalWriteComposition(
       executor: (() => ({ status: "failed" as const })) satisfies SyncExecutor,
     });
   // Owner ruling (unbounded writes): the adapter no longer refuses a write
-  // against the coordinator's pending-byte budget. The budget still governs
-  // what a push batch may carry when sync runs; it is not a note-size rule
-  // on the write path.
+  // against the coordinator's pending-byte budget. Coordinator accounting
+  // keeps recording each marker's P, but no production write path consults
+  // the pending-budget check today; it is not a note-size rule.
   const adapter = createNotesnookWriteAdapter({
     source: seam,
     codec: DETERMINISTIC_MARKDOWN_CODEC,

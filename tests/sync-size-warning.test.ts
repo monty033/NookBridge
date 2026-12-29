@@ -33,6 +33,21 @@ import { SYNC_WARNING_MAY_EXCEED_SYNC_LIMIT } from "../src/core/sync-row-bytes.j
 import { buildNookMcpServer } from "../src/mcp/nook-mcp-server.js";
 import { NookdSocketClient } from "../src/mcp/socket-client.js";
 import { formatNotesResult } from "../src/operator/notes-cli.js";
+import { OperatorSocketClient } from "../src/operator/operator-socket-client.js";
+import { createNotesCommandRuntimeFromOperatorSocket } from "../src/operator/notes-production-runtime.js";
+import { createOperatorDiscoveryHandler } from "../src/service/operator-discovery-handler.js";
+import {
+  createOperatorDiscoveryRuntime,
+  createOperatorHandleRegistry,
+} from "../src/service/operator-discovery-runtime.js";
+import {
+  createOperatorWriteRuntime,
+  type OperatorStoredContent,
+} from "../src/service/notes-operator-write-runtime.js";
+import { createNotesUndoStore, type OperationStoreFs } from "../src/service/notes-undo-store.js";
+import { startOperatorSocketServer } from "../src/service/operator-socket-server.js";
+import type { DiscoveryVisibility } from "../src/service/discovery-visibility.js";
+import type { ServiceRuntime } from "../src/service/service-runtime.js";
 import {
   startNookdServer,
   type NookdServerHandle,
@@ -353,6 +368,143 @@ describe("sync-size warning — nookctl output", () => {
   });
 });
 
+describe("sync-size warning — nookctl create/edit over a real operator socket", () => {
+  class MemoryFs implements OperationStoreFs {
+    files = new Map<string, Uint8Array>();
+    async list(limit: number) {
+      return [...this.files.keys()].slice(0, limit);
+    }
+    async read(name: string, limit: number) {
+      const bytes = this.files.get(name)!;
+      if (bytes.length > limit) throw Error("oversize");
+      return bytes.slice();
+    }
+    async writeExclusive(name: string, bytes: Uint8Array) {
+      if (this.files.has(name)) throw Error("exists");
+      this.files.set(name, bytes.slice());
+    }
+    async syncFile() {}
+    async rename(from: string, to: string) {
+      this.files.set(to, this.files.get(from)!);
+      this.files.delete(from);
+    }
+    async syncDirectory() {}
+    async remove(name: string) {
+      this.files.delete(name);
+    }
+  }
+
+  it("returns success plus the warning for create and edit through the real operator socket", async () => {
+    const NOTE_ID = "note-op-warning-1";
+    const NEW_NOTE_ID = "note-op-warning-new";
+    const REVISION_1 = `rev_${"1".repeat(32)}`;
+    const REVISION_2 = `rev_${"2".repeat(32)}`;
+    const state: { revision: string; content: OperatorStoredContent } = {
+      revision: REVISION_1,
+      content: {
+        type: "tiptap",
+        data: '<div data-type="document"><p>before</p></div>',
+      },
+    };
+    const readOnly = {
+      listNotes: async () => [{ id: NOTE_ID, title: "Warn note" }],
+      search: async () => [],
+      noteMetadata: async (id: string) =>
+        id === NOTE_ID ? { id, title: "Warn note", revision: state.revision } : undefined,
+    } as unknown as ServiceRuntime["readOnly"];
+    const visibility: DiscoveryVisibility = {
+      listNotes: () => readOnly.listNotes(),
+      searchHits: async () => [],
+      filterNotebooks: async <T extends Readonly<{ id: string }>>(
+        notebooks: ReadonlyArray<T>,
+      ): Promise<ReadonlyArray<T>> => Object.freeze([...notebooks]),
+      isNoteVisible: async (id: string) => id === NOTE_ID,
+    };
+    const registry = createOperatorHandleRegistry({ now: () => 1000 });
+    const discovery = createOperatorDiscoveryRuntime(
+      { readOnly } as ServiceRuntime,
+      registry,
+      visibility,
+    );
+    const store = await createNotesUndoStore({
+      fs: new MemoryFs(),
+      daemonKey: new Uint8Array(32).fill(9),
+      now: () => 1000,
+    });
+    const write = createOperatorWriteRuntime({
+      store,
+      resolveHandle: (handle, peer) => registry.resolve(handle, peer),
+      mintHandle: (noteId, peer) => registry.mint(noteId, peer),
+      now: () => 1000,
+      ttlMs: 60_000,
+      source: {
+        create: async () => ({
+          id: NEW_NOTE_ID,
+          titleBytes: 12,
+          contentBytes: 21,
+          syncWarning: SYNC_WARNING_MAY_EXCEED_SYNC_LIMIT,
+        }),
+        read: async (noteId) =>
+          noteId === NOTE_ID
+            ? { revision: state.revision, content: { ...state.content } }
+            : undefined,
+        update: async (command) => {
+          if (command.noteId !== NOTE_ID) return { kind: "missing" as const };
+          if (command.expectedRevision !== state.revision) return { kind: "conflict" as const };
+          state.content = { ...command.content };
+          state.revision = state.revision === REVISION_1 ? REVISION_2 : REVISION_1;
+          return {
+            kind: "updated" as const,
+            revision: state.revision,
+            syncWarning: SYNC_WARNING_MAY_EXCEED_SYNC_LIMIT,
+          };
+        },
+      },
+    });
+    const handler = createOperatorDiscoveryHandler({ ...discovery, ...write });
+    const dir = await mkdtemp(join(tmpdir(), "nb-op-warning-"));
+    const socketPath = join(dir, "operator.sock");
+    let server: Awaited<ReturnType<typeof startOperatorSocketServer>> | undefined;
+    try {
+      server = await startOperatorSocketServer({
+        socketPath,
+        socketPathRoot: tmpdir(),
+        resolvePeer: () => ({ uid: 1, gid: 2, groups: ["nookbridge-operators"] }),
+        authorize: (method) => ({ allowed: true, method }),
+        handle: handler,
+      });
+      const client = new OperatorSocketClient({ socketPath });
+      const runtime = createNotesCommandRuntimeFromOperatorSocket(client, {
+        createBody: async () => ({ kind: "edited", markdown: "# Warned note\n\nbody\n" }),
+        editBody: async (markdown) => ({
+          kind: "edited",
+          markdown: markdown.replace("before", "after"),
+        }),
+      });
+
+      const created = await runtime.create({});
+      expect(created).toEqual({
+        kind: "created",
+        syncWarning: SYNC_WARNING_MAY_EXCEED_SYNC_LIMIT,
+      });
+      expect(formatNotesResult(created)).toContain("nookctl notes: created\nwarning:");
+
+      const page = await runtime.browse({});
+      if (page.kind !== "page") throw new Error(`expected page, got ${page.kind}`);
+      const handle = page.notes[0]!.handle;
+      const updated = await runtime.edit({ handle });
+      expect(updated).toEqual({
+        kind: "updated",
+        syncWarning: SYNC_WARNING_MAY_EXCEED_SYNC_LIMIT,
+      });
+      expect(formatNotesResult(updated)).toContain("nookctl notes: updated\nwarning:");
+    } finally {
+      if (server !== undefined) await server.close();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
 describe("sync-size warning — real nookd, real socket, real nook-mcp handlers", () => {
   it("returns the warning on create, append and update over a real socket and leaves ordinary results unchanged", async () => {
     const fake = createFakeDatabase();
@@ -438,6 +590,8 @@ describe("sync-size warning — real nookd, real socket, real nook-mcp handlers"
       expect(String(over.syncWarningMessage)).toMatch(/may/i);
       expect(String(over.syncWarningMessage)).toMatch(/split/i);
       expect(String(over.syncWarningMessage)).toMatch(/hosted/i);
+      expect(String(over.syncWarningMessage)).toMatch(/as stored/i);
+      expect(String(over.syncWarningMessage)).toMatch(/hold up other changes waiting to sync/i);
       const noteId = over.id;
       if (typeof noteId !== "string") throw new Error("create returned no id");
       expect(fake.notes.has(noteId)).toBe(true);
