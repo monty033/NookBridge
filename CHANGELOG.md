@@ -28,8 +28,8 @@ release entries describe the supported boundary at the time of the release.
 - Large writes no longer pay for work whose answer cannot matter. The update
   path projects the stored row to Markdown only when the caller's text could
   actually be that projection (an exact first-block pre-test), so a 1 MiB
-  update fell from 9.3 s to 2.2 s through nook-mcp, an 8 MiB update from 34 s
-  to 18.6 s and a 32 MiB update from 139 s to 84 s (one process, real core).
+  update takes 0.51 s through nook-mcp, an 8 MiB update 9.1 s and a 32 MiB
+  update 39.3 s (one process, real core).
   The per-block Markdown round-trip probe the native decoder runs for every
   block is skipped for plain paragraph and heading text, which the grammar
   represents by construction (1 MiB decode 1.6 s -> 0.4 s). A headerless echo
@@ -41,13 +41,28 @@ release entries describe the supported boundary at the time of the release.
   constructor instead of `Uint8Array.from`, which iterated every byte and
   could exhaust the heap.
 - The measured main-thread block is still the whole write: a 1 MiB update
-  blocks ~2 s, an 8 MiB update ~18 s and a 32 MiB update ~70-85 s, and a small
-  `notesnook_status` issued during them answered in 56-252 ms (1 MiB),
-  0.3-18.2 s (8 MiB) and 1.2-11.4 s (32 MiB). Moving the remaining
-  proportional work off the main thread is still open.
+  blocks 0.51 s, an 8 MiB update 9.1 s and a 32 MiB update 39.3 s, with
+  0.45 s / 8.9 s / 38.6 s of event-loop lag. Moving the remaining proportional
+  work off the main thread is still open.
 
 ### Added
 
+- Sync-size warning for writes. A successful create, append or update whose
+  produced Notesnook sync row exceeds the open-source sync server's item
+  ceiling (`NOTESNOOK_ROW_BYTES`, 12,533,744 UTF-8 bytes of the serialized row
+  P) is still saved and returns the additive optional `syncWarning:
+"may_exceed_sync_limit"`. The limit applies to the note as stored (HTML with
+  block IDs), not its text: the stored row is larger than the Markdown
+  written. For ordinary paragraph prose the warning starts near 8 MiB of
+  Markdown; for very short or numerous blocks it starts much earlier (about
+  1.1 MiB for one-character paragraphs). The MCP tools also return
+  `syncWarningMessage` explaining that the note was saved locally but may not
+  sync and may hold up other changes waiting to sync, and that splitting it
+  would avoid the warning; `nookctl` prints the same caveat on create and
+  edit. The ceiling comes from the open-source sync server and is unverified
+  for the hosted service. Results at or below the ceiling omit the warning and
+  are unchanged. Recovery remains warning-only: the write succeeds and nothing
+  is refused, truncated or delayed for size.
 - Unbounded note reads (owner ruling, superseding the earlier #337 size
   steps). NookBridge imposes no note-size limit stricter than Notesnook's
   own, and Notesnook has no explicit note-size limit, so the stored-row P
@@ -66,8 +81,7 @@ release entries describe the supported boundary at the time of the release.
   refuse a span (single table/div over 2 MiB, lists over 150,000 items) now
   route to the fallback, and a fingerprinted dead span routes there too instead
   of answering `unavailable`. Locks, read policy, the metadata-only path, the
-  raw by-id reader and the read-only sync boundary are unchanged. Write
-  admission bounds are unchanged.
+  raw by-id reader and the read-only sync boundary are unchanged.
 - The second #337 read-bound step: a negotiated read may now return a stored
   row up to `STAGING_READ_ROW_BYTES` (4,198,400 bytes of P, the serialized row
   as Notesnook syncs it), projected span by span in the worker under the same
@@ -91,10 +105,10 @@ release entries describe the supported boundary at the time of the release.
   decoder, parser and fallback caps are raised to fit the
   4 MiB step (decode and per-block/inline caps 8 MiB, structural counts
   2,097,152, parser tokens 8,000,000, fallback tokens 4,000,000); they remain
-  staging values issue #337 replaces with Notesnook's own limits. Writes and
-  admission bounds are unchanged. At 4 MiB, dense tiny-paragraph notes still
-  exceed the 30 s read deadline and a giant single block can still exhaust the
-  worker heap; both answer `unavailable` categorically, never a partial note.
+  staging values issue #337 replaces with Notesnook's own limits. At 4 MiB,
+  dense tiny-paragraph notes still exceed the 30 s read deadline and a giant
+  single block can still exhaust the worker heap; both answer `unavailable`
+  categorically, never a partial note.
 - Paged MCP reads (step S1m). `notesnook_get_note` keeps its historical
   whole-note answer for Markdown at or below 65,536 bytes. Above that it returns
   an outline (first 256 headings, with the total and a truncation flag) plus one
@@ -242,9 +256,9 @@ release entries describe the supported boundary at the time of the release.
   caps are raised to fit the 1 MiB step (including nesting depth
   16 → 64, so deeper notes now read strict rather than through the
   fallback); they remain staging values issue #337 replaces with
-  Notesnook's own limits. Writes and admission bounds are unchanged,
-  and the write path refuses a content update against a stored row
-  over 256 KiB before any decode, exactly as before the bound moved
+  Notesnook's own limits. At that step the write path refused a content update
+  against a stored row over 256 KiB before any decode, exactly as before the
+  bound moved
   (`unsupported_content`, or `too_large` for a versioned body), so a
   note readable at 1 MiB cannot be edited back today. The edit
   census likewise skips its inline chunked comparison over 256 KiB.

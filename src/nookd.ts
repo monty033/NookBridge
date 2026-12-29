@@ -236,8 +236,9 @@ export function createOperatorWriteSource(
       readonly expectedRevision: string;
       readonly content: { readonly type: "tiptap" | "html"; readonly data: string };
     }) => {
+      let updated: Awaited<ReturnType<typeof operatorUpdateNote>>;
       try {
-        await operatorUpdateNote({
+        updated = await operatorUpdateNote({
           id: command.noteId,
           expectedRevision: asRevisionToken(command.expectedRevision),
           patch: { storedContent: command.content },
@@ -258,7 +259,11 @@ export function createOperatorWriteSource(
       const after = await readOnly.noteMetadata(command.noteId);
       const revision = after?.revision;
       if (typeof revision !== "string" || revision.length === 0) return { kind: "error" };
-      return { kind: "updated", revision };
+      return {
+        kind: "updated",
+        revision,
+        ...(updated.syncWarning === undefined ? {} : { syncWarning: updated.syncWarning }),
+      };
     },
   };
 }

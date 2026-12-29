@@ -42,6 +42,7 @@ import type { OperatorPeer } from "./operator-server.js";
 import type { OperationRecord, OperationState } from "./notes-undo-store.js";
 import type { NotesnookListKind } from "../core/notesnook-write-list-intent.js";
 import { WRITE_TRANSPORT_BYTES } from "../core/size-limits.js";
+import type { NotesnookSyncWarning } from "../core/sync-row-bytes.js";
 
 /** Bounded native stored content envelope. */
 export interface OperatorStoredContent {
@@ -57,7 +58,14 @@ export interface OperatorWriteSource {
     readonly content: string;
     readonly notebookId?: string;
     readonly listKind?: NotesnookListKind;
-  }) => Promise<Readonly<{ id: string; titleBytes: number; contentBytes: number }>>;
+  }) => Promise<
+    Readonly<{
+      id: string;
+      titleBytes: number;
+      contentBytes: number;
+      syncWarning?: NotesnookSyncWarning;
+    }>
+  >;
   /** Trusted read of the stored native content and its current revision. */
   readonly read: (
     noteId: string,
@@ -68,7 +76,11 @@ export interface OperatorWriteSource {
     readonly expectedRevision: string;
     readonly content: OperatorStoredContent;
   }) => Promise<
-    | Readonly<{ kind: "updated"; revision: string }>
+    | Readonly<{
+        kind: "updated";
+        revision: string;
+        syncWarning?: NotesnookSyncWarning;
+      }>
     | Readonly<{ kind: "conflict" | "locked" | "missing" | "error" }>
     | Readonly<{ kind: "refused"; code: OperatorPreMutationRefusal }>
   >;
@@ -145,6 +157,7 @@ export interface OperatorEditApplied {
   readonly appliedFields: ReadonlyArray<"content">;
   readonly revision: string;
   readonly contentBytes: number;
+  readonly syncWarning?: NotesnookSyncWarning;
 }
 
 export interface OperatorCreateApplied {
@@ -153,6 +166,7 @@ export interface OperatorCreateApplied {
   readonly operationHandle: string;
   readonly titleBytes: number;
   readonly contentBytes: number;
+  readonly syncWarning?: NotesnookSyncWarning;
 }
 
 export interface OperatorUndoApplied {
@@ -394,6 +408,7 @@ export function createOperatorWriteRuntime(
               operationHandle: record.handle,
               titleBytes: result.titleBytes,
               contentBytes: result.contentBytes,
+              ...(result.syncWarning === undefined ? {} : { syncWarning: result.syncWarning }),
             };
           } catch (error) {
             // A pre-mutation refusal wrote nothing: abort the record, as the
@@ -678,6 +693,7 @@ export function createOperatorWriteRuntime(
       appliedFields: ["content"],
       revision: result.revision,
       contentBytes: byteLength(params.markdown),
+      ...(result.syncWarning === undefined ? {} : { syncWarning: result.syncWarning }),
     };
   };
 

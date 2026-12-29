@@ -359,14 +359,17 @@ export const ADMISSION_ROW_BYTES = WRITE_TRANSPORT_BYTES;
  * plaintext check and the Mongo 16 MiB document limit are both looser, so
  * this one number is safe against either server generation.
  *
- * Judged exactly on reads (a later step) and minus the guard below on
- * admission (S1j, the batch-jam guard's layer 1): no bridge write may
- * produce a row whose P exceeds {@link NOTESNOOK_ROW_ADMISSION_BYTES}.
+ * A write is never refused for exceeding it: the adapter measures the
+ * produced row's P and, when P is larger, adds the optional categorical
+ * `syncWarning: "may_exceed_sync_limit"` to the successful result. The guard
+ * and admission entries below are published registry/compatibility values;
+ * no production path uses them as an active write or accounting input.
  */
 export const NOTESNOOK_ROW_BYTES = 12_533_744;
 
 /**
- * Guard subtracted from {@link NOTESNOOK_ROW_BYTES} for write admission.
+ * Guard subtracted from {@link NOTESNOOK_ROW_BYTES} for the historical
+ * admission value retained below.
  *
  * The cipher-length check itself is deterministic in P and needs no margin;
  * this guard covers field-set drift only — plugin-shaped boolean forms,
@@ -374,25 +377,26 @@ export const NOTESNOOK_ROW_BYTES = 12_533_744;
  * timestamp digit width. It does not cover codec growth between the
  * measured form and the stored form (admission measures the stored form)
  * or a reconstruction error the replica makes by construction (see the
- * adapter's admission replica).
+ * adapter's admission replica). Published compatibility value only; no
+ * production caller reads it and writes no longer refuse against it.
  */
 export const NOTESNOOK_ROW_GUARD_BYTES = 4_096;
 
 /**
- * Largest P the write path admits for one produced content row: the server
- * ceiling minus {@link NOTESNOOK_ROW_GUARD_BYTES}.
+ * Historical P admission value: the server ceiling minus
+ * {@link NOTESNOOK_ROW_GUARD_BYTES}.
  *
- * Layer 1 of the batch-jam guard (S1j). At today's bounds this never binds
- * before `ADMISSION_ROW_BYTES`: a produced row is at most that many `data`
- * bytes, and JSON escaping expands `data` by at most six times (control
- * characters), so P stays far below this entry. It becomes the binding
- * admission rule only when the data bound rises toward the ceiling.
+ * Published compatibility/registry entry only; no production path reads it
+ * (coordinator accounting uses each marker's recorded P with
+ * `LEGACY_SYNC_ROW_CHARGE_BYTES` for legacy markers). The sync warning
+ * compares P with {@link NOTESNOOK_ROW_BYTES} exactly.
  */
 export const NOTESNOOK_ROW_ADMISSION_BYTES = NOTESNOOK_ROW_BYTES - NOTESNOOK_ROW_GUARD_BYTES;
 
 /**
- * Largest total pending P, summed per note at its latest P, that bridge
- * writes may leave queued for one push collection (batch-jam guard layer 2).
+ * Largest total pending P, summed per note at its latest P, used by the
+ * coordinator's batch-jam guard layer 2 (no production write path calls
+ * that check today; retained for tests and compatibility).
  *
  * Derivation from the push message limit. Core collects unsynced rows 100
  * per `PushItems` message per collection, and the server caps one message
@@ -405,9 +409,10 @@ export const NOTESNOOK_ROW_ADMISSION_BYTES = NOTESNOOK_ROW_BYTES - NOTESNOOK_ROW
  * 67.5 MiB, rounded down to 64 MiB (67,108,864) for per-row base64
  * rounding and tag bytes. At that budget the worst pending cipher sum is
  * about (4/3) × (67,108,864 + 64×16) ≈ 89.5M chars — inside both the
- * 90 MiB cipher budget and the 100 MiB message limit. At the admission
- * bound five rows fit (5 × 12,529,648 = 62,648,240 ≤ budget; a sixth is
- * refused); at 4 MiB rows exactly sixteen fit (16 × 4,194,304 = budget).
+ * 90 MiB cipher budget and the 100 MiB message limit. At the historical
+ * admission bound five rows fit (5 × 12,529,648 = 62,648,240 ≤ budget; a
+ * sixth exceeds it); at 4 MiB rows exactly sixteen fit (16 × 4,194,304 =
+ * budget).
  */
 export const SYNC_ROW_PENDING_BUDGET_BYTES = 67_108_864;
 
@@ -418,9 +423,8 @@ export const SYNC_ROW_PENDING_BUDGET_BYTES = 67_108_864;
  *
  * Deliberately its own number, not derived from `ADMISSION_ROW_BYTES`:
  * that bound rises in later ceiling steps, and a legacy charge rising with
- * it would eventually refuse writes on legacy markers alone. This value
- * equals today's admission bound, which is the bound every pre-budget
- * marker's row was produced under, and stays fixed as that bound moves.
+ * it would misreport old markers. This value was the admission bound when
+ * pre-budget markers were produced and stays fixed as that bound moves.
  */
 export const LEGACY_SYNC_ROW_CHARGE_BYTES = 262_144;
 

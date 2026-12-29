@@ -116,6 +116,8 @@ import {
 import { withMutex } from "./notesnook-database-mutex.js";
 import { COMPOSITION_RELAY_BYTES, STORED_TITLE_BYTES } from "./size-limits.js";
 
+type CompositionSyncWarning = "may_exceed_sync_limit";
+
 // ---------------------------------------------------------------------------
 // Bounds.
 //
@@ -906,9 +908,23 @@ function copySyncRowBytes(record: Record<string, unknown>): number | undefined {
   return value;
 }
 
+function copySyncWarning(record: Record<string, unknown>): CompositionSyncWarning | undefined {
+  let descriptor: PropertyDescriptor | undefined;
+  try {
+    descriptor = Reflect.getOwnPropertyDescriptor(record, "syncWarning");
+  } catch {
+    fail("invalid_input");
+  }
+  if (descriptor === undefined) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(descriptor, "value")) fail("invalid_input");
+  if (descriptor.value !== "may_exceed_sync_limit") fail("invalid_input");
+  return descriptor.value;
+}
+
 function copyCreateResult(raw: unknown): CopiedLocalResult<CreateNoteResult> {
   const record = requireRecord(raw);
   const { id } = requireLocalReceipt("create", record);
+  const syncWarning = copySyncWarning(record);
   return {
     result: freezeSealed({
       operation: "create" as const,
@@ -918,6 +934,7 @@ function copyCreateResult(raw: unknown): CopiedLocalResult<CreateNoteResult> {
         readOwnProperty(record, "contentBytes"),
         MAX_RESULT_CONTENT_BYTES,
       ),
+      ...(syncWarning === undefined ? {} : { syncWarning }),
       localCommitted: true as const,
       remoteSynced: false as const,
       pendingSync: true as const,
@@ -929,6 +946,7 @@ function copyCreateResult(raw: unknown): CopiedLocalResult<CreateNoteResult> {
 function copyAppendResult(raw: unknown): CopiedLocalResult<AppendNoteResult> {
   const record = requireRecord(raw);
   const { id } = requireLocalReceipt("append", record);
+  const syncWarning = copySyncWarning(record);
   return {
     result: freezeSealed({
       operation: "append" as const,
@@ -937,6 +955,7 @@ function copyAppendResult(raw: unknown): CopiedLocalResult<AppendNoteResult> {
         readOwnProperty(record, "contentBytes"),
         MAX_RESULT_CONTENT_BYTES,
       ),
+      ...(syncWarning === undefined ? {} : { syncWarning }),
       localCommitted: true as const,
       remoteSynced: false as const,
       pendingSync: true as const,
@@ -960,10 +979,12 @@ function copyUpdateResult(raw: unknown): CopiedLocalResult<UpdateNoteResult> {
     }
   })();
   const syncRowBytes = copySyncRowBytes(record);
+  const syncWarning = copySyncWarning(record);
   const base = freezeSealed({
     operation: "update" as const,
     id,
     appliedFields,
+    ...(syncWarning === undefined ? {} : { syncWarning }),
     localCommitted: true as const,
     remoteSynced: false as const,
     pendingSync: true as const,
@@ -976,6 +997,7 @@ function copyUpdateResult(raw: unknown): CopiedLocalResult<UpdateNoteResult> {
       id,
       appliedFields,
       contentBytes: requireByteCount(contentBytesDescriptor.value, MAX_RESULT_CONTENT_BYTES),
+      ...(syncWarning === undefined ? {} : { syncWarning }),
       localCommitted: true as const,
       remoteSynced: false as const,
       pendingSync: true as const,

@@ -57,6 +57,7 @@ import {
 import type { DeleteNoteResult } from "./notesnook-write-adapter.js";
 import type { NotesnookLocalWriteResult } from "./notesnook-write-composition.js";
 import type { NotesnookLiveRemoteSyncCapability } from "./notesnook-live-remote-sync.js";
+import { isNotesnookSyncWarning, type NotesnookSyncWarning } from "./sync-row-bytes.js";
 
 // ---------------------------------------------------------------------------
 // Public gate name — deliberately the SAME non-secret opt-in the Stage 3
@@ -171,6 +172,8 @@ export type WriteAcceptanceReport = Readonly<{
   readonly pendingSync: true;
   /** Number of pending queue markers observed after the local write. */
   readonly pendingCount: number;
+  /** Present only when the saved row may exceed the sync item limit. */
+  readonly syncWarning?: NotesnookSyncWarning;
 }>;
 
 /** Bounded categorical result for the explicit remote-sync command. */
@@ -786,6 +789,16 @@ async function dispatchWrite(
     };
   }
 
+  const rawWarning = readOwn(result, "syncWarning");
+  if (rawWarning !== undefined && !isNotesnookSyncWarning(rawWarning)) {
+    return {
+      kind: "error",
+      exitCode: 2,
+      message: `nookctl write ${command.subcommand}: local write outcome was not recognised`,
+    };
+  }
+  const syncWarning: NotesnookSyncWarning | undefined = rawWarning;
+
   let pendingCount: number;
   try {
     const snapshot = capability.pendingSnapshot();
@@ -823,6 +836,7 @@ async function dispatchWrite(
       remoteSynced: false as const,
       pendingSync: true as const,
       pendingCount,
+      ...(syncWarning === undefined ? {} : { syncWarning }),
     }),
   };
 }
@@ -956,6 +970,11 @@ export function formatWriteCommandResult(result: RunWriteCommandResult): string 
         "  local:   committed",
         "  remote:  pending (explicit synchronization required)",
         `  pending: ${result.report.pendingCount}`,
+        ...(result.report.syncWarning === undefined
+          ? []
+          : [
+              "  warning: may_exceed_sync_limit — saved locally but may not sync; split the note to avoid this (limit from the open-source sync server, unverified for the hosted service)",
+            ]),
       ].join("\n");
     case "sync-report":
       return [

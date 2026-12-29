@@ -77,7 +77,11 @@ import type { NoteBlock, NoteDocumentV1 } from "./note-document.js";
 import { classifyMarkdownVersionClaim } from "./note-document-version-claim.js";
 import { noteHtmlReadonlyMarkdown } from "./note-html-readonly-markdown.js";
 import { ADMISSION_ROW_BYTES, WRITE_TRANSPORT_BYTES } from "./size-limits.js";
-import { syncRowBytes } from "./sync-row-bytes.js";
+import {
+  syncRowBytes,
+  syncWarningForRowBytes,
+  type NotesnookSyncWarning,
+} from "./sync-row-bytes.js";
 import {
   createNotesnookRecoveryMarker,
   type NotesnookRecoveryJournal,
@@ -127,8 +131,9 @@ function assertAdmittedRow(stored: NotesnookStoredContent): NotesnookStoredConte
 // measured here and the value is reported on the result for the pending
 // marker. Owner ruling (unbounded writes): it is no longer a refusal on the
 // write path, neither against `NOTESNOOK_ROW_ADMISSION_BYTES` nor against
-// the coordinator's pending-byte budget; the budget still governs what a push
-// batch may carry when sync runs.
+// the coordinator's pending-byte budget. Coordinator accounting records P
+// (with the legacy fixed charge where absent); no production write path
+// consults the pending-budget check today.
 //
 // The row measured is a replica built from the fields this adapter
 // actually knows: the existing row's id/noteId/type (or, for a create,
@@ -139,11 +144,11 @@ function assertAdmittedRow(stored: NotesnookStoredContent): NotesnookStoredConte
 // `dateResolved` null); timestamps are width-normalised 13-digit epoch
 // milliseconds, which is all P depends on. No field is ever `undefined`:
 // a present-undefined boolean would measure as `false` (S0 nit-2), so the
-// replica measures the stored form by construction. The sync coordinator's
-// own budget still uses this value, and the 4 KiB NOTESNOOK_ROW_GUARD_BYTES
-// inside its admission bound covers the drift this replica cannot see (a
-// stored `sessionId`/`dateResolved`, a `localOnly` tombstone it would
-// overcount — the safe direction).
+// replica measures the stored form by construction. Coordinator accounting
+// uses each marker's recorded P, with LEGACY_SYNC_ROW_CHARGE_BYTES for legacy
+// markers; the published NOTESNOOK_ROW_GUARD_BYTES and
+// NOTESNOOK_ROW_ADMISSION_BYTES entries have no production caller and cover
+// no drift here.
 // ---------------------------------------------------------------------------
 
 /** Context the admission replica needs beyond the produced content. */
@@ -419,6 +424,8 @@ export interface CreateNoteResult extends WriteOutcomeFlags {
    * relaying a result to any caller.
    */
   readonly syncRowBytes?: number;
+  /** Present only when the produced row's P exceeds the sync limit. */
+  readonly syncWarning?: NotesnookSyncWarning;
 }
 
 export interface AppendNoteResult extends WriteOutcomeFlags {
@@ -427,6 +434,8 @@ export interface AppendNoteResult extends WriteOutcomeFlags {
   readonly contentBytes: number;
   /** See {@link CreateNoteResult.syncRowBytes}. */
   readonly syncRowBytes?: number;
+  /** See {@link CreateNoteResult.syncWarning}. */
+  readonly syncWarning?: NotesnookSyncWarning;
 }
 
 export interface UpdateNoteResult extends WriteOutcomeFlags {
@@ -439,6 +448,8 @@ export interface UpdateNoteResult extends WriteOutcomeFlags {
    * update produced (or rewrote verbatim) a content row.
    */
   readonly syncRowBytes?: number;
+  /** Present only when the produced row's P exceeds the sync limit. */
+  readonly syncWarning?: NotesnookSyncWarning;
 }
 
 export interface DeleteNoteResult extends WriteOutcomeFlags {
@@ -593,12 +604,14 @@ export class NotesnookWriteAdapter {
       }
     }
 
+    const syncWarning = syncWarningForRowBytes(syncRowBytesValue);
     return Object.freeze({
       operation: "create" as const,
       id,
       titleBytes,
       contentBytes: plan.contentBytes,
       syncRowBytes: syncRowBytesValue,
+      ...(syncWarning === undefined ? {} : { syncWarning }),
       localCommitted: true as const,
       remoteSynced: false as const,
       pendingSync: true as const,
@@ -746,11 +759,13 @@ export class NotesnookWriteAdapter {
       throw adapterError("sync_failed", "Notesnook write adapter: append failed");
     }
 
+    const syncWarning = syncWarningForRowBytes(syncRowBytesValue);
     return Object.freeze({
       operation: "append" as const,
       id: plan.id,
       contentBytes: plan.fragmentBytes,
       syncRowBytes: syncRowBytesValue,
+      ...(syncWarning === undefined ? {} : { syncWarning }),
       localCommitted: true as const,
       remoteSynced: false as const,
       pendingSync: true as const,
@@ -853,14 +868,14 @@ export class NotesnookWriteAdapter {
         noteId: plan.id,
         revision: createRevisionToken({ id: observed.id, dateEdited: observed.dateEdited }),
       };
-      // Write-side size gate, restoring the base (6785bac) behaviour the
+      // Write-side memory gate, restoring the base (6785bac) behaviour the
       // 1 MiB read-bound raise removed: every decode/render of the stored
       // row below is main-thread work, and at base a row over
       // ADMISSION_ROW_BYTES refused fast at the old decode/token caps
       // before any of it ran. The gate uses this path's own bound —
-      // admission, the largest row this path may ever have produced —
-      // which today equals the pre-step 262,144 read bound the operator
-      // gates use, and rises with admission if that ever moves.
+      // admission, the 256 MiB write transport ceiling today — and rises
+      // with admission if that ever moves. It is a memory bound, not a
+      // note-size refusal.
       //
       // Whitespace-only rows are exempt only on the legacy branch, where
       // base skipped the stored decode entirely (its `trim() !== ""`
@@ -1443,6 +1458,7 @@ export class NotesnookWriteAdapter {
       appliedFields: readonly NotesnookUpdatePatchField[];
       contentBytes?: number;
       syncRowBytes?: number;
+      syncWarning?: NotesnookSyncWarning;
       localCommitted: true;
       remoteSynced: false;
       pendingSync: true;
@@ -1459,6 +1475,8 @@ export class NotesnookWriteAdapter {
     }
     if (syncRowBytesValue !== undefined) {
       result.syncRowBytes = syncRowBytesValue;
+      const syncWarning = syncWarningForRowBytes(syncRowBytesValue);
+      if (syncWarning !== undefined) result.syncWarning = syncWarning;
     }
     return Object.freeze(result);
   }

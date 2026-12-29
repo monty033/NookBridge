@@ -60,14 +60,30 @@ has none: create, append and update accept any content or title the transport
 can carry. The transport ceiling is `WRITE_TRANSPORT_BYTES` (256 MiB): the
 MCP stdio buffer, the declared request body, the produced row and the
 operator undo record are each sized to it, so it is never the binding limit
-for a note `nookd` can hold in memory. Content larger than one RPC frame
-(64 KiB) travels through the existing protocol-2 body path automatically; the
-frame itself stays as framing. Deadlines scale with the byte count
+for a note `nookd` can hold in memory. Content above the single-frame inline
+threshold (27,000 UTF-8 bytes for create, append and update bodies,
+`RPC_CONTENT_BYTES`) travels through the existing protocol-2 body path
+automatically, up to `REQUEST_BODY_BYTES` (256 MiB); the 27,000-byte value is
+framing, not a content cap. Deadlines scale with the byte count
 (`scaleDeadlineForBytes`, with separate transfer and processing rate floors),
-so a large write gets more time rather than a refusal. The stored-row gate, the P admission and the pending
-push budget no longer refuse a write for size; a row too large for the
-Notesnook sync server stays local and simply cannot be pushed, exactly as a
-large note behaves in Notesnook itself.
+so a large write gets more time rather than a refusal. The stored-row gate, the
+P admission and the pending push budget no longer refuse a write for size; a
+row too large for the Notesnook sync server stays local and simply cannot be
+pushed, exactly as a large note behaves in Notesnook itself.
+
+When a successful create, append or update produces a stored sync row larger
+than the open-source Notesnook sync server's per-item ceiling (12,533,744
+UTF-8 bytes of the serialized row P), the result also carries the optional
+additive field `syncWarning: "may_exceed_sync_limit"`. The limit applies to
+the note as stored (HTML with block IDs), not its text: P is the serialized
+stored row, so the stored row is larger than the Markdown you wrote. For
+ordinary paragraph prose the warning starts near 8 MiB of Markdown; for very
+short or numerous blocks it starts much earlier (about 1.1 MiB for
+one-character paragraphs). The note is still saved locally, but it may not
+sync and may hold up other changes waiting to sync; splitting it into smaller
+notes would avoid the warning. The ceiling comes from the open-source sync
+server and is unverified for the hosted service. Results at or below the
+ceiling omit the field, so ordinary results are unchanged.
 
 ## Note read size
 
@@ -92,14 +108,6 @@ scale with the row instead of refusing it. The operator surface (`nookctl`) is
 still single-frame: an operator read or write is one 64 KiB frame, so a note's
 Markdown over that bound cannot be returned by `nookctl notes get` or the
 operator view until the operator socket grows a body path (a follow-up).
-
-Edits keep their own write bounds, which this change did not move: MCP tool
-content is capped at 27,000 bytes, the write admission bound is 262,144 bytes,
-and the write path gates the stored row at that bound. Rows the bridge writes
-carry Notesnook block ids, and admission measures that stored form; a row
-stored without ids by another writer is read through the pure by-id content
-reader when the note names its content row, so core's first-read rewrite
-(issue #366) is not triggered on the read path.
 
 A span that killed the worker is remembered by a one-way fingerprint (daemon
 memory only, bounded and expiring): repeating it is routed to the fallback at
